@@ -1,28 +1,23 @@
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Utc;
 use futures::StreamExt;
-use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace};
-use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-use marklet_core::config::tools::load_tools_for_workspace;
-use marklet_core::config::workflow::{
-    infer_input_fields_with_workspace, parse_workflow_markdown, InferredInputField,
-};
-use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
+use marklet_core::config::workflow::{infer_input_fields_with_workspace, InferredInputField};
+use marklet_core::engine::approval::ApprovalDecision;
 use marklet_core::engine::events::{RunEvent, RunStatus};
-use marklet_core::engine::recovery::{effective_lease_renew_interval_ms, effective_lease_ttl_ms};
-use marklet_core::engine::runner::{
-    execute_workflow_run_with_options, DebugRerunSeed, ExecuteRunParams, RunExecutionOptions,
-};
-use marklet_core::registry::ToolRegistry;
+use marklet_core::engine::recovery::effective_lease_ttl_ms;
+use marklet_core::engine::runner::DebugRerunSeed;
+use marklet_core::llm::LiveLlmAdapter;
 use marklet_core::store::starter::{default_marklet_home, ensure_starter_workspace};
 use marklet_core::store::turso::TursoStore;
+use marklet_core::supervisor::{
+    resolve_workspace_workflow_from_dir, LeasePolicy, LocalSupervisorHost, RunSupervisor,
+    SupervisorConfig,
+};
 use marklet_daemon::discover_healthy_daemon;
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 #[allow(clippy::too_many_arguments)]
@@ -407,7 +402,7 @@ async fn run_offline_direct(
                                 .unwrap_or("workspace")
                                 .to_string(),
                             path: canon,
-                            created_at: default_marklet_home().display().to_string(),
+                            created_at: Utc::now().to_rfc3339(),
                         };
                         store.upsert_workspace(&rec).await?;
                         rec
@@ -432,33 +427,9 @@ async fn run_offline_direct(
     };
 
     let ws_dir = PathBuf::from(&ws.path);
-    let resolver = Arc::new(SecretResolver::new(marklet_home.to_path_buf(), Some(&ws_dir)));
-    let redactor = Arc::new(SecretRedactor::new());
-    let tools_file = load_tools_for_workspace(Some(marklet_home), &ws_dir).map_err(|e| e.to_string())?;
-    let models = load_models_for_workspace(marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
-    let default_model =
-        load_default_model_for_workspace(marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
-    registry.attach_store(ws.id.clone(), store.clone()).await;
-    registry
-        .attach_marklet_home(marklet_home.to_path_buf())
-        .await;
-    registry
-        .reload(&ws_dir, &tools_file, &resolver, &redactor)
-        .await;
-    registry.attach_models(models.clone()).await;
-
-    let wf_path = ws_dir.join("workflows").join(format!("{workflow_name}.md"));
-    let raw = std::fs::read_to_string(&wf_path)
-        .map_err(|e| format!("failed to read `{}`: {e}", wf_path.display()))?;
-    let wf = parse_workflow_markdown(&raw).map_err(|diags| {
-        diags
-            .into_iter()
-            .map(|d| format!("line {}: {}", d.line + 1, d.message))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
     let mut input = if let Some(ref text) = clip_text {
+        let wf = resolve_workspace_workflow_from_dir(&ws_dir, workflow_name)
+            .map_err(|e| e.into_string())?;
         let inferred_fields = infer_input_fields_with_workspace(&wf, Some(&ws_dir));
         merge_clipboard_into_run_input(
             base_input,
@@ -471,43 +442,53 @@ async fn run_offline_direct(
         base_input
     };
     marklet_core::attachments::normalize_input_data_images(marklet_home, &mut input)?;
-    if let Some(err) = &wf.conversation_error {
-        return Err(format!(
-            "Workflow `{}` has invalid `conversation` configuration: {err}",
-            wf.name
-        ));
-    }
-    let normalized_conv_key = match conversation_key {
-        None => None,
-        Some(raw_key) => {
-            let trimmed = raw_key.trim().to_string();
-            if trimmed.is_empty() {
-                return Err(
-                    "conversation_key_empty: conversation.key cannot be empty".to_string()
-                );
-            }
-            if wf.conversation.is_none() {
-                return Err(format!(
-                    "conversation_not_declared: workflow `{}` does not declare a `conversation` policy",
-                    wf.name
-                ));
-            }
-            Some(trimmed)
-        }
-    };
+    let normalized_conv_key = conversation_key.map(|k| k.trim().to_string());
 
-    let (events_tx, mut events_rx) = broadcast::channel(256);
-    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
-    let broker_c = broker.clone();
+    let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+    let session_id = session.unwrap_or_else(|| {
+        format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+    });
+    let executor_id = format!(
+        "cli-direct:{}:{}",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let lease_ttl_ms = effective_lease_ttl_ms();
+    let host = Arc::new(LocalSupervisorHost::new(
+        marklet_home.to_path_buf(),
+        store.clone(),
+        LeasePolicy::Ephemeral {
+            executor_id,
+            lease_ttl_ms,
+        },
+    ));
+    let supervisor = RunSupervisor::new(
+        SupervisorConfig::new(marklet_home.to_path_buf()),
+        store,
+        host,
+        Arc::new(LiveLlmAdapter),
+    );
+
+    let mut events_rx = supervisor.subscribe_events();
+    let broker_c = supervisor.approval_broker().clone();
+    let trace_evt = trace_id.clone();
 
     let evt_task = tokio::spawn(async move {
         while let Ok(evt) = events_rx.recv().await {
             match evt {
-                RunEvent::StepStreamDelta { delta, .. } if !json_output => {
+                RunEvent::StepStreamDelta {
+                    trace_id: tid,
+                    delta,
+                    ..
+                } if tid == trace_evt && !json_output => {
                     print!("{delta}");
                     let _ = io::stdout().flush();
                 }
-                RunEvent::StepFinished { step, .. } if !json_output => {
+                RunEvent::StepFinished {
+                    trace_id: tid,
+                    step,
+                    ..
+                } if tid == trace_evt && !json_output => {
                     if !step.output_text.is_empty() && step.step_type == "llm" {
                         println!();
                     }
@@ -518,7 +499,9 @@ async fn run_offline_direct(
                         step.latency_ms
                     );
                 }
-                RunEvent::ApprovalRequested { approval, .. } => {
+                RunEvent::ApprovalRequested { approval, .. }
+                    if approval.trace_id == trace_evt =>
+                {
                     if no_interactive {
                         let _ = broker_c
                             .decide(
@@ -563,10 +546,11 @@ async fn run_offline_direct(
                 }
                 RunEvent::HumanInputRequested {
                     request_id,
+                    trace_id: tid,
                     step_id,
                     form_schema,
                     ..
-                } => {
+                } if tid == trace_evt => {
                     eprintln!(
                         "\n[HUMAN INPUT REQUIRED] id={request_id} step=`{step_id}` schema={form_schema}"
                     );
@@ -577,95 +561,35 @@ async fn run_offline_direct(
         }
     });
 
-    let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
-    let session_id = session.unwrap_or_else(|| {
-        format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
-    });
-
-    let executor_id = format!(
-        "cli-direct:{}:{}",
-        std::process::id(),
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    );
-    let lease_ttl_ms = effective_lease_ttl_ms();
-    let renew_ms = effective_lease_renew_interval_ms(lease_ttl_ms);
     let cancel_token = CancellationToken::new();
-
-    // Ctrl-C / SIGINT cancels the cli-direct run cleanly so the DB row records `cancelled`.
+    let ctrl_c_sup = Arc::downgrade(&supervisor);
     let ctrl_c_token = cancel_token.clone();
-    let ctrl_c_broker = broker.clone();
     let ctrl_c_trace = trace_id.clone();
     let ctrl_c_task = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            ctrl_c_broker.cancel_for_trace(&ctrl_c_trace).await;
             ctrl_c_token.cancel();
-        }
-    });
-
-    // Renew executor lease while this cli-direct process is alive so a concurrent daemon
-    // does not mistake it for a dead run.
-    let lease_store = store.clone();
-    let lease_trace = trace_id.clone();
-    let lease_exec = executor_id.clone();
-    let lease_cancel = cancel_token.clone();
-    let lease_task = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(renew_ms));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await;
-        loop {
-            tokio::select! {
-                _ = lease_cancel.cancelled() => break,
-                _ = tick.tick() => {
-                    let new_exp = (Utc::now()
-                        + ChronoDuration::milliseconds(lease_ttl_ms as i64))
-                    .to_rfc3339();
-                    let _ = lease_store
-                        .renew_run_lease(&lease_trace, &lease_exec, &new_exp)
-                        .await;
-                }
+            if let Some(sup) = ctrl_c_sup.upgrade() {
+                let _ = sup.cancel_run(&ctrl_c_trace).await;
             }
         }
     });
 
-    let run = execute_workflow_run_with_options(
-        ExecuteRunParams {
-            trace_id,
-            session_id,
-            workspace: ws,
-            workflow: wf,
-            input,
-            source: "cli-direct".to_string(),
-            models,
-            default_model,
-            registry,
-            resolver,
-            redactor,
-            store,
-            approval_broker: broker,
-            events_tx,
-            approval_timeout_ms: marklet_core::config::workflow::DEFAULT_APPROVAL_TIMEOUT_MS,
-            cancel_token: Some(cancel_token),
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: normalized_conv_key,
-        },
-        None,
-        None,
-        RunExecutionOptions {
-            executor_id: Some(executor_id),
-            lease_ttl_ms: Some(lease_ttl_ms),
-            recovery: None,
-            already_inserted: false,
-            rerun_seed,
-            evolve_dispatcher: None,
-        },
-    )
-    .await?;
+    let run = supervisor
+        .run(&ws.id, workflow_name)
+        .trace_id(trace_id)
+        .session_id(session_id)
+        .input(input)
+        .source("cli-direct")
+        .maybe_conversation_key(normalized_conv_key)
+        .maybe_rerun_seed(rerun_seed)
+        .cancel_token(cancel_token)
+        .await
+        .map_err(|e| e.into_string());
 
     ctrl_c_task.abort();
-    lease_task.abort();
     evt_task.abort();
+    supervisor.shutdown().await;
+    let run = run?;
 
     if json_output {
         println!(

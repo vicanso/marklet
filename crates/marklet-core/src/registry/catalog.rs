@@ -6,12 +6,13 @@ use crate::config::connections::ConnectionConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::{ToolConfig, ToolType};
 use crate::config::workflow::parse_approval_timeout;
+use crate::evolution::tools::{candidate_tool_defs, evolution_tool_kind, EvolutionToolKind};
 
 use super::a2a::{A2aDiscoveredTool, A2aRegisteredToolKind};
-use super::builtins::builtin_tool_defs;
+use super::builtins::{builtin_tool_defs, BUILTIN_APPROVAL, BUILTIN_EVOLVE};
 use super::connections::{derive_connection_tools, resolve_connection_secret_str, DerivedConnectionTool};
 use super::mcp::McpDiscoveredTool;
-use super::{UnifiedToolInfo, UnifiedToolSource};
+use super::{ToolVisibility, UnifiedToolInfo, UnifiedToolSource};
 
 #[derive(Clone)]
 pub(super) enum ToolHandler {
@@ -24,6 +25,7 @@ pub(super) enum ToolHandler {
         name: &'static str,
         parameters: Value,
     },
+    Evolution(EvolutionToolKind),
     Mcp {
         server_name: String,
         tool_name: String,
@@ -39,6 +41,7 @@ pub(super) enum ToolHandler {
 #[derive(Clone)]
 pub(super) struct RegisteredTool {
     pub(super) info: UnifiedToolInfo,
+    pub(super) visibility: ToolVisibility,
     pub(super) handler: ToolHandler,
 }
 
@@ -77,6 +80,7 @@ fn tool_config_to_registered(tool: &ToolConfig) -> RegisteredTool {
             timeout_ms: tool.timeout_ms,
             max_output_chars: tool.max_output_chars,
         },
+        visibility: ToolVisibility::AllWorkflows,
         handler,
     }
 }
@@ -112,6 +116,7 @@ pub(super) fn build_registered_map(
             derived.name.clone(),
             RegisteredTool {
                 info,
+                visibility: ToolVisibility::AllWorkflows,
                 handler: ToolHandler::ConnectionDerived(derived),
             },
         );
@@ -137,7 +142,14 @@ pub(super) fn build_registered_map(
             tool_name: mcp_tool.tool_name,
             parameters: mcp_tool.parameters,
         };
-        next.insert(mcp_tool.qualified_name, RegisteredTool { info, handler });
+        next.insert(
+            mcp_tool.qualified_name,
+            RegisteredTool {
+                info,
+                visibility: ToolVisibility::AllWorkflows,
+                handler,
+            },
+        );
     }
     for (peer_name, a2a_tool) in a2a_discovered {
         let info = UnifiedToolInfo {
@@ -160,7 +172,14 @@ pub(super) fn build_registered_map(
             kind: a2a_tool.kind,
             parameters: a2a_tool.parameters_schema,
         };
-        next.insert(a2a_tool.tool_name, RegisteredTool { info, handler });
+        next.insert(
+            a2a_tool.tool_name,
+            RegisteredTool {
+                info,
+                visibility: ToolVisibility::AllWorkflows,
+                handler,
+            },
+        );
     }
     for def in builtin_tool_defs() {
         let info = UnifiedToolInfo {
@@ -176,16 +195,44 @@ pub(super) fn build_registered_map(
             timeout_ms: def.timeout_ms,
             max_output_chars: def.max_output_chars,
         };
+        let (visibility, handler) = match def.name {
+            BUILTIN_EVOLVE => (
+                ToolVisibility::UserWorkflowOnly,
+                ToolHandler::Evolution(EvolutionToolKind::BuiltinEvolve),
+            ),
+            BUILTIN_APPROVAL => (
+                ToolVisibility::UserWorkflowOnly,
+                ToolHandler::Evolution(EvolutionToolKind::BuiltinApproval),
+            ),
+            _ => (
+                ToolVisibility::AllWorkflows,
+                ToolHandler::Builtin {
+                    name: def.name,
+                    parameters: def.parameters,
+                },
+            ),
+        };
         next.insert(
             def.name.to_string(),
             RegisteredTool {
                 info,
-                handler: ToolHandler::Builtin {
-                    name: def.name,
-                    parameters: def.parameters,
-                },
+                visibility,
+                handler,
             },
         );
+    }
+    for info in candidate_tool_defs() {
+        if let Some(kind) = evolution_tool_kind(&info.name) {
+            let name = info.name.clone();
+            next.insert(
+                name,
+                RegisteredTool {
+                    info,
+                    visibility: ToolVisibility::BuiltinWorkflowOnly,
+                    handler: ToolHandler::Evolution(kind),
+                },
+            );
+        }
     }
     next
 }

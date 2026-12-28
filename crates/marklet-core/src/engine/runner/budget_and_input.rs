@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -31,109 +29,12 @@ tokio::task_local! {
     static ACTIVE_EVAL_SANDBOX: Arc<EvalSandbox>;
     pub(super) static ACTIVE_ANCESTOR_TIMERS: Vec<Arc<PausableActiveTimer>>;
     pub(super) static ACTIVE_LEASE_META: RunLeaseMeta;
-    pub(super) static ACTIVE_EVOLVE_DISPATCHER: Option<Arc<dyn EvolveDispatcher>>;
-}
-
-/// Request passed to an attached daemon `EvolveDispatcher` hook.
-#[derive(Debug, Clone)]
-pub struct EvolveDispatchRequest {
-    pub workspace_id: String,
-    pub target_workflow: String,
-    pub requirement: String,
-    pub seed_run_id: Option<String>,
-    pub model: Option<String>,
-    pub notify_tool: Option<String>,
-    pub notify_args: Option<Value>,
-}
-
-/// Request passed to `EvolveDispatcher::dispatch_evolve_revert` after a revert candidate
-/// has been staged and passed L1/L2 verification.
-#[derive(Debug, Clone)]
-pub struct EvolveRevertDispatchRequest {
-    pub workspace_id: String,
-    pub candidate_id: String,
-    pub target_workflow: String,
-    pub revision_id: String,
-    pub revision_summary: String,
-    pub notify_tool: Option<String>,
-    pub notify_args: Option<Value>,
-}
-
-/// Result returned by an attached daemon `EvolveDispatcher` hook.
-#[derive(Debug, Clone)]
-pub struct EvolveDispatchResult {
-    pub trace_id: String,
-    pub session_id: String,
-    pub candidate_id: String,
-    pub target_workflow: String,
-}
-
-/// Request passed to `EvolveDispatcher::dispatch_workspace_query` for read-only `/su` Q&A.
-#[derive(Debug, Clone)]
-pub struct WorkspaceQueryDispatchRequest {
-    pub workspace_id: String,
-    pub question: String,
-    pub target_workflow: Option<String>,
-    pub seed_run_id: Option<String>,
-    pub model: Option<String>,
-    pub notify_tool: Option<String>,
-    pub notify_args: Option<Value>,
-}
-
-/// Result returned by `EvolveDispatcher::dispatch_workspace_query`.
-#[derive(Debug, Clone)]
-pub struct WorkspaceQueryDispatchResult {
-    pub trace_id: String,
-    pub session_id: String,
-    pub target_workflow: String,
-}
-
-/// Hook allowing `DaemonState` to manage `builtin.evolve` async runs and post-promotion hot-reloads.
-pub trait EvolveDispatcher: Send + Sync {
-    fn dispatch_evolve<'a>(
-        &'a self,
-        req: EvolveDispatchRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>;
-
-    fn dispatch_evolve_revert<'a>(
-        &'a self,
-        req: EvolveRevertDispatchRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>;
-
-    fn dispatch_workspace_query<'a>(
-        &'a self,
-        _req: WorkspaceQueryDispatchRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<WorkspaceQueryDispatchResult, String>> + Send + 'a>>
-    {
-        Box::pin(async {
-            Err("dispatch_workspace_query not supported by this dispatcher".to_string())
-        })
-    }
-
-    fn reload_workspace<'a>(
-        &'a self,
-        workspace_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
-
-    fn cancel_run<'a>(
-        &'a self,
-        _trace_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async { Err("cancel_run not supported by this dispatcher".to_string()) })
-    }
-}
-
-pub(super) fn current_evolve_dispatcher() -> Option<Arc<dyn EvolveDispatcher>> {
-    ACTIVE_EVOLVE_DISPATCHER
-        .try_with(|v| v.clone())
-        .ok()
-        .flatten()
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct RunLeaseMeta {
-    pub(super) executor_id: Option<String>,
-    pub(super) lease_ttl_ms: Option<u64>,
+pub(crate) struct RunLeaseMeta {
+    pub(crate) executor_id: Option<String>,
+    pub(crate) lease_ttl_ms: Option<u64>,
 }
 
 pub(super) fn current_ancestor_timers() -> Vec<Arc<PausableActiveTimer>> {
@@ -142,7 +43,7 @@ pub(super) fn current_ancestor_timers() -> Vec<Arc<PausableActiveTimer>> {
         .unwrap_or_default()
 }
 
-pub(super) fn current_lease_meta() -> RunLeaseMeta {
+pub(crate) fn current_lease_meta() -> RunLeaseMeta {
     ACTIVE_LEASE_META
         .try_with(Clone::clone)
         .unwrap_or_default()
@@ -175,15 +76,17 @@ pub struct LoadedRerunSeed {
     pub last_output: Option<String>,
 }
 
-/// Optional lease, recovery, and daemon hook configuration for `execute_workflow_run_with_options`.
+/// Optional lease, recovery, supervisor, and LLM factory configuration for
+/// `execute_workflow_run_with_options`.
 #[derive(Clone, Default)]
-pub struct RunExecutionOptions {
+pub(crate) struct RunExecutionOptions {
     pub executor_id: Option<String>,
     pub lease_ttl_ms: Option<u64>,
     pub recovery: Option<RecoveryLaunchContext>,
     pub already_inserted: bool,
     pub rerun_seed: Option<DebugRerunSeed>,
-    pub evolve_dispatcher: Option<Arc<dyn EvolveDispatcher>>,
+    pub supervisor: Option<std::sync::Weak<crate::supervisor::RunSupervisor>>,
+    pub llm_factory: Option<Arc<dyn crate::llm::LlmProviderFactory>>,
 }
 
 impl fmt::Debug for RunExecutionOptions {
@@ -194,7 +97,8 @@ impl fmt::Debug for RunExecutionOptions {
             .field("recovery", &self.recovery)
             .field("already_inserted", &self.already_inserted)
             .field("rerun_seed", &self.rerun_seed)
-            .field("evolve_dispatcher", &self.evolve_dispatcher.is_some())
+            .field("supervisor", &self.supervisor.is_some())
+            .field("llm_factory", &self.llm_factory.is_some())
             .finish()
     }
 }
@@ -343,7 +247,7 @@ pub fn current_eval_sandbox() -> Option<Arc<EvalSandbox>> {
 }
 
 /// Executes a workflow run inside the provided sealed test sandbox task-local scope.
-pub async fn execute_workflow_run_in_sandbox(
+pub(crate) async fn execute_workflow_run_in_sandbox(
     params: ExecuteRunParams,
     origin: Option<RunOrigin>,
     sandbox: Arc<TestSandbox>,
@@ -354,7 +258,7 @@ pub async fn execute_workflow_run_in_sandbox(
 }
 
 /// Executes a workflow run inside the provided live eval sandbox task-local scope.
-pub async fn execute_workflow_run_in_eval_sandbox(
+pub(crate) async fn execute_workflow_run_in_eval_sandbox(
     params: ExecuteRunParams,
     origin: Option<RunOrigin>,
     sandbox: Arc<EvalSandbox>,
@@ -373,7 +277,7 @@ pub(super) fn is_test_isolation_error(err: &str) -> bool {
 
 /// Runtime parameters required to execute a single workflow or sub-workflow run.
 #[derive(Clone)]
-pub struct ExecuteRunParams {
+pub(crate) struct ExecuteRunParams {
     pub trace_id: String,
     pub session_id: String,
     pub workspace: WorkspaceRecord,

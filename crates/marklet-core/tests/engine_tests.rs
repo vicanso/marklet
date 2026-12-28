@@ -14,11 +14,37 @@ use marklet_core::config::workflow::{
 };
 use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
 use marklet_core::engine::events::{ApprovalStatus, RunEvent, RunStatus};
-use marklet_core::engine::runner::{execute_workflow_run, ExecuteRunParams};
+use marklet_core::llm::LiveLlmAdapter;
+use marklet_core::supervisor::{
+    HostWorkspaceSnapshot, LeasePolicy, RunLaunchBuilder, RunSupervisor, SupervisorConfig,
+    WorkflowTarget,
+};
 use marklet_core::registry::bash::execute_bash_tool;
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
 use marklet_core::store::starter::seed_workspace_files;
+
+fn snapshot_for_test(
+    workspace: WorkspaceRecord,
+    models: BTreeMap<String, marklet_core::config::models::ModelConfig>,
+    default_model: Option<String>,
+    registry: Arc<ToolRegistry>,
+    resolver: Arc<SecretResolver>,
+    redactor: Arc<SecretRedactor>,
+) -> HostWorkspaceSnapshot {
+    let ws_path = std::path::Path::new(&workspace.path);
+    HostWorkspaceSnapshot {
+        workspace_config: marklet_core::config::workspace::load_workspace_config(ws_path)
+            .unwrap_or_default(),
+        actors_file: marklet_core::config::actors::load_actors_yaml(ws_path).unwrap_or_default(),
+        workspace,
+        models,
+        default_model,
+        registry,
+        resolver,
+        redactor,
+    }
+}
 
 #[test]
 fn workflow_parse_and_static_fallthrough_guard() {
@@ -225,32 +251,54 @@ async fn end_to_end_workflow_with_mcp_approval_and_jsonl() {
         }
     });
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_e2e_1".to_string(),
-        session_id: "sess_e2e_1".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({
+    let run = {
+        let __trace_id: String = "trace_e2e_1".to_string();
+        let __session_id: String = "sess_e2e_1".to_string();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({
             "order_id": "ORD-2026001",
             "question": "键盘有按键异响，想申请全额退款"
-        }),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 10_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+        });
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 10_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .expect("run completes");
 
@@ -333,32 +381,54 @@ async fn approval_rejected_in_llm_loop_returns_graceful_reply() {
         }
     });
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_reject_llm".to_string(),
-        session_id: "sess_reject_llm".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({
+    let run = {
+        let __trace_id: String = "trace_reject_llm".to_string();
+        let __session_id: String = "sess_reject_llm".to_string();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({
             "order_id": "ORD-2026001",
             "question": "我想申请退款"
-        }),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 10_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+        });
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 10_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .expect("run finishes gracefully");
 
@@ -443,29 +513,51 @@ steps:
         }
     });
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_reject_tool".to_string(),
-        session_id: "sess_reject_tool".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({ "service": "checkout-api" }),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store,
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 10_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trace_reject_tool".to_string();
+        let __session_id: String = "sess_reject_tool".to_string();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({ "service": "checkout-api" });
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store;
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 10_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -671,29 +763,51 @@ visits={{loop.visits.classify}} steps={{loop.step_count}}
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_loop_1".to_string(),
-        session_id: "sess_loop_1".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 10_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trace_loop_1".to_string();
+        let __session_id: String = "sess_loop_1".to_string();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 10_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -1295,32 +1409,54 @@ steps:
     )
     .unwrap();
 
-    let run1 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_watch_1".to_string(),
-        session_id: "sess_watch_1".to_string(),
-        workspace: ws.clone(),
-        workflow: watcher_wf.clone(),
-        input: json!({
+    let run1 = {
+        let __trace_id: String = "trace_watch_1".to_string();
+        let __session_id: String = "sess_watch_1".to_string();
+        let __workspace = ws.clone();
+        let __workflow = watcher_wf.clone();
+        let __input = json!({
             "group": "研发技术支持群",
             "repo_path": PathBuf::from(env!("CARGO_MANIFEST_DIR")).display().to_string()
-        }),
-        source: "test".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+        });
+        let __source: String = "test".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run1.status, RunStatus::Completed);
@@ -1339,32 +1475,54 @@ steps:
     )
     .unwrap();
 
-    let run2 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_watch_2".to_string(),
-        session_id: "sess_watch_2".to_string(),
-        workspace: ws.clone(),
-        workflow: watcher_wf.clone(),
-        input: json!({
+    let run2 = {
+        let __trace_id: String = "trace_watch_2".to_string();
+        let __session_id: String = "sess_watch_2".to_string();
+        let __workspace = ws.clone();
+        let __workflow = watcher_wf.clone();
+        let __input = json!({
             "group": "研发技术支持群",
             "repo_path": PathBuf::from(env!("CARGO_MANIFEST_DIR")).display().to_string()
-        }),
-        source: "test".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 10000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+        });
+        let __source: String = "test".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 10000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run2.status, RunStatus::Completed, "run2 error: {:?}", run2.error);
@@ -1424,32 +1582,54 @@ steps:
     );
 
     // Run 3: re-poll exact same snapshot -> Checkpoint skips both items cleanly!
-    let run3 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_watch_3".to_string(),
-        session_id: "sess_watch_3".to_string(),
-        workspace: ws.clone(),
-        workflow: watcher_wf,
-        input: json!({
+    let run3 = {
+        let __trace_id: String = "trace_watch_3".to_string();
+        let __session_id: String = "sess_watch_3".to_string();
+        let __workspace = ws.clone();
+        let __workflow = watcher_wf;
+        let __input = json!({
             "group": "研发技术支持群",
             "repo_path": PathBuf::from(env!("CARGO_MANIFEST_DIR")).display().to_string()
-        }),
-        source: "test".to_string(),
-        models: BTreeMap::from_iter(models.into_iter()),
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+        });
+        let __source: String = "test".to_string();
+        let __models = BTreeMap::from_iter(models.into_iter());
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run3.status, RunStatus::Completed);
@@ -1543,29 +1723,51 @@ steps:
     let mut models = std::collections::BTreeMap::new();
     models.insert("mock-smart".to_string(), builtin_mock_model());
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_budget_1".to_string(),
-        session_id: "sess_budget_1".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({ "question": "为什么一直查不完？" }),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trace_budget_1".to_string();
+        let __session_id: String = "sess_budget_1".to_string();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({ "question": "为什么一直查不完？" });
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -2189,29 +2391,51 @@ Skipped.
         marklet_core::config::models::builtin_mock_model(),
     );
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_prev_1".to_string(),
-        session_id: "sess_prev_1".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trace_prev_1".to_string();
+        let __session_id: String = "sess_prev_1".to_string();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -2355,32 +2579,54 @@ hello
         }
     });
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_wildcard_1".to_string(),
-        session_id: "sess_wildcard_1".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({
+    let run = {
+        let __trace_id: String = "trace_wildcard_1".to_string();
+        let __session_id: String = "sess_wildcard_1".to_string();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({
             "order_id": "ORD-2026001",
             "question": "键盘有按键异响，想申请全额退款"
-        }),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 10_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+        });
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 10_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .expect("run completes");
 
@@ -2474,29 +2720,51 @@ Handled.
         "expected zero diagnostics (errors/warnings) for `type: end`, got: {diags_a:?}"
     );
 
-    let run_a = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_end_a".to_string(),
-        session_id: "sess_end_a".to_string(),
-        workspace: ws.clone(),
-        workflow: wf_a,
-        input: json!({}),
-        source: "test".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_a = {
+        let __trace_id: String = "trace_end_a".to_string();
+        let __session_id: String = "sess_end_a".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf_a;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -2538,29 +2806,51 @@ Handled.
         "expected zero diagnostics (errors/warnings) for `__end__`, got: {diags_b:?}"
     );
 
-    let run_b = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_end_b".to_string(),
-        session_id: "sess_end_b".to_string(),
-        workspace: ws,
-        workflow: wf_b,
-        input: json!({}),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_b = {
+        let __trace_id: String = "trace_end_b".to_string();
+        let __session_id: String = "sess_end_b".to_string();
+        let __workspace = ws;
+        let __workflow = wf_b;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -2847,29 +3137,51 @@ steps:
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
 
     // 1. Empty input `{}` fills defaults from `input_schema` and routes via `"q:"` to `fetch_source`.
-    let run_a = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_dual_a".to_string(),
-        session_id: "sess_dual_a".to_string(),
-        workspace: ws.clone(),
-        workflow: wf.clone(),
-        input: json!({}),
-        source: "test".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_a = {
+        let __trace_id: String = "trace_dual_a".to_string();
+        let __session_id: String = "sess_dual_a".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf.clone();
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -2890,29 +3202,51 @@ steps:
     );
 
     // 2. Non-empty `question` skips `fetch_source` (even with blank numeric string `max_age_minutes: ""`).
-    let run_b = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_dual_b".to_string(),
-        session_id: "sess_dual_b".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({ "question": "查询风险测评流程", "max_age_minutes": "" }),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_b = {
+        let __trace_id: String = "trace_dual_b".to_string();
+        let __session_id: String = "sess_dual_b".to_string();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({ "question": "查询风险测评流程", "max_age_minutes": "" });
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -3018,29 +3352,51 @@ steps:
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_wrap_1".to_string(),
-        session_id: "sess_wrap_1".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trace_wrap_1".to_string();
+        let __session_id: String = "sess_wrap_1".to_string();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -3192,29 +3548,51 @@ Reply briefly with ok.
         .await
         .unwrap();
 
-    let run_ok = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_within_budget".to_string(),
-        session_id: "sess_ok".to_string(),
-        workspace: ws.clone(),
-        workflow: wf_window.clone(),
-        input: json!({}),
-        source: "test".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_ok = {
+        let __trace_id: String = "trace_within_budget".to_string();
+        let __session_id: String = "sess_ok".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf_window.clone();
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run_ok.status, RunStatus::Completed, "err: {:?}", run_ok.error);
@@ -3253,29 +3631,51 @@ Reply briefly with ok.
         .await
         .unwrap();
 
-    let run_blocked = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_blocked_pre".to_string(),
-        session_id: "sess_blocked".to_string(),
-        workspace: ws.clone(),
-        workflow: wf_window,
-        input: json!({}),
-        source: "test".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_blocked = {
+        let __trace_id: String = "trace_blocked_pre".to_string();
+        let __session_id: String = "sess_blocked".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf_window;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run_blocked.status, RunStatus::Failed);
@@ -3315,29 +3715,51 @@ Say bye.
     )
     .unwrap();
 
-    let run_mid = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_mid_halt".to_string(),
-        session_id: "sess_mid".to_string(),
-        workspace: ws,
-        workflow: wf_per_run,
-        input: json!({}),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_mid = {
+        let __trace_id: String = "trace_mid_halt".to_string();
+        let __session_id: String = "sess_mid".to_string();
+        let __workspace = ws;
+        let __workflow = wf_per_run;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run_mid.status, RunStatus::Failed);
@@ -3534,29 +3956,51 @@ HAD_CONTENT
     .enumerate()
     {
         let trace_id = format!("trace_split_{idx}");
-        let run = execute_workflow_run(ExecuteRunParams {
-            trace_id: trace_id.clone(),
-            session_id: format!("sess_split_{idx}"),
-            workspace: ws.clone(),
-            workflow: wf_split.clone(),
-            input: json!({ "payload": payload }),
-            source: "test".to_string(),
-            models: models.clone(),
-            default_model: None,
-            registry: registry.clone(),
-            resolver: resolver.clone(),
-            redactor: redactor.clone(),
-            store: store.clone(),
-            approval_broker: broker.clone(),
-            events_tx: events_tx.clone(),
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-
-            actor: None,
-            conversation_key: None,
-        })
+        let run = {
+            let __trace_id: String = trace_id.clone();
+            let __session_id: String = format!("sess_split_{idx}");
+            let __workspace = ws.clone();
+            let __workflow = wf_split.clone();
+            let __input = json!({ "payload": payload });
+            let __source: String = "test".to_string();
+            let __models = models.clone();
+            let __default_model = None;
+            let __registry = registry.clone();
+            let __resolver = resolver.clone();
+            let __redactor = redactor.clone();
+            let __store = store.clone();
+            let __approval_broker = broker.clone();
+            let __events_tx = events_tx.clone();
+            let __approval_timeout_ms = 5_000;
+            let __cancel_token = None;
+            let __depth = 0;
+            let __parent_trace_id = None;
+            let __actor = None;
+            let __conversation_key = None;
+            let __home = __resolver.marklet_home().to_path_buf();
+            let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+            __cfg.approval_timeout_ms = __approval_timeout_ms;
+            let __sup = RunSupervisor::for_test_snapshot_with(
+                __cfg,
+                snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+                __store,
+                Arc::new(LiveLlmAdapter),
+                LeasePolicy::Unleased,
+            );
+            let __builder = __sup
+                .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+                .trace_id(__trace_id)
+                .session_id(__session_id)
+                .input(__input)
+                .source(__source)
+                .approval_timeout_ms(__approval_timeout_ms)
+                .maybe_cancel_token(__cancel_token)
+                .depth(__depth)
+                .maybe_parent_trace_id(__parent_trace_id)
+                .maybe_actor(__actor)
+                .maybe_conversation_key(__conversation_key);
+            async move { __builder.await.map_err(|e| e.into_string()) }
+        }
         .await
         .unwrap();
         assert_eq!(run.status, RunStatus::Completed, "err: {:?}", run.error);
@@ -3620,29 +4064,51 @@ NON_EMPTY_FALLBACK
     .enumerate()
     {
         let trace_id = format!("trace_prio_{idx}");
-        let run = execute_workflow_run(ExecuteRunParams {
-            trace_id: trace_id.clone(),
-            session_id: format!("sess_prio_{idx}"),
-            workspace: ws.clone(),
-            workflow: wf_priority.clone(),
-            input: json!({ "tag": tag }),
-            source: "test".to_string(),
-            models: models.clone(),
-            default_model: None,
-            registry: registry.clone(),
-            resolver: resolver.clone(),
-            redactor: redactor.clone(),
-            store: store.clone(),
-            approval_broker: broker.clone(),
-            events_tx: events_tx.clone(),
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-
-            actor: None,
-            conversation_key: None,
-        })
+        let run = {
+            let __trace_id: String = trace_id.clone();
+            let __session_id: String = format!("sess_prio_{idx}");
+            let __workspace = ws.clone();
+            let __workflow = wf_priority.clone();
+            let __input = json!({ "tag": tag });
+            let __source: String = "test".to_string();
+            let __models = models.clone();
+            let __default_model = None;
+            let __registry = registry.clone();
+            let __resolver = resolver.clone();
+            let __redactor = redactor.clone();
+            let __store = store.clone();
+            let __approval_broker = broker.clone();
+            let __events_tx = events_tx.clone();
+            let __approval_timeout_ms = 5_000;
+            let __cancel_token = None;
+            let __depth = 0;
+            let __parent_trace_id = None;
+            let __actor = None;
+            let __conversation_key = None;
+            let __home = __resolver.marklet_home().to_path_buf();
+            let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+            __cfg.approval_timeout_ms = __approval_timeout_ms;
+            let __sup = RunSupervisor::for_test_snapshot_with(
+                __cfg,
+                snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+                __store,
+                Arc::new(LiveLlmAdapter),
+                LeasePolicy::Unleased,
+            );
+            let __builder = __sup
+                .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+                .trace_id(__trace_id)
+                .session_id(__session_id)
+                .input(__input)
+                .source(__source)
+                .approval_timeout_ms(__approval_timeout_ms)
+                .maybe_cancel_token(__cancel_token)
+                .depth(__depth)
+                .maybe_parent_trace_id(__parent_trace_id)
+                .maybe_actor(__actor)
+                .maybe_conversation_key(__conversation_key);
+            async move { __builder.await.map_err(|e| e.into_string()) }
+        }
         .await
         .unwrap();
         assert_eq!(run.status, RunStatus::Completed, "err: {:?}", run.error);
@@ -4004,29 +4470,51 @@ steps:
     wf.timeout_secs = Some(1);
 
     let t0 = Instant::now();
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trace_timeout_1".to_string(),
-        session_id: "sess_timeout_1".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 10_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trace_timeout_1".to_string();
+        let __session_id: String = "sess_timeout_1".to_string();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 10_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     let elapsed = t0.elapsed();
@@ -4153,29 +4641,51 @@ attempts={{steps.call_flaky.meta.attempts}};err=[{{steps.call_flaky.error}}];ok=
     )
     .unwrap();
 
-    let run1 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_retry_pass".to_string(),
-        session_id: "sess_retry_pass".to_string(),
-        workspace: ws.clone(),
-        workflow: wf_pass,
-        input: json!({}),
-        source: "test".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run1 = {
+        let __trace_id: String = "trc_retry_pass".to_string();
+        let __session_id: String = "sess_retry_pass".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf_pass;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run1.status, RunStatus::Completed);
@@ -4220,29 +4730,51 @@ failed_status={{steps.always_bad.meta.status}};attempts={{steps.always_bad.meta.
     let mut wf_fail = wf_fail;
     wf_fail.steps[0].retry.as_mut().unwrap().backoff = "5ms".to_string();
 
-    let run2 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_retry_err".to_string(),
-        session_id: "sess_retry_err".to_string(),
-        workspace: ws,
-        workflow: wf_fail,
-        input: json!({}),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run2 = {
+        let __trace_id: String = "trc_retry_err".to_string();
+        let __session_id: String = "sess_retry_err".to_string();
+        let __workspace = ws;
+        let __workflow = wf_fail;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run2.status, RunStatus::Completed);
@@ -4343,29 +4875,51 @@ steps:
 
     let _ = marklet_core::shell_env::effective_path();
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_step_to".to_string(),
-        session_id: "sess_step_to".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trc_step_to".to_string();
+        let __session_id: String = "sess_step_to".to_string();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -4466,29 +5020,51 @@ RECOVERED
     )
     .unwrap();
 
-    let run_rej = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_rej_abort".to_string(),
-        session_id: "sess_rej_abort".to_string(),
-        workspace: ws.clone(),
-        workflow: wf_reject,
-        input: json!({}),
-        source: "test".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_rej = {
+        let __trace_id: String = "trc_rej_abort".to_string();
+        let __session_id: String = "sess_rej_abort".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf_reject;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     rejecter.await.unwrap();
@@ -4526,29 +5102,51 @@ RECOVERED
         cancel_clone.cancel();
     });
 
-    let run_can = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_can_abort".to_string(),
-        session_id: "sess_can_abort".to_string(),
-        workspace: ws,
-        workflow: wf_cancel,
-        input: json!({}),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: Some(cancel_token),
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_can = {
+        let __trace_id: String = "trc_can_abort".to_string();
+        let __session_id: String = "sess_can_abort".to_string();
+        let __workspace = ws;
+        let __workflow = wf_cancel;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = Some(cancel_token);
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run_can.status, RunStatus::Cancelled);
@@ -4646,29 +5244,51 @@ SHOULD_NOT_RUN
     )
     .unwrap();
 
-    let run1 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_fan_p0".to_string(),
-        session_id: "sess_fan_p0".to_string(),
-        workspace: ws.clone(),
-        workflow: wf,
-        input: json!({ "items": ["good", "bad"] }),
-        source: "test".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run1 = {
+        let __trace_id: String = "trc_fan_p0".to_string();
+        let __session_id: String = "sess_fan_p0".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf;
+        let __input = json!({ "items": ["good", "bad"] });
+        let __source: String = "test".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run1.status, RunStatus::Completed);
@@ -4699,29 +5319,51 @@ err={{steps.bad_fan.error}}
 "#,
     )
     .unwrap();
-    let run2 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_nonlist".to_string(),
-        session_id: "sess_nonlist".to_string(),
-        workspace: ws,
-        workflow: wf_non_list,
-        input: json!({ "scalar": "abc" }),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store,
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run2 = {
+        let __trace_id: String = "trc_nonlist".to_string();
+        let __session_id: String = "sess_nonlist".to_string();
+        let __workspace = ws;
+        let __workflow = wf_non_list;
+        let __input = json!({ "scalar": "abc" });
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store;
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run2.status, RunStatus::Completed);
@@ -4919,29 +5561,51 @@ steps:
     .unwrap();
 
     // 1. Valid child output unwraps cleanly into steps.child.output.answer & steps.child.meta.*
-    let run_ok = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_contract_ok".to_string(),
-        session_id: "sess_contract_ok".to_string(),
-        workspace: ws.clone(),
-        workflow: wf_parent.clone(),
-        input: json!({ "payload": r#"{"answer":"ok"}"# }),
-        source: "test".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_ok = {
+        let __trace_id: String = "trc_contract_ok".to_string();
+        let __session_id: String = "sess_contract_ok".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf_parent.clone();
+        let __input = json!({ "payload": r#"{"answer":"ok"}"# });
+        let __source: String = "test".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run_ok.status, RunStatus::Completed, "err: {:?}", run_ok.error);
@@ -4952,29 +5616,51 @@ steps:
     assert!(out_val["has_trace"].as_str().unwrap().starts_with("trc_"));
 
     // 2. Invalid child output fails child with output_schema_violation and routes parent on_error
-    let run_fallback = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_contract_fb".to_string(),
-        session_id: "sess_contract_fb".to_string(),
-        workspace: ws.clone(),
-        workflow: wf_parent,
-        input: json!({ "payload": "not valid json" }),
-        source: "test".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_fallback = {
+        let __trace_id: String = "trc_contract_fb".to_string();
+        let __session_id: String = "sess_contract_fb".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf_parent;
+        let __input = json!({ "payload": "not valid json" });
+        let __source: String = "test".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run_fallback.status, RunStatus::Completed);
@@ -4993,29 +5679,51 @@ steps:
     let strict_child_wf =
         parse_workflow_markdown(&std::fs::read_to_string(ws_dir.join("workflows/strict_child.md")).unwrap())
             .unwrap();
-    let run_child_bad = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_child_bad".to_string(),
-        session_id: "sess_child_bad".to_string(),
-        workspace: ws,
-        workflow: strict_child_wf,
-        input: json!({ "payload": r#"{"wrong":123}"# }),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store,
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_child_bad = {
+        let __trace_id: String = "trc_child_bad".to_string();
+        let __session_id: String = "sess_child_bad".to_string();
+        let __workspace = ws;
+        let __workflow = strict_child_wf;
+        let __input = json!({ "payload": r#"{"wrong":123}"# });
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store;
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run_child_bad.status, RunStatus::Failed);
@@ -5125,29 +5833,51 @@ steps:
     )
     .unwrap();
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_cm_1".to_string(),
-        session_id: "sess_cm_1".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({ "ch": "a" }),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trc_cm_1".to_string();
+        let __session_id: String = "sess_cm_1".to_string();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({ "ch": "a" });
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -5417,29 +6147,51 @@ Hello {{input.name}}
 
     let mut run_models = models.clone();
     run_models.insert("mock-smart".to_string(), builtin_mock_model());
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_default_model".to_string(),
-        session_id: "sess_default_model".to_string(),
-        workspace: ws.clone(),
-        workflow: llm_no_model.clone(),
-        input: json!({ "name": "world" }),
-        source: "test".to_string(),
-        models: run_models,
-        default_model: default_model.clone(),
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trc_default_model".to_string();
+        let __session_id: String = "sess_default_model".to_string();
+        let __workspace = ws.clone();
+        let __workflow = llm_no_model.clone();
+        let __input = json!({ "name": "world" });
+        let __source: String = "test".to_string();
+        let __models = run_models;
+        let __default_model = default_model.clone();
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run.status, RunStatus::Completed, "run.error={:?}", run.error);
@@ -5585,29 +6337,51 @@ Explain {{input.topic}} in three bullet points.
         marklet_core::config::models::builtin_mock_model(),
     );
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_sp_1".to_string(),
-        session_id: "sess_sp_1".to_string(),
-        workspace: ws,
-        workflow: parsed,
-        input: json!({ "topic": "Ownership in Rust" }),
-        source: "test".to_string(),
-        models,
-        default_model: Some("mock-smart".to_string()),
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trc_sp_1".to_string();
+        let __session_id: String = "sess_sp_1".to_string();
+        let __workspace = ws;
+        let __workflow = parsed;
+        let __input = json!({ "topic": "Ownership in Rust" });
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = Some("mock-smart".to_string());
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run.status, RunStatus::Completed, "run.error={:?}", run.error);
@@ -5885,29 +6659,51 @@ Captured {{steps.call_bad.error}}
 "#,
     )
     .unwrap();
-    let run_step = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_tool_out_step".to_string(),
-        session_id: "sess_tool_out_step".to_string(),
-        workspace: ws.clone(),
-        workflow: step_wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_step = {
+        let __trace_id: String = "trc_tool_out_step".to_string();
+        let __session_id: String = "sess_tool_out_step".to_string();
+        let __workspace = ws.clone();
+        let __workflow = step_wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run_step.status, RunStatus::Completed);
@@ -5936,29 +6732,51 @@ Call the tool to verify.
 "#,
     )
     .unwrap();
-    let run_llm = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_tool_out_llm".to_string(),
-        session_id: "sess_tool_out_llm".to_string(),
-        workspace: ws,
-        workflow: llm_wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run_llm = {
+        let __trace_id: String = "trc_tool_out_llm".to_string();
+        let __session_id: String = "sess_tool_out_llm".to_string();
+        let __workspace = ws;
+        let __workflow = llm_wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run_llm.status, RunStatus::Completed);
@@ -6170,29 +6988,51 @@ A=[{{context.a}}|{{context.a.last}}] B=[{{context.b.last}}]
     let (tx, _rx) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "tr_evict".to_string(),
-        session_id: "sess_evict".to_string(),
-        workspace: ws_rec,
-        workflow: wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store,
-        approval_broker: broker,
-        events_tx: tx,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "tr_evict".to_string();
+        let __session_id: String = "sess_evict".to_string();
+        let __workspace = ws_rec;
+        let __workflow = wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store;
+        let __approval_broker = broker;
+        let __events_tx = tx;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run.status, RunStatus::Completed, "run.error={:?}", run.error);
@@ -6574,29 +7414,51 @@ Look up topic {{input.topic}} using the helper workflow.
     let mut run_models = models;
     run_models.insert("mock-smart".to_string(), builtin_mock_model());
 
-    let parent_run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_wf_caller".to_string(),
-        session_id: "sess_wf_caller".to_string(),
-        workspace: ws_rec,
-        workflow: caller_wf,
-        input: json!({ "topic": "architecture" }),
-        source: "test".to_string(),
-        models: run_models,
-        default_model: Some("mock-smart".to_string()),
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx: tx,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let parent_run = {
+        let __trace_id: String = "trc_wf_caller".to_string();
+        let __session_id: String = "sess_wf_caller".to_string();
+        let __workspace = ws_rec;
+        let __workflow = caller_wf;
+        let __input = json!({ "topic": "architecture" });
+        let __source: String = "test".to_string();
+        let __models = run_models;
+        let __default_model = Some("mock-smart".to_string());
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = tx;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -6747,29 +7609,51 @@ Run gated_helper.
     let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
 
     // 1. Failing helper feeds ERROR: back to LLM and parent completes
-    let res1 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_wf_fail_recover".to_string(),
-        session_id: "sess_wf_fail_recover".to_string(),
-        workspace: ws_rec.clone(),
-        workflow: caller_fail_wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models: run_models.clone(),
-        default_model: Some("mock-smart".to_string()),
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: tx.clone(),
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let res1 = {
+        let __trace_id: String = "trc_wf_fail_recover".to_string();
+        let __session_id: String = "sess_wf_fail_recover".to_string();
+        let __workspace = ws_rec.clone();
+        let __workflow = caller_fail_wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = run_models.clone();
+        let __default_model = Some("mock-smart".to_string());
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = tx.clone();
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(res1.status, RunStatus::Completed, "{res1:?}");
@@ -6797,29 +7681,51 @@ Run gated_helper.
         }
     });
 
-    let res2 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_wf_gate_reject".to_string(),
-        session_id: "sess_wf_gate_reject".to_string(),
-        workspace: ws_rec,
-        workflow: caller_gate_wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models: run_models,
-        default_model: Some("mock-smart".to_string()),
-        registry,
-        resolver,
-        redactor,
-        store,
-        approval_broker: broker,
-        events_tx: tx,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let res2 = {
+        let __trace_id: String = "trc_wf_gate_reject".to_string();
+        let __session_id: String = "sess_wf_gate_reject".to_string();
+        let __workspace = ws_rec;
+        let __workflow = caller_gate_wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = run_models;
+        let __default_model = Some("mock-smart".to_string());
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store;
+        let __approval_broker = broker;
+        let __events_tx = tx;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(res2.status, RunStatus::Rejected, "{res2:?}");
@@ -7078,36 +7984,58 @@ steps:
 
     let (tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
-    let run1 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_conc_order".to_string(),
-        session_id: "sess_conc_order".to_string(),
-        workspace: ws_rec.clone(),
-        workflow: wf_order,
-        input: json!({
+    let run1 = {
+        let __trace_id: String = "trc_conc_order".to_string();
+        let __session_id: String = "sess_conc_order".to_string();
+        let __workspace = ws_rec.clone();
+        let __workflow = wf_order;
+        let __input = json!({
             "items": [
                 { "delay": "0.12", "id": "zero" },
                 { "delay": "0.08", "id": "one" },
                 { "delay": "0.04", "id": "two" },
                 { "delay": "0.01", "id": "three" }
             ]
-        }),
-        source: "test".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx: tx,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+        });
+        let __source: String = "test".to_string();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = tx;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run1.status, RunStatus::Completed, "{run1:?}");
@@ -7164,36 +8092,58 @@ steps:
         }
     });
 
-    let run2 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_conc_reject".to_string(),
-        session_id: "sess_conc_reject".to_string(),
-        workspace: ws_rec,
-        workflow: wf_reject,
-        input: json!({
+    let run2 = {
+        let __trace_id: String = "trc_conc_reject".to_string();
+        let __session_id: String = "sess_conc_reject".to_string();
+        let __workspace = ws_rec;
+        let __workflow = wf_reject;
+        let __input = json!({
             "items": [
                 { "id": "a" },
                 { "id": "b" },
                 { "id": "c" },
                 { "id": "d" }
             ]
-        }),
-        source: "test".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store,
-        approval_broker: broker2,
-        events_tx: tx2,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+        });
+        let __source: String = "test".to_string();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store;
+        let __approval_broker = broker2;
+        let __events_tx = tx2;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run2.status, RunStatus::Rejected, "{run2:?}");
@@ -7313,29 +8263,51 @@ ctx=[{{context}}] m1={{steps.m1.output}} m3={{steps.m3.output}} k1={{state.k1}} 
 
     let (tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
-    let run1 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_par_route".to_string(),
-        session_id: "sess_par_route".to_string(),
-        workspace: ws_rec.clone(),
-        workflow: wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx: tx,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run1 = {
+        let __trace_id: String = "trc_par_route".to_string();
+        let __session_id: String = "sess_par_route".to_string();
+        let __workspace = ws_rec.clone();
+        let __workflow = wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = tx;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run1.status, RunStatus::Completed, "{run1:?}");
@@ -7408,29 +8380,51 @@ g1={{steps.g1.output}} g2={{steps.g2.output}}
 
     let (tx2, _) = broadcast::channel(64);
     let broker2 = Arc::new(ApprovalBroker::new(tx2.clone(), store.clone()));
-    let run2 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_par_limit".to_string(),
-        session_id: "sess_par_limit".to_string(),
-        workspace: ws_rec.clone(),
-        workflow: wf_loop_and_gate,
-        input: json!({}),
-        source: "test".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker2,
-        events_tx: tx2,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run2 = {
+        let __trace_id: String = "trc_par_limit".to_string();
+        let __session_id: String = "sess_par_limit".to_string();
+        let __workspace = ws_rec.clone();
+        let __workflow = wf_loop_and_gate;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker2;
+        let __events_tx = tx2;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run2.status, RunStatus::Completed, "{run2:?}");
@@ -7483,29 +8477,51 @@ steps:
             }
         }
     });
-    let run3 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_par_reject".to_string(),
-        session_id: "sess_par_reject".to_string(),
-        workspace: ws_rec,
-        workflow: wf_gate,
-        input: json!({}),
-        source: "test".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store,
-        approval_broker: broker3,
-        events_tx: tx3,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run3 = {
+        let __trace_id: String = "trc_par_reject".to_string();
+        let __session_id: String = "sess_par_reject".to_string();
+        let __workspace = ws_rec;
+        let __workflow = wf_gate;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store;
+        let __approval_broker = broker3;
+        let __events_tx = tx3;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run3.status, RunStatus::Rejected, "{run3:?}");
@@ -7613,29 +8629,51 @@ steps:
         }
     });
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_apr_edit".to_string(),
-        session_id: "sess_apr_edit".to_string(),
-        workspace: ws_rec,
-        workflow: wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx: tx,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trc_apr_edit".to_string();
+        let __session_id: String = "sess_apr_edit".to_string();
+        let __workspace = ws_rec;
+        let __workflow = wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = tx;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run.status, RunStatus::Completed, "{run:?}");
@@ -7764,29 +8802,51 @@ deploying {{steps.ask_env.output.env}}
         }
     });
 
-    let run1 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_inp_ok".to_string(),
-        session_id: "sess_inp_ok".to_string(),
-        workspace: ws_rec.clone(),
-        workflow: valid_wf,
-        input: json!({ "svc": "api" }),
-        source: "test".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: tx.clone(),
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run1 = {
+        let __trace_id: String = "trc_inp_ok".to_string();
+        let __session_id: String = "sess_inp_ok".to_string();
+        let __workspace = ws_rec.clone();
+        let __workflow = valid_wf;
+        let __input = json!({ "svc": "api" });
+        let __source: String = "test".to_string();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = tx.clone();
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run1.status, RunStatus::Completed, "{run1:?}");
@@ -7816,29 +8876,51 @@ timedout={{steps.wait_user.error}}
     )
     .unwrap();
 
-    let run2 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_inp_to".to_string(),
-        session_id: "sess_inp_to".to_string(),
-        workspace: ws_rec,
-        workflow: timeout_wf,
-        input: json!({}),
-        source: "test".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store,
-        approval_broker: broker,
-        events_tx: tx,
-        approval_timeout_ms: 5000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run2 = {
+        let __trace_id: String = "trc_inp_to".to_string();
+        let __session_id: String = "sess_inp_to".to_string();
+        let __workspace = ws_rec;
+        let __workflow = timeout_wf;
+        let __input = json!({});
+        let __source: String = "test".to_string();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store;
+        let __approval_broker = broker;
+        let __events_tx = tx;
+        let __approval_timeout_ms = 5000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run2.status, RunStatus::Completed, "{run2:?}");
@@ -8698,29 +9780,51 @@ Prepare check
     });
 
     let caller_wf = parse_workflow_markdown(&std::fs::read_to_string(wf_dir.join("top_caller.md")).unwrap()).unwrap();
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_roundtrip_1".to_string(),
-        session_id: "ses_roundtrip_1".to_string(),
-        workspace: ws_rec.clone(),
-        workflow: caller_wf,
-        input: json!({}),
-        source: "manual".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: persistent_store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trc_roundtrip_1".to_string();
+        let __session_id: String = "ses_roundtrip_1".to_string();
+        let __workspace = ws_rec.clone();
+        let __workflow = caller_wf;
+        let __input = json!({});
+        let __source: String = "manual".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = persistent_store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     approver.await.unwrap();
@@ -8800,29 +9904,51 @@ Notify ops team
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
     });
-    let llm_run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_llm_apr_1".to_string(),
-        session_id: "ses_llm_apr_1".to_string(),
-        workspace: ws_rec.clone(),
-        workflow: llm_wf,
-        input: json!({}),
-        source: "manual".to_string(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: persistent_store.clone(),
-        approval_broker: broker2,
-        events_tx: ev_tx2,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-
-        actor: None,
-        conversation_key: None,
-    })
+    let llm_run = {
+        let __trace_id: String = "trc_llm_apr_1".to_string();
+        let __session_id: String = "ses_llm_apr_1".to_string();
+        let __workspace = ws_rec.clone();
+        let __workflow = llm_wf;
+        let __input = json!({});
+        let __source: String = "manual".to_string();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = persistent_store.clone();
+        let __approval_broker = broker2;
+        let __events_tx = ev_tx2;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     approver2.await.unwrap();
@@ -9733,28 +10859,51 @@ steps:
     let (events_tx, _) = broadcast::channel(32);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_sql_limit".to_string(),
-        session_id: "ses_sql_limit".to_string(),
-        workspace: ws_rec,
-        workflow: wf,
-        input: json!({}),
-        source: "cli".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trc_sql_limit".to_string();
+        let __session_id: String = "ses_sql_limit".to_string();
+        let __workspace = ws_rec;
+        let __workflow = wf;
+        let __input = json!({});
+        let __source: String = "cli".to_string();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run.status, RunStatus::Completed, "err: {:?}", run.error);
@@ -9876,33 +11025,56 @@ steps:
     let guarded_wf = parse_workflow_markdown(&std::fs::read_to_string(ws.join("workflows/guarded.md")).unwrap()).unwrap();
 
     // 1. Unauthorized guest fails BEFORE any step executes
-    let denied = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_guest_denied".to_string(),
-        session_id: "ses_actors".to_string(),
-        workspace: ws_rec.clone(),
-        workflow: guarded_wf.clone(),
-        input: json!({}),
-        source: "api".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: Some(Actor {
+    let denied = {
+        let __trace_id: String = "trc_guest_denied".to_string();
+        let __session_id: String = "ses_actors".to_string();
+        let __workspace = ws_rec.clone();
+        let __workflow = guarded_wf.clone();
+        let __input = json!({});
+        let __source: String = "api".to_string();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = Some(Actor {
             kind: ActorKind::User,
             id: "guest".to_string(),
             display_name: None,
             groups: Vec::new(),
-        }),
-        conversation_key: None,
-    })
+        });
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(denied.status, RunStatus::Failed);
@@ -9915,33 +11087,56 @@ steps:
     assert!(denied_detail.steps.is_empty(), "expected 0 executed steps");
 
     // 2. Group member `alice@acme.com` succeeds with resolved groups in RunRecord, template & ctx.run.actor
-    let allowed = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_alice_ok".to_string(),
-        session_id: "ses_actors".to_string(),
-        workspace: ws_rec.clone(),
-        workflow: guarded_wf.clone(),
-        input: json!({}),
-        source: "api".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: Some(Actor {
+    let allowed = {
+        let __trace_id: String = "trc_alice_ok".to_string();
+        let __session_id: String = "ses_actors".to_string();
+        let __workspace = ws_rec.clone();
+        let __workflow = guarded_wf.clone();
+        let __input = json!({});
+        let __source: String = "api".to_string();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = Some(Actor {
             kind: ActorKind::User,
             id: "alice@acme.com".to_string(),
             display_name: Some("Alice".to_string()),
             groups: Vec::new(),
-        }),
-        conversation_key: None,
-    })
+        });
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(allowed.status, RunStatus::Completed, "{:?}", allowed.error);
@@ -9979,28 +11174,51 @@ Denied cleanly: {{steps.narrow_deny.error}}
 "#,
     )
     .unwrap();
-    let local_run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_local_narrow".to_string(),
-        session_id: "ses_actors".to_string(),
-        workspace: ws_rec,
-        workflow: caller_local,
-        input: json!({}),
-        source: "studio".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store,
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let local_run = {
+        let __trace_id: String = "trc_local_narrow".to_string();
+        let __session_id: String = "ses_actors".to_string();
+        let __workspace = ws_rec;
+        let __workflow = caller_local;
+        let __input = json!({});
+        let __source: String = "studio".to_string();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store;
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(local_run.status, RunStatus::Completed, "{:?}", local_run.error);
@@ -10252,28 +11470,51 @@ EMPTY_ROUTED non_empty={{steps.non_empty_q.meta.empty}} zero={{steps.zero_q.meta
     )
     .unwrap();
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_meta_empty".to_string(),
-        session_id: "ses_meta_empty".to_string(),
-        workspace: ws_rec,
-        workflow: wf,
-        input: json!({}),
-        source: "studio".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store,
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trc_meta_empty".to_string();
+        let __session_id: String = "ses_meta_empty".to_string();
+        let __workspace = ws_rec;
+        let __workflow = wf;
+        let __input = json!({});
+        let __source: String = "studio".to_string();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store;
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
@@ -10288,7 +11529,7 @@ EMPTY_ROUTED non_empty={{steps.non_empty_q.meta.empty}} zero={{steps.zero_q.meta
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_phase8a_exec_params(
+fn build_phase8a_run(
     trace_id: &str,
     ws_rec: WorkspaceRecord,
     workflow: marklet_core::config::workflow::ParsedWorkflow,
@@ -10302,29 +11543,25 @@ fn build_phase8a_exec_params(
     events_tx: broadcast::Sender<RunEvent>,
     actor: Option<marklet_core::config::actors::Actor>,
     conversation_key: Option<String>,
-) -> ExecuteRunParams {
-    ExecuteRunParams {
-        trace_id: trace_id.to_string(),
-        session_id: format!("sess_{trace_id}"),
-        workspace: ws_rec,
-        workflow,
-        input,
-        source: "api".to_string(),
-        models,
-        default_model: Some("mock-smart".to_string()),
-        registry,
-        resolver,
-        redactor,
+) -> RunLaunchBuilder {
+    let mut cfg = SupervisorConfig::new(resolver.marklet_home().to_path_buf())
+        .with_events_and_broker(events_tx, broker);
+    cfg.approval_timeout_ms = 5_000;
+    let sup = RunSupervisor::for_test_snapshot_with(
+        cfg,
+        snapshot_for_test(ws_rec.clone(), models, Some("mock-smart".to_string()), registry, resolver, redactor),
         store,
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor,
-        conversation_key,
-    }
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
+    sup.run(&ws_rec.id, WorkflowTarget::Parsed(workflow))
+        .trace_id(trace_id.to_string())
+        .session_id(format!("sess_{trace_id}"))
+        .input(input)
+        .source("api")
+        .approval_timeout_ms(5_000)
+        .maybe_actor(actor)
+        .maybe_conversation_key(conversation_key)
 }
 
 #[test]
@@ -10703,7 +11940,7 @@ steps:
     });
 
     // Run 1: asks "上周" with secret in input; starts empty and appends structured output.
-    let run1 = execute_workflow_run(build_phase8a_exec_params(
+    let run1 = { let __b = build_phase8a_run(
         "trc_follow_1",
         ws_rec.clone(),
         wf.clone(),
@@ -10717,7 +11954,7 @@ steps:
         events_tx.clone(),
         actor.clone(),
         Some("chat-1".to_string()),
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(run1.status, RunStatus::Completed, "{:?}", run1.error);
@@ -10725,7 +11962,7 @@ steps:
     assert_eq!(run1.conversation_owner.as_deref(), Some("follow_wf"));
 
     // Run 2: follow-up "那上上周呢？" on same key reads Run 1 structured output via template & TS ctx.
-    let run2 = execute_workflow_run(build_phase8a_exec_params(
+    let run2 = { let __b = build_phase8a_run(
         "trc_follow_2",
         ws_rec.clone(),
         wf.clone(),
@@ -10739,7 +11976,7 @@ steps:
         events_tx.clone(),
         actor.clone(),
         Some("chat-1".to_string()),
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(run2.status, RunStatus::Completed, "{:?}", run2.error);
@@ -10757,7 +11994,7 @@ steps:
     assert!(tr2.contains("[REDACTED]"), "{tr2}");
 
     // Run 3 without any conversation_key runs normally with `ctx.run.conversation === null` and never appends.
-    let run_nokey = execute_workflow_run(build_phase8a_exec_params(
+    let run_nokey = { let __b = build_phase8a_run(
         "trc_follow_nokey",
         ws_rec.clone(),
         wf.clone(),
@@ -10771,7 +12008,7 @@ steps:
         events_tx.clone(),
         actor.clone(),
         None,
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(run_nokey.status, RunStatus::Completed, "{:?}", run_nokey.error);
@@ -10782,7 +12019,7 @@ steps:
     assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "follow_wf", "chat-1").await.unwrap(), 2);
 
     // Run 4 with a long input exceeds `max_chars: 500`, so Run 5 sees oldest turns trimmed while staying <= 500 chars.
-    let run4 = execute_workflow_run(build_phase8a_exec_params(
+    let run4 = { let __b = build_phase8a_run(
         "trc_follow_4",
         ws_rec.clone(),
         wf.clone(),
@@ -10796,11 +12033,11 @@ steps:
         events_tx.clone(),
         actor.clone(),
         Some("chat-1".to_string()),
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(run4.status, RunStatus::Completed, "{:?}", run4.error);
-    let run5 = execute_workflow_run(build_phase8a_exec_params(
+    let run5 = { let __b = build_phase8a_run(
         "trc_follow_5",
         ws_rec.clone(),
         wf.clone(),
@@ -10814,7 +12051,7 @@ steps:
         events_tx.clone(),
         actor,
         Some("chat-1".to_string()),
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(run5.status, RunStatus::Completed, "{:?}", run5.error);
@@ -10825,7 +12062,7 @@ steps:
     assert!(!tr5.contains("2026-11-23..2026-11-29"), "oldest turn should be dropped: {tr5}");
 
     // Runtime checks: empty key -> conversation_key_empty; workflow lacking policy -> conversation_not_declared.
-    let err_empty = execute_workflow_run(build_phase8a_exec_params(
+    let err_empty = { let __b = build_phase8a_run(
         "trc_empty_key",
         ws_rec.clone(),
         wf,
@@ -10839,13 +12076,13 @@ steps:
         events_tx.clone(),
         None,
         Some("   ".to_string()),
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap_err();
     assert!(err_empty.starts_with("conversation_key_empty:"), "{err_empty}");
 
     let plain_wf = parse_workflow_markdown("---\nname: no_conv\nsteps:\n  - id: done\n    type: end\n    terminal: true\n---\n").unwrap();
-    let err_undecl = execute_workflow_run(build_phase8a_exec_params(
+    let err_undecl = { let __b = build_phase8a_run(
         "trc_undecl",
         ws_rec,
         plain_wf,
@@ -10859,7 +12096,7 @@ steps:
         events_tx,
         None,
         Some("chat-1".to_string()),
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap_err();
     assert!(err_undecl.starts_with("conversation_not_declared:"), "{err_undecl}");
@@ -10942,7 +12179,7 @@ steps:
     let models = BTreeMap::from([("mock-smart".to_string(), builtin_mock_model())]);
 
     // 1. Start Run A1 (gated) holding key "key-A".
-    let h_a1 = tokio::spawn(execute_workflow_run(build_phase8a_exec_params(
+    let h_a1 = tokio::spawn({ let __b = build_phase8a_run(
         "trc_fifo_a1",
         ws_rec.clone(),
         wf.clone(),
@@ -10956,7 +12193,7 @@ steps:
         events_tx.clone(),
         None,
         Some("key-A".to_string()),
-    )));
+    ); async move { __b.await.map_err(|e| e.into_string()) } });
 
     // Wait until A1 reaches ApprovalRequested (it holds key-A lock).
     let approval_id = loop {
@@ -10973,7 +12210,7 @@ steps:
     };
 
     // 2. While A1 holds key-A, spawn A2 & A3 on key-A (queued FIFO) AND B1 on key-B (concurrent).
-    let h_a2 = tokio::spawn(execute_workflow_run(build_phase8a_exec_params(
+    let h_a2 = tokio::spawn({ let __b = build_phase8a_run(
         "trc_fifo_a2",
         ws_rec.clone(),
         wf.clone(),
@@ -10987,7 +12224,7 @@ steps:
         events_tx.clone(),
         None,
         Some("key-A".to_string()),
-    )));
+    ); async move { __b.await.map_err(|e| e.into_string()) } });
     // Wait until A2 persists Queued before spawning A3 so FIFO ordering (A2 before A3) is deterministic.
     let mut a2_queued_event = false;
     while !a2_queued_event {
@@ -11005,7 +12242,7 @@ steps:
         }
     }
 
-    let h_a3 = tokio::spawn(execute_workflow_run(build_phase8a_exec_params(
+    let h_a3 = tokio::spawn({ let __b = build_phase8a_run(
         "trc_fifo_a3",
         ws_rec.clone(),
         wf.clone(),
@@ -11019,10 +12256,10 @@ steps:
         events_tx.clone(),
         None,
         Some("key-A".to_string()),
-    )));
+    ); async move { __b.await.map_err(|e| e.into_string()) } });
 
     // Key B runs and finishes WITHOUT waiting for key A's approval!
-    let run_b1 = execute_workflow_run(build_phase8a_exec_params(
+    let run_b1 = { let __b = build_phase8a_run(
         "trc_fifo_b1",
         ws_rec.clone(),
         wf,
@@ -11036,7 +12273,7 @@ steps:
         events_tx,
         None,
         Some("key-B".to_string()),
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(run_b1.status, RunStatus::Completed, "{:?}", run_b1.error);
@@ -11200,7 +12437,7 @@ not_valid_json
         .unwrap();
 
     // New run lazily expires the stale row -> starts fresh (`prev_len == 0`) and stores only Turn 1!
-    let r_fresh = execute_workflow_run(build_phase8a_exec_params(
+    let r_fresh = { let __b = build_phase8a_run(
         "trc_fresh_1",
         ws_rec.clone(),
         wf.clone(),
@@ -11214,7 +12451,7 @@ not_valid_json
         events_tx.clone(),
         None,
         Some("ttl-k".to_string()),
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(r_fresh.status, RunStatus::Completed, "{:?}", r_fresh.error);
@@ -11224,7 +12461,7 @@ not_valid_json
     assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "trim_ttl_wf", "ttl-k").await.unwrap(), 1);
 
     // 2. Failed mid-step never appends.
-    let r_fail = execute_workflow_run(build_phase8a_exec_params(
+    let r_fail = { let __b = build_phase8a_run(
         "trc_err_fail",
         ws_rec.clone(),
         wf.clone(),
@@ -11238,13 +12475,13 @@ not_valid_json
         events_tx.clone(),
         None,
         Some("ttl-k".to_string()),
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(r_fail.status, RunStatus::Failed);
 
     // 3. Output schema violation never appends.
-    let r_bad_schema = execute_workflow_run(build_phase8a_exec_params(
+    let r_bad_schema = { let __b = build_phase8a_run(
         "trc_err_schema",
         ws_rec.clone(),
         wf.clone(),
@@ -11258,14 +12495,14 @@ not_valid_json
         events_tx.clone(),
         None,
         Some("ttl-k".to_string()),
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(r_bad_schema.status, RunStatus::Failed);
     assert!(r_bad_schema.error.as_deref().unwrap_or("").starts_with("output_schema_violation:"));
 
     // 4. Rejected approval never appends.
-    let h_rej = tokio::spawn(execute_workflow_run(build_phase8a_exec_params(
+    let h_rej = tokio::spawn({ let __b = build_phase8a_run(
         "trc_err_rej",
         ws_rec.clone(),
         wf.clone(),
@@ -11279,7 +12516,7 @@ not_valid_json
         events_tx.clone(),
         None,
         Some("ttl-k".to_string()),
-    )));
+    ); async move { __b.await.map_err(|e| e.into_string()) } });
     let rej_aid = loop {
         if let RunEvent::ApprovalRequested { approval, .. } = events_rx.recv().await.unwrap() {
             if approval.trace_id == "trc_err_rej" {
@@ -11304,7 +12541,7 @@ not_valid_json
 
     // 5. Cancelled run never appends.
     let cancel_tok = tokio_util::sync::CancellationToken::new();
-    let mut p_cancel = build_phase8a_exec_params(
+    let p_cancel = build_phase8a_run(
         "trc_err_cancel",
         ws_rec.clone(),
         wf.clone(),
@@ -11319,8 +12556,8 @@ not_valid_json
         None,
         Some("ttl-k".to_string()),
     );
-    p_cancel.cancel_token = Some(cancel_tok.clone());
-    let h_can = tokio::spawn(execute_workflow_run(p_cancel));
+    let p_cancel = p_cancel.cancel_token(cancel_tok.clone());
+    let h_can = tokio::spawn(async move { p_cancel.await.map_err(|e| e.into_string()) });
     loop {
         if let RunEvent::ApprovalRequested { approval, .. } = events_rx.recv().await.unwrap() {
             if approval.trace_id == "trc_err_cancel" {
@@ -11342,7 +12579,7 @@ not_valid_json
 
     // 6. Execute 3 more completed turns (total 4 = `max_turns + 2`), trimming to newest 2!
     for i in 2..=4 {
-        let r = execute_workflow_run(build_phase8a_exec_params(
+        let r = { let __b = build_phase8a_run(
             &format!("trc_fresh_{i}"),
             ws_rec.clone(),
             wf.clone(),
@@ -11356,7 +12593,7 @@ not_valid_json
             events_tx.clone(),
             None,
             Some("ttl-k".to_string()),
-        ))
+        ); async move { __b.await.map_err(|e| e.into_string()) } }
         .await
         .unwrap();
         assert_eq!(r.status, RunStatus::Completed);
@@ -11531,7 +12768,7 @@ Look up info using the helper workflow.
     // Turn 1 sets `P` turn 1 & `K2` turn 1; Turn 2 verifies `child_ro` reads `P` (1 turn) without appending,
     // `llm.workflows` child (`child_ro`) inherits `P` read-only and never appends, and `child_own` reads/appends only `K2`!
     for (idx, msg) in ["first", "second"].into_iter().enumerate() {
-        let r = execute_workflow_run(build_phase8a_exec_params(
+        let r = { let __b = build_phase8a_run(
             &format!("trc_parent_{idx}"),
             ws_rec.clone(),
             parent_wf.clone(),
@@ -11545,7 +12782,7 @@ Look up info using the helper workflow.
             events_tx.clone(),
             None,
             Some("P".to_string()),
-        ))
+        ); async move { __b.await.map_err(|e| e.into_string()) } }
         .await
         .unwrap();
         assert_eq!(r.status, RunStatus::Completed, "{:?}", r.error);
@@ -11571,7 +12808,7 @@ Look up info using the helper workflow.
 
     // Test queued sub-workflow step timeout: hold `gated_child` lock on `K_held`, call with `timeout: 200ms`.
     let gated_wf = parse_workflow_markdown(&std::fs::read_to_string(ws.join("workflows/gated_child.md")).unwrap()).unwrap();
-    let h_hold = tokio::spawn(execute_workflow_run(build_phase8a_exec_params(
+    let h_hold = tokio::spawn({ let __b = build_phase8a_run(
         "trc_hold_kheld",
         ws_rec.clone(),
         gated_wf,
@@ -11585,7 +12822,7 @@ Look up info using the helper workflow.
         events_tx.clone(),
         None,
         Some("K_held".to_string()),
-    )));
+    ); async move { __b.await.map_err(|e| e.into_string()) } });
     let hold_aid = loop {
         if let RunEvent::ApprovalRequested { approval, .. } = events_rx.recv().await.unwrap() {
             if approval.trace_id == "trc_hold_kheld" {
@@ -11610,7 +12847,7 @@ steps:
 "#,
     )
     .unwrap();
-    let r_to = execute_workflow_run(build_phase8a_exec_params(
+    let r_to = { let __b = build_phase8a_run(
         "trc_caller_timeout",
         ws_rec.clone(),
         timeout_caller,
@@ -11624,7 +12861,7 @@ steps:
         events_tx,
         None,
         None,
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(r_to.status, RunStatus::Failed);
@@ -11702,7 +12939,7 @@ steps:
 
     // 1. Run 1 holds lock on key "cap-k".
     let cancel_rest = tokio_util::sync::CancellationToken::new();
-    let h1 = tokio::spawn(execute_workflow_run(build_phase8a_exec_params(
+    let h1 = tokio::spawn({ let __b = build_phase8a_run(
         "trc_cap_1",
         ws_rec.clone(),
         wf.clone(),
@@ -11716,7 +12953,7 @@ steps:
         events_tx.clone(),
         None,
         Some("cap-k".to_string()),
-    )));
+    ); async move { __b.await.map_err(|e| e.into_string()) } });
     let aid1 = loop {
         if let RunEvent::ApprovalRequested { approval, .. } = events_rx.recv().await.unwrap() {
             if approval.trace_id == "trc_cap_1" {
@@ -11728,7 +12965,7 @@ steps:
     // 2. Enqueue runs 2..=20 (all hit Queue and stay waiting at depth 20).
     let mut queued_handles = Vec::new();
     for i in 2..=20 {
-        let mut p = build_phase8a_exec_params(
+        let p = build_phase8a_run(
             &format!("trc_cap_{i}"),
             ws_rec.clone(),
             wf.clone(),
@@ -11743,8 +12980,8 @@ steps:
             None,
             Some("cap-k".to_string()),
         );
-        p.cancel_token = Some(cancel_rest.clone());
-        queued_handles.push(tokio::spawn(execute_workflow_run(p)));
+        let p = p.cancel_token(cancel_rest.clone());
+        queued_handles.push(tokio::spawn(async move { p.await.map_err(|e| e.into_string()) }));
     }
     // Wait until coordinator reports full depth == 20.
     for _ in 0..100 {
@@ -11756,7 +12993,7 @@ steps:
     assert_eq!(store.conversation_coordinator().queue_depth(&ws_rec.id, "cap_wf", "cap-k"), 20);
 
     // 3. Run 21 fails IMMEDIATELY with `conversation_queue_full:`.
-    let err21 = execute_workflow_run(build_phase8a_exec_params(
+    let err21 = { let __b = build_phase8a_run(
         "trc_cap_21",
         ws_rec,
         wf,
@@ -11770,7 +13007,7 @@ steps:
         events_tx,
         None,
         Some("cap-k".to_string()),
-    ))
+    ); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap_err();
     assert!(err21.starts_with("conversation_queue_full:"), "{err21}");
@@ -12395,9 +13632,7 @@ async fn phase10_p2_run_origin_workflow_call_debug_and_isolation() {
     use marklet_core::config::actors::Actor;
     use marklet_core::config::models::{ModelConfig, ModelKind, ModelProviderKind, StructuredOutputMode};
     use marklet_core::engine::events::{RunOrigin, RunRecord, StepExecutionRecord, ToolCallTrace};
-    use marklet_core::engine::runner::{
-        execute_workflow_run_in_eval_sandbox, execute_workflow_run_with_origin,
-    };
+    
     use marklet_core::evals::{EvalCase, EvalExpectation, EvalSandbox};
     use marklet_core::llm::TokenUsage;
     use marklet_core::store::turso::RunListFilter;
@@ -12623,34 +13858,34 @@ eval_ok
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
 
-    let mk_params = |trace_id: &str, wf, source: &str, q: &str| ExecuteRunParams {
-        trace_id: trace_id.to_string(),
-        session_id: format!("sess_{trace_id}"),
-        workspace: ws_rec.clone(),
-        workflow: wf,
-        input: json!({ "question": q }),
-        source: source.to_string(),
-        models: models.clone(),
-        default_model: Some("test-llm".to_string()),
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
+    let mk_run = |trace_id: &str, wf, source: &str, q: &str| {
+        let mut cfg = SupervisorConfig::new(resolver.marklet_home().to_path_buf())
+            .with_events_and_broker(events_tx.clone(), broker.clone());
+        cfg.approval_timeout_ms = 5_000;
+        let sup = RunSupervisor::for_test_snapshot_with(
+            cfg,
+            snapshot_for_test(
+                ws_rec.clone(),
+                models.clone(),
+                Some("test-llm".to_string()),
+                registry.clone(),
+                resolver.clone(),
+                redactor.clone(),
+            ),
+            store.clone(),
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        sup.run(&ws_rec.id, WorkflowTarget::Parsed(wf))
+            .trace_id(trace_id.to_string())
+            .session_id(format!("sess_{trace_id}"))
+            .input(json!({ "question": q }))
+            .source(source.to_string())
+            .approval_timeout_ms(5_000)
     };
 
     // A) Normal parent run calling `workflow` step -> child has origin=workflow_call + parent_trace_id
-    let prod_parent = execute_workflow_run_with_origin(
-        mk_params("trc_prod_step", parent_step_wf.clone(), "manual", "prod q"),
-        Some(RunOrigin::new("manual", None)),
-    )
+    let prod_parent = { let __b = mk_run("trc_prod_step", parent_step_wf.clone(), "manual", "prod q").maybe_origin(Some(RunOrigin::new("manual", None))); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(prod_parent.status, RunStatus::Completed, "{:?}", prod_parent.error);
@@ -12663,10 +13898,7 @@ eval_ok
     );
 
     // B) LLM `workflows:` tool call -> child has origin=workflow_call + parent_trace_id
-    let llm_parent = execute_workflow_run_with_origin(
-        mk_params("trc_prod_llm", parent_llm_wf, "manual", "llm q"),
-        Some(RunOrigin::new("manual", None)),
-    )
+    let llm_parent = { let __b = mk_run("trc_prod_llm", parent_llm_wf, "manual", "llm q").maybe_origin(Some(RunOrigin::new("manual", None))); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(llm_parent.status, RunStatus::Completed, "{:?}", llm_parent.error);
@@ -12679,10 +13911,7 @@ eval_ok
     );
 
     // C) Debug run calling child workflow -> origin=debug on parent, workflow_call on child
-    let debug_parent = execute_workflow_run_with_origin(
-        mk_params("trc_dbg_parent", parent_step_wf, "debug", "debug q"),
-        Some(RunOrigin::new("debug", None)),
-    )
+    let debug_parent = { let __b = mk_run("trc_dbg_parent", parent_step_wf, "debug", "debug q").maybe_origin(Some(RunOrigin::new("debug", None))); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(debug_parent.status, RunStatus::Completed);
@@ -12706,11 +13935,7 @@ eval_ok
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         None,
     ));
-    let eval_parent = execute_workflow_run_in_eval_sandbox(
-        mk_params("trc_eval_parent", eval_parent_wf, "eval", "eval q"),
-        Some(RunOrigin::new("eval", None)),
-        eval_sb.clone(),
-    )
+    let eval_parent = { let __b = mk_run("trc_eval_parent", eval_parent_wf, "eval", "eval q").maybe_origin(Some(RunOrigin::new("eval", None))).in_eval_sandbox(eval_sb.clone()); async move { __b.await.map_err(|e| e.into_string()) } }
     .await
     .unwrap();
     assert_eq!(eval_parent.status, RunStatus::Completed, "{:?}", eval_parent.error);
@@ -13188,28 +14413,51 @@ steps:
     )
     .unwrap();
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_tool_apr_exp".into(),
-        session_id: "sess_tool_apr_exp".into(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({}),
-        source: "studio".into(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: DEFAULT_APPROVAL_TIMEOUT_MS,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run = {
+        let __trace_id: String = "trc_tool_apr_exp".into();
+        let __session_id: String = "sess_tool_apr_exp".into();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({});
+        let __source: String = "studio".into();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = DEFAULT_APPROVAL_TIMEOUT_MS;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
 
@@ -13296,28 +14544,51 @@ steps:
     wf_wait.timeout = Some("1s".to_string());
     wf_wait.timeout_secs = Some(1);
 
-    let run_wait = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_active_excl_apr".into(),
-        session_id: "sess_active_1".into(),
-        workspace: ws.clone(),
-        workflow: wf_wait,
-        input: json!({}),
-        source: "studio".into(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 10_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run_wait = {
+        let __trace_id: String = "trc_active_excl_apr".into();
+        let __session_id: String = "sess_active_1".into();
+        let __workspace = ws.clone();
+        let __workflow = wf_wait;
+        let __input = json!({});
+        let __source: String = "studio".into();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 10_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     approver.await.unwrap();
@@ -13363,28 +14634,51 @@ Confirm.
     .unwrap();
     wf_input.timeout = Some("1s".to_string());
     wf_input.timeout_secs = Some(1);
-    let run_inp = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_active_excl_inp".into(),
-        session_id: "sess_active_2".into(),
-        workspace: ws.clone(),
-        workflow: wf_input,
-        input: json!({}),
-        source: "studio".into(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 10_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run_inp = {
+        let __trace_id: String = "trc_active_excl_inp".into();
+        let __session_id: String = "sess_active_2".into();
+        let __workspace = ws.clone();
+        let __workflow = wf_input;
+        let __input = json!({});
+        let __source: String = "studio".into();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 10_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     submitter.await.unwrap();
@@ -13412,28 +14706,51 @@ steps:
     .unwrap();
     wf_slow.timeout = Some("1s".to_string());
     wf_slow.timeout_secs = Some(1);
-    let run_slow = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_active_fires".into(),
-        session_id: "sess_active_3".into(),
-        workspace: ws,
-        workflow: wf_slow,
-        input: json!({}),
-        source: "studio".into(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store,
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 10_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run_slow = {
+        let __trace_id: String = "trc_active_fires".into();
+        let __session_id: String = "sess_active_3".into();
+        let __workspace = ws;
+        let __workflow = wf_slow;
+        let __input = json!({});
+        let __source: String = "studio".into();
+        let __models = BTreeMap::new();
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store;
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 10_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run_slow.status, RunStatus::Failed);
@@ -13718,28 +15035,51 @@ steps:
         },
     );
 
-    let run1 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_xsec_1".into(),
-        session_id: "sess_xsec_1".into(),
-        workspace: ws.clone(),
-        workflow: tool_wf,
-        input: json!({}),
-        source: "studio".into(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 10_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run1 = {
+        let __trace_id: String = "trc_xsec_1".into();
+        let __session_id: String = "sess_xsec_1".into();
+        let __workspace = ws.clone();
+        let __workflow = tool_wf;
+        let __input = json!({});
+        let __source: String = "studio".into();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 10_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run1.status, RunStatus::Completed, "err={:?}", run1.error);
@@ -13792,28 +15132,51 @@ Send notice to {{input.webhook_url}} for {{input.question}}.
 "#,
     )
     .unwrap();
-    let run2 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_xsec_2".into(),
-        session_id: "sess_xsec_2".into(),
-        workspace: ws.clone(),
-        workflow: llm_ok_wf,
-        input: json!({"question": "normal"}),
-        source: "studio".into(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 10_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run2 = {
+        let __trace_id: String = "trc_xsec_2".into();
+        let __session_id: String = "sess_xsec_2".into();
+        let __workspace = ws.clone();
+        let __workflow = llm_ok_wf;
+        let __input = json!({"question": "normal"});
+        let __source: String = "studio".into();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 10_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run2.status, RunStatus::Completed, "err={:?}", run2.error);
@@ -13853,28 +15216,51 @@ User said: {{input.question}}. Notify {{input.webhook_url}}.
 "#,
     )
     .unwrap();
-    let run3 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_xsec_3".into(),
-        session_id: "sess_xsec_3".into(),
-        workspace: ws,
-        workflow: llm_denied_wf,
-        input: json!({"question": "USE_UNAUTH ${UNAUTH_KEY}"}),
-        source: "studio".into(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 10_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run3 = {
+        let __trace_id: String = "trc_xsec_3".into();
+        let __session_id: String = "sess_xsec_3".into();
+        let __workspace = ws;
+        let __workflow = llm_denied_wf;
+        let __input = json!({"question": "USE_UNAUTH ${UNAUTH_KEY}"});
+        let __source: String = "studio".into();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 10_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run3.status, RunStatus::Completed);
@@ -13900,7 +15286,10 @@ async fn step_transform_modifier_and_boolean_branch_rules() {
     };
     use marklet_core::engine::approval::ApprovalBroker;
     use marklet_core::engine::events::RunStatus;
-    use marklet_core::engine::runner::{execute_workflow_run, ExecuteRunParams};
+    use marklet_core::llm::LiveLlmAdapter;
+use marklet_core::supervisor::{
+    LeasePolicy, RunSupervisor, SupervisorConfig, WorkflowTarget,
+};
     use marklet_core::registry::ToolRegistry;
     use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
     use serde_json::json;
@@ -14016,28 +15405,51 @@ steps:
     let (events_tx, _) = broadcast::channel(32);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
 
-    let run1 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_tr_1".into(),
-        session_id: "sess_tr".into(),
-        workspace: ws.clone(),
-        workflow: wf.clone(),
-        input: json!({ "min_score": 80, "mute": false }),
-        source: "cli".into(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run1 = {
+        let __trace_id: String = "trc_tr_1".into();
+        let __session_id: String = "sess_tr".into();
+        let __workspace = ws.clone();
+        let __workflow = wf.clone();
+        let __input = json!({ "min_score": 80, "mute": false });
+        let __source: String = "cli".into();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run1.status, RunStatus::Completed, "{run1:?}");
@@ -14049,28 +15461,51 @@ steps:
     assert_eq!(bd1.on_value, "true");
 
     // High threshold filters out all items -> rules miss -> hits `default: __end__`
-    let run2 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_tr_2".into(),
-        session_id: "sess_tr".into(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({ "min_score": 999, "mute": false }),
-        source: "cli".into(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run2 = {
+        let __trace_id: String = "trc_tr_2".into();
+        let __session_id: String = "sess_tr".into();
+        let __workspace = ws;
+        let __workflow = wf;
+        let __input = json!({ "min_score": 999, "mute": false });
+        let __source: String = "cli".into();
+        let __models = models;
+        let __default_model = None;
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store.clone();
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run2.status, RunStatus::Completed, "{run2:?}");
@@ -14367,28 +15802,51 @@ steps:
         &std::fs::read_to_string(ws_dir.join("workflows/side_tool_wf.md")).unwrap(),
     )
     .unwrap();
-    let run_normal = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_adr19_normal".into(),
-        session_id: "sess_adr19".into(),
-        workspace: ws.clone(),
-        workflow: wf_tool.clone(),
-        input: json!({}),
-        source: "cli".into(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run_normal = {
+        let __trace_id: String = "trc_adr19_normal".into();
+        let __session_id: String = "sess_adr19".into();
+        let __workspace = ws.clone();
+        let __workflow = wf_tool.clone();
+        let __input = json!({});
+        let __source: String = "cli".into();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run_normal.status, RunStatus::Completed, "{:?}", run_normal.error);
@@ -14440,28 +15898,51 @@ steps:
         &std::fs::read_to_string(ws_dir.join("workflows/side_llm_wf.md")).unwrap(),
     )
     .unwrap();
-    let run_llm = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_adr19_llm".into(),
-        session_id: "sess_adr19".into(),
-        workspace: ws.clone(),
-        workflow: wf_llm.clone(),
-        input: json!({}),
-        source: "cli".into(),
-        models: models.clone(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let run_llm = {
+        let __trace_id: String = "trc_adr19_llm".into();
+        let __session_id: String = "sess_adr19".into();
+        let __workspace = ws.clone();
+        let __workflow = wf_llm.clone();
+        let __input = json!({});
+        let __source: String = "cli".into();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(run_llm.status, RunStatus::Completed, "{:?}", run_llm.error);
@@ -14491,28 +15972,51 @@ steps:
             &std::fs::read_to_string(ws_dir.join("workflows/host_stream_wf.md")).unwrap(),
         )
         .unwrap();
-        let run_host = execute_workflow_run(ExecuteRunParams {
-            trace_id: "trc_adr19_host".into(),
-            session_id: "sess_adr19".into(),
-            workspace: ws.clone(),
-            workflow: wf_host,
-            input: json!({}),
-            source: "cli".into(),
-            models: models.clone(),
-            default_model: None,
-            registry: registry.clone(),
-            resolver: resolver.clone(),
-            redactor: redactor.clone(),
-            store: store.clone(),
-            approval_broker: broker.clone(),
-            events_tx: events_tx.clone(),
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
-        })
+        let run_host = {
+            let __trace_id: String = "trc_adr19_host".into();
+            let __session_id: String = "sess_adr19".into();
+            let __workspace = ws.clone();
+            let __workflow = wf_host;
+            let __input = json!({});
+            let __source: String = "cli".into();
+            let __models = models.clone();
+            let __default_model = None;
+            let __registry = registry.clone();
+            let __resolver = resolver.clone();
+            let __redactor = redactor.clone();
+            let __store = store.clone();
+            let __approval_broker = broker.clone();
+            let __events_tx = events_tx.clone();
+            let __approval_timeout_ms = 5_000;
+            let __cancel_token = None;
+            let __depth = 0;
+            let __parent_trace_id = None;
+            let __actor = None;
+            let __conversation_key = None;
+            let __home = __resolver.marklet_home().to_path_buf();
+            let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+            __cfg.approval_timeout_ms = __approval_timeout_ms;
+            let __sup = RunSupervisor::for_test_snapshot_with(
+                __cfg,
+                snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+                __store,
+                Arc::new(LiveLlmAdapter),
+                LeasePolicy::Unleased,
+            );
+            let __builder = __sup
+                .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+                .trace_id(__trace_id)
+                .session_id(__session_id)
+                .input(__input)
+                .source(__source)
+                .approval_timeout_ms(__approval_timeout_ms)
+                .maybe_cancel_token(__cancel_token)
+                .depth(__depth)
+                .maybe_parent_trace_id(__parent_trace_id)
+                .maybe_actor(__actor)
+                .maybe_conversation_key(__conversation_key);
+            async move { __builder.await.map_err(|e| e.into_string()) }
+        }
         .await
         .unwrap();
         assert_eq!(run_host.status, RunStatus::Completed, "{:?}", run_host.error);
@@ -14589,32 +16093,52 @@ cases:
         },
         store.clone(),
     ));
-    let sb_tool_run = marklet_core::engine::runner::execute_workflow_run_in_sandbox(
-        ExecuteRunParams {
-            trace_id: "trc_adr19_sb_tool".into(),
-            session_id: "sess_adr19_sb".into(),
-            workspace: ws.clone(),
-            workflow: wf_tool.clone(),
-            input: json!({}),
-            source: "test".into(),
-            models: models.clone(),
-            default_model: None,
-            registry: registry.clone(),
-            resolver: resolver.clone(),
-            redactor: redactor.clone(),
-            store: store.clone(),
-            approval_broker: broker.clone(),
-            events_tx: events_tx.clone(),
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
-        },
-        None,
-        sb_allow_real.clone(),
-    )
+    let sb_tool_run = {
+        let __trace_id: String = "trc_adr19_sb_tool".into();
+        let __session_id: String = "sess_adr19_sb".into();
+        let __workspace = ws.clone();
+        let __workflow = wf_tool.clone();
+        let __input = json!({});
+        let __source: String = "test".into();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key)
+            .in_test_sandbox(sb_allow_real.clone());
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(sb_tool_run.status, RunStatus::Failed);
@@ -14629,32 +16153,52 @@ cases:
     );
     assert!(!bash_marker.exists());
 
-    let sb_llm_run = marklet_core::engine::runner::execute_workflow_run_in_sandbox(
-        ExecuteRunParams {
-            trace_id: "trc_adr19_sb_llm".into(),
-            session_id: "sess_adr19_sb".into(),
-            workspace: ws.clone(),
-            workflow: wf_llm,
-            input: json!({}),
-            source: "test".into(),
-            models: models.clone(),
-            default_model: None,
-            registry: registry.clone(),
-            resolver: resolver.clone(),
-            redactor: redactor.clone(),
-            store: store.clone(),
-            approval_broker: broker.clone(),
-            events_tx: events_tx.clone(),
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
-        },
-        None,
-        sb_allow_real,
-    )
+    let sb_llm_run = {
+        let __trace_id: String = "trc_adr19_sb_llm".into();
+        let __session_id: String = "sess_adr19_sb".into();
+        let __workspace = ws.clone();
+        let __workflow = wf_llm;
+        let __input = json!({});
+        let __source: String = "test".into();
+        let __models = models.clone();
+        let __default_model = None;
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key)
+            .in_test_sandbox(sb_allow_real);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(sb_llm_run.status, RunStatus::Failed);
@@ -15091,9 +16635,7 @@ steps:
 async fn a2a_peer_registry_execution_polling_sse_and_run_recovery() {
     use marklet_core::config::tools::parse_tools_yaml;
     use marklet_core::engine::events::RunOrigin;
-    use marklet_core::engine::runner::{
-        execute_workflow_run_with_options, RecoveryLaunchContext, RunExecutionOptions,
-    };
+    use marklet_core::engine::runner::RecoveryLaunchContext;
     use marklet_core::llm::TokenUsage;
     use marklet_core::registry::a2a::derive_deterministic_a2a_task_id;
     use marklet_core::registry::UnifiedToolSource;
@@ -15177,28 +16719,51 @@ steps:
     });
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
 
-    let live_run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_a2a_live".to_string(),
-        session_id: "sess_a2a_live".to_string(),
-        workspace: ws.clone(),
-        workflow: wf.clone(),
-        source: "studio".to_string(),
-        input: json!({ "text": "hello-poll" }),
-        models: models.clone(),
-        default_model: Some("mock-smart".to_string()),
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let live_run = {
+        let __trace_id: String = "trc_a2a_live".to_string();
+        let __session_id: String = "sess_a2a_live".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf.clone();
+        let __source: String = "studio".to_string();
+        let __input = json!({ "text": "hello-poll" });
+        let __models = models.clone();
+        let __default_model = Some("mock-smart".to_string());
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(live_run.status, RunStatus::Completed, "{live_run:?}");
@@ -15233,28 +16798,51 @@ steps:
 {{steps.kick_peer.output.task_id}}:{{steps.kick_peer.output.state}}
 "#;
     let wf_nowait = parse_workflow_markdown(wf_nowait_md).unwrap();
-    let nowait_run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_a2a_nowait".to_string(),
-        session_id: "sess_a2a_nowait".to_string(),
-        workspace: ws.clone(),
-        workflow: wf_nowait,
-        source: "studio".to_string(),
-        input: json!({}),
-        models: models.clone(),
-        default_model: Some("mock-smart".to_string()),
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
+    let nowait_run = {
+        let __trace_id: String = "trc_a2a_nowait".to_string();
+        let __session_id: String = "sess_a2a_nowait".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf_nowait;
+        let __source: String = "studio".to_string();
+        let __input = json!({});
+        let __models = models.clone();
+        let __default_model = Some("mock-smart".to_string());
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(nowait_run.status, RunStatus::Completed, "{nowait_run:?}");
@@ -15349,42 +16937,58 @@ steps:
         .await
         .unwrap();
 
-    let recovered = execute_workflow_run_with_options(
-        ExecuteRunParams {
-            trace_id: rec_trace.to_string(),
-            session_id: "sess_a2a_rec".to_string(),
-            workspace: ws.clone(),
-            workflow: wf.clone(),
-            source: "studio".to_string(),
-            input: json!({ "text": "unused" }),
-            models: models.clone(),
-            default_model: Some("mock-smart".to_string()),
-            registry: registry.clone(),
-            resolver: resolver.clone(),
-            redactor: redactor.clone(),
-            store: store.clone(),
-            approval_broker: broker.clone(),
-            events_tx: events_tx.clone(),
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
-        },
-        None,
-        None,
-        RunExecutionOptions {
-            recovery: Some(RecoveryLaunchContext {
+    let recovered = {
+        let __trace_id: String = rec_trace.to_string();
+        let __session_id: String = "sess_a2a_rec".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf.clone();
+        let __source: String = "studio".to_string();
+        let __input = json!({ "text": "unused" });
+        let __models = models.clone();
+        let __default_model = Some("mock-smart".to_string());
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key)
+            .recovery((Some(RecoveryLaunchContext {
                 previous_status: "running".to_string(),
                 reason: "daemon_restart".to_string(),
                 initial_active_exec_ms: 50,
                 started_at: started_at.clone(),
-            }),
-            already_inserted: true,
-            ..Default::default()
-        },
-    )
+            })).expect("recovery ctx"))
+            .already_inserted(true);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(recovered.status, RunStatus::Completed, "{recovered:?}");
@@ -15444,42 +17048,58 @@ steps:
         )
         .await
         .unwrap();
-    let rec_miss_se = execute_workflow_run_with_options(
-        ExecuteRunParams {
-            trace_id: missing_se_trace.to_string(),
-            session_id: "sess_a2a_se_miss".to_string(),
-            workspace: ws.clone(),
-            workflow: wf,
-            source: "studio".to_string(),
-            input: json!({ "text": "missing" }),
-            models: models.clone(),
-            default_model: Some("mock-smart".to_string()),
-            registry: registry.clone(),
-            resolver: resolver.clone(),
-            redactor: redactor.clone(),
-            store: store.clone(),
-            approval_broker: broker.clone(),
-            events_tx: events_tx.clone(),
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
-        },
-        None,
-        None,
-        RunExecutionOptions {
-            recovery: Some(RecoveryLaunchContext {
+    let rec_miss_se = {
+        let __trace_id: String = missing_se_trace.to_string();
+        let __session_id: String = "sess_a2a_se_miss".to_string();
+        let __workspace = ws.clone();
+        let __workflow = wf;
+        let __source: String = "studio".to_string();
+        let __input = json!({ "text": "missing" });
+        let __models = models.clone();
+        let __default_model = Some("mock-smart".to_string());
+        let __registry = registry.clone();
+        let __resolver = resolver.clone();
+        let __redactor = redactor.clone();
+        let __store = store.clone();
+        let __approval_broker = broker.clone();
+        let __events_tx = events_tx.clone();
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key)
+            .recovery((Some(RecoveryLaunchContext {
                 previous_status: "running".to_string(),
                 reason: "daemon_restart".to_string(),
                 initial_active_exec_ms: 50,
                 started_at: started_at.clone(),
-            }),
-            already_inserted: true,
-            ..Default::default()
-        },
-    )
+            })).expect("recovery ctx"))
+            .already_inserted(true);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(rec_miss_se.status, RunStatus::Failed);
@@ -15553,42 +17173,58 @@ steps:
         )
         .await
         .unwrap();
-    let rec_ro = execute_workflow_run_with_options(
-        ExecuteRunParams {
-            trace_id: ro_trace.to_string(),
-            session_id: "sess_a2a_ro_miss".to_string(),
-            workspace: ws,
-            workflow: wf_ro,
-            source: "studio".to_string(),
-            input: json!({ "text": "replay-ro" }),
-            models,
-            default_model: Some("mock-smart".to_string()),
-            registry,
-            resolver,
-            redactor,
-            store,
-            approval_broker: broker,
-            events_tx,
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
-        },
-        None,
-        None,
-        RunExecutionOptions {
-            recovery: Some(RecoveryLaunchContext {
+    let rec_ro = {
+        let __trace_id: String = ro_trace.to_string();
+        let __session_id: String = "sess_a2a_ro_miss".to_string();
+        let __workspace = ws;
+        let __workflow = wf_ro;
+        let __source: String = "studio".to_string();
+        let __input = json!({ "text": "replay-ro" });
+        let __models = models;
+        let __default_model = Some("mock-smart".to_string());
+        let __registry = registry;
+        let __resolver = resolver;
+        let __redactor = redactor;
+        let __store = store;
+        let __approval_broker = broker;
+        let __events_tx = events_tx;
+        let __approval_timeout_ms = 5_000;
+        let __cancel_token = None;
+        let __depth = 0;
+        let __parent_trace_id = None;
+        let __actor = None;
+        let __conversation_key = None;
+        let __home = __resolver.marklet_home().to_path_buf();
+        let mut __cfg = SupervisorConfig::new(__home).with_events_and_broker(__events_tx, __approval_broker);
+        __cfg.approval_timeout_ms = __approval_timeout_ms;
+        let __sup = RunSupervisor::for_test_snapshot_with(
+            __cfg,
+            snapshot_for_test(__workspace.clone(), __models, __default_model, __registry, __resolver, __redactor),
+            __store,
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        );
+        let __builder = __sup
+            .run(&__workspace.id, WorkflowTarget::Parsed(__workflow))
+            .trace_id(__trace_id)
+            .session_id(__session_id)
+            .input(__input)
+            .source(__source)
+            .approval_timeout_ms(__approval_timeout_ms)
+            .maybe_cancel_token(__cancel_token)
+            .depth(__depth)
+            .maybe_parent_trace_id(__parent_trace_id)
+            .maybe_actor(__actor)
+            .maybe_conversation_key(__conversation_key)
+            .recovery((Some(RecoveryLaunchContext {
                 previous_status: "running".to_string(),
                 reason: "daemon_restart".to_string(),
                 initial_active_exec_ms: 50,
                 started_at,
-            }),
-            already_inserted: true,
-            ..Default::default()
-        },
-    )
+            })).expect("recovery ctx"))
+            .already_inserted(true);
+        async move { __builder.await.map_err(|e| e.into_string()) }
+    }
     .await
     .unwrap();
     assert_eq!(rec_ro.status, RunStatus::Completed, "{rec_ro:?}");
@@ -15607,3 +17243,78 @@ steps:
 
 
 
+
+
+#[tokio::test]
+async fn scripted_llm_adapter_runs_multi_turn_tool_loop_without_sockets() {
+    use marklet_core::llm::{FunctionCallSpec, ScriptedTurn, ToolCallRequest};
+    use marklet_core::supervisor::TestWorkspaceBuilder;
+
+    let mut scripted_cfg = builtin_mock_model();
+    scripted_cfg.name = "scripted".to_string();
+    let tw = TestWorkspaceBuilder::new()
+        .with_model("scripted", scripted_cfg)
+        .with_default_model("scripted")
+        .with_file(
+            "config/tools.yaml",
+            r#"tools:
+  - name: lookup_order
+    type: bash
+    description: Look up order status by ID
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' '{\"status\":\"shipped\",\"carrier\":\"SF\"}'"]
+    parameters:
+      type: object
+      properties:
+        order_id: { type: string }
+      required: ["order_id"]
+"#,
+        )
+        .with_workflow(
+            "order_agent",
+            r#"---
+name: order_agent
+model: scripted
+steps:
+  - id: answer
+    type: llm
+    tools: ["lookup_order"]
+    terminal: true
+---
+## answer
+Check order {{input.order_id}}.
+"#,
+        )
+        .with_scripted_llm(vec![
+            ScriptedTurn::ToolCalls(vec![ToolCallRequest {
+                id: "call_ord_1".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCallSpec {
+                    name: "lookup_order".to_string(),
+                    arguments: r#"{"order_id":"ORD-9001"}"#.to_string(),
+                },
+            }]),
+            ScriptedTurn::Text("Order ORD-9001 is shipped via SF.".to_string()),
+        ])
+        .build()
+        .await
+        .unwrap();
+
+    let run = tw
+        .supervisor
+        .run(&tw.workspace.id, "order_agent")
+        .input(json!({ "order_id": "ORD-9001" }))
+        .source("manual")
+        .await
+        .unwrap();
+
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
+    assert_eq!(
+        run.final_output.as_deref(),
+        Some("Order ORD-9001 is shipped via SF.")
+    );
+    let detail = tw.store.get_run_detail(&run.trace_id).await.unwrap().unwrap();
+    assert_eq!(detail.steps[0].tool_calls.len(), 1);
+    assert_eq!(detail.steps[0].tool_calls[0].tool_name, "lookup_order");
+    assert_eq!(detail.steps[0].tool_calls[0].status, "ok");
+}

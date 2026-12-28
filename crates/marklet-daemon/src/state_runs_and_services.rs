@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request};
@@ -15,18 +13,11 @@ use marklet_core::config::schedule::{
 use marklet_core::config::schedules::{
     parse_schedules_yaml, serialize_schedules_yaml, ManagedServiceConfig,
 };
-use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
-use marklet_core::config::workspace::{load_workspace_config, resolve_effective_token_budget};
-use marklet_core::engine::conversation::QueuedRunTicket;
-use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
-use marklet_core::engine::recovery::compute_workflow_definition_hash;
-use marklet_core::engine::runner::{
-    apply_input_defaults, check_workflow_token_budget, execute_workflow_run_with_options,
-    load_debug_rerun_seed, validate_run_input, DebugRerunSeed, ExecuteRunParams,
-    RunExecutionOptions,
-};
+use marklet_core::config::workflow::parse_workflow_markdown;
+use marklet_core::config::workspace::load_workspace_config;
+use marklet_core::engine::events::{RunEvent, RunRecord};
+use marklet_core::engine::runner::{apply_input_defaults, DebugRerunSeed};
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 use crate::routes;
@@ -69,100 +60,6 @@ impl DaemonState {
         rerun_seed: Option<DebugRerunSeed>,
         trace_id_override: Option<String>,
     ) -> Result<RunRecord, String> {
-        let rt = self.ensure_runtime(&req.workspace_id).await?;
-        let mut detail = self
-            .get_workflow_detail(&req.workspace_id, &req.workflow_name)
-            .await?;
-        if let Some(ref parsed_wf) = detail.parsed {
-            if self
-                .reconnect_offline_mcp_for_workflow(&req.workspace_id, &rt, parsed_wf)
-                .await
-            {
-                detail = self
-                    .get_workflow_detail(&req.workspace_id, &req.workflow_name)
-                    .await?;
-            }
-        }
-        let Some(workflow) = detail.parsed else {
-            let msgs = detail
-                .diagnostics
-                .into_iter()
-                .map(|d| d.message)
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(format!(
-                "Workflow `{}` has parse errors: {msgs}",
-                req.workflow_name
-            ));
-        };
-        let errors: Vec<_> = detail
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == DiagnosticSeverity::Error)
-            .collect();
-        if !errors.is_empty() {
-            let msgs = errors
-                .iter()
-                .map(|d| d.message.as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(format!(
-                "Workflow `{}` failed validation: {msgs}",
-                workflow.name
-            ));
-        }
-
-        let mut raw_input = if req.input.is_null() {
-            Value::Object(serde_json::Map::new())
-        } else {
-            req.input
-        };
-        if let Some(ref seed) = rerun_seed {
-            let loaded = load_debug_rerun_seed(
-                &self.store,
-                &rt.workspace.id,
-                &workflow,
-                seed,
-                &raw_input,
-            )
-            .await?;
-            raw_input = loaded.merged_input;
-        }
-        let mut input = apply_input_defaults(&workflow, &raw_input);
-        marklet_core::attachments::normalize_input_data_images(&self.marklet_home, &mut input)?;
-        validate_run_input(&workflow, &input)?;
-
-        if let Some((budget, _)) = resolve_effective_token_budget(&workflow, &rt.workspace_config) {
-            check_workflow_token_budget(
-                &self.store,
-                &rt.workspace.id,
-                &workflow.name,
-                budget,
-                None,
-                0,
-            )
-            .await?;
-        }
-
-        let requested_conversation_key = match req.conversation {
-            None => None,
-            Some(conv) => {
-                let key = conv.key.trim().to_string();
-                if key.is_empty() {
-                    return Err(
-                        "conversation_key_empty: conversation.key cannot be empty".to_string()
-                    );
-                }
-                if workflow.conversation.is_none() {
-                    return Err(format!(
-                        "conversation_not_declared: workflow `{}` does not declare a `conversation` policy",
-                        workflow.name
-                    ));
-                }
-                Some(key)
-            }
-        };
-
         let trace_id = trace_id_override
             .as_deref()
             .map(str::trim)
@@ -176,224 +73,29 @@ impl DaemonState {
                 format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
             });
 
-        let run_origin = req.origin.clone().unwrap_or_else(|| {
-            if rerun_seed.is_some() {
-                RunOrigin::new("debug", None)
-            } else {
-                RunOrigin::from_source(&req.source)
-            }
-        });
+        let builder = self
+            .supervisor
+            .run(&req.workspace_id, req.workflow_name)
+            .trace_id(trace_id)
+            .session_id(session_id)
+            .input(req.input)
+            .source(req.source)
+            .maybe_origin(req.origin)
+            .maybe_actor(req.actor)
+            .maybe_conversation_key(req.conversation.map(|c| c.key))
+            .maybe_rerun_seed(rerun_seed);
 
-        let requested_actor = match req.actor {
-            None => None,
-            Some(mut a) => {
-                a.id = a.id.trim().to_string();
-                if a.id.is_empty() {
-                    return Err("invalid_actor: actor.id must not be empty".to_string());
-                }
-                a.display_name = a
-                    .display_name
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                Some(a.with_resolved_groups(&rt.actors_file))
-            }
-        };
-        let preview_actor = requested_actor.clone().unwrap_or_else(|| {
-            marklet_core::config::actors::Actor::default_for_origin(
-                &run_origin.kind,
-                run_origin.trigger_id.as_deref().or(Some(&req.source)),
-            )
-            .with_resolved_groups(&rt.actors_file)
-        });
-
-        let ticket_opt = if let Some(ref key) = requested_conversation_key {
-            Some(self.store.conversation_coordinator().try_enqueue(
-                &rt.workspace.id,
-                &workflow.name,
-                key,
-            )?)
-        } else {
-            None
-        };
-        let is_queued = ticket_opt.as_ref().is_some_and(|t| t.is_queued());
-
-        let initial_preview = RunRecord {
-            trace_id: trace_id.clone(),
-            session_id: session_id.clone(),
-            workspace_id: rt.workspace.id.clone(),
-            workspace_name: rt.workspace.name.clone(),
-            workflow_name: workflow.name.clone(),
-            source: req.source.clone(),
-            origin: run_origin.clone(),
-            actor: preview_actor,
-            parent_trace_id: None,
-            conversation_key: requested_conversation_key.clone(),
-            conversation_owner: requested_conversation_key
-                .as_ref()
-                .map(|_| workflow.name.clone()),
-            status: if is_queued {
-                RunStatus::Queued
-            } else {
-                RunStatus::Running
-            },
-            input_json: rt.redactor.redact_json(&input),
-            final_output: None,
-            error: None,
-            total_tokens: Default::default(),
-            latency_ms: 0,
-            started_at: Utc::now().to_rfc3339(),
-            finished_at: None,
-            recovery_events: Vec::new(),
-        };
-
-        self.store.insert_run(&initial_preview).await?;
-        let lease_exp = (Utc::now()
-            + ChronoDuration::milliseconds(self.lease_ttl_ms as i64))
-        .to_rfc3339();
-        let def_hash_opt = if is_queued {
-            Some(compute_workflow_definition_hash(
-                Path::new(&rt.workspace.path),
-                &workflow.name,
-            ))
-        } else {
-            None
-        };
-        let _ = self
-            .store
-            .set_run_lease_and_meta(
-                &initial_preview.trace_id,
-                Some(&self.executor_id),
-                Some(&lease_exp),
-                def_hash_opt.as_deref(),
-            )
-            .await;
-        if is_queued {
-            let _ = self.events_tx.send(RunEvent::RunStarted {
-                run: initial_preview.clone(),
-            });
-        }
-
-        let queued_ticket = ticket_opt.map(|ticket| QueuedRunTicket {
-            ticket,
-            already_inserted: true,
-            started_at: Some(initial_preview.started_at.clone()),
-        });
-
-        let cancel_token = CancellationToken::new();
-        {
-            let mut guard = self.running_cancels.write().await;
-            guard.insert(trace_id.clone(), cancel_token.clone());
-        }
-
-        let state_c = self.clone();
-        let trace_id_c = trace_id.clone();
-        let params = ExecuteRunParams {
-            trace_id,
-            session_id,
-            workspace: rt.workspace.clone(),
-            workflow,
-            input,
-            source: req.source,
-            models: rt.models.clone(),
-            default_model: rt.default_model.clone(),
-            registry: rt.registry.clone(),
-            resolver: rt.resolver.clone(),
-            redactor: rt.redactor.clone(),
-            store: self.store.clone(),
-            approval_broker: self.approval_broker.clone(),
-            events_tx: self.events_tx.clone(),
-            approval_timeout_ms: self.approval_timeout_ms,
-            cancel_token: Some(cancel_token),
-            depth: 0,
-            parent_trace_id: None,
-            actor: requested_actor,
-            conversation_key: requested_conversation_key,
-        };
-
-        state_c.active_runs.fetch_add(1, Ordering::Relaxed);
-        let exec_opts = RunExecutionOptions {
-            executor_id: Some(state_c.executor_id.clone()),
-            lease_ttl_ms: Some(state_c.lease_ttl_ms),
-            recovery: None,
-            already_inserted: true,
-            rerun_seed,
-            evolve_dispatcher: Some(state_c.evolve_dispatcher()),
-        };
-        tokio::spawn(async move {
-            if let Ok(finished) = execute_workflow_run_with_options(
-                params,
-                Some(run_origin),
-                queued_ticket,
-                exec_opts,
-            )
-            .await
-            {
-                if finished.origin.kind == "manual" && finished.status == RunStatus::Completed {
-                    let key = (
-                        finished.workspace_id.clone(),
-                        format!("wf:{}", finished.workflow_name),
-                    );
-                    if state_c
-                        .store
-                        .list_schedule_rule_states(Some(&finished.workspace_id))
-                        .await
-                        .map(|m| {
-                            !m.keys().any(|(w, wf, _)| {
-                                w == &finished.workspace_id && wf == &finished.workflow_name
-                            })
-                        })
-                        .unwrap_or(false)
-                    {
-                        state_c.scheduler_last_fire.write().await.remove(&key);
-                        state_c.scheduler_last_skip.write().await.remove(&key);
-                    }
-                }
-            }
-            state_c.active_runs.fetch_sub(1, Ordering::Relaxed);
-            let mut guard = state_c.running_cancels.write().await;
-            guard.remove(&trace_id_c);
-        });
-
-        Ok(initial_preview)
+        let handle = builder.spawn().await.map_err(|e| e.into_string())?;
+        Ok(handle.initial)
     }
 
     /// Cancels an active or waiting run by trace ID and awaits terminal persistence briefly.
     pub async fn cancel_run(&self, trace_id: &str) -> Result<RunRecord, String> {
-        self.approval_broker.cancel_for_trace(trace_id).await;
-        let token = {
-            let mut guard = self.running_cancels.write().await;
-            guard.remove(trace_id)
-        };
-        if let Some(tok) = token {
-            tok.cancel();
-            for _ in 0..16 {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                if let Ok(Some(detail)) = self.store.get_run_detail(trace_id).await {
-                    if !matches!(
-                        detail.run.status,
-                        RunStatus::Queued
-                            | RunStatus::Running
-                            | RunStatus::WaitingApproval
-                            | RunStatus::WaitingInput
-                    ) {
-                        return Ok(detail.run);
-                    }
-                }
-            }
-        }
-        let now = Utc::now().to_rfc3339();
-        let updated = self
-            .store
-            .cancel_run_row(trace_id, "Cancelled by user", &now)
-            .await?
-            .ok_or_else(|| format!("run `{trace_id}` not found"))?;
-        if updated.status == RunStatus::Cancelled {
-            let _ = self.events_tx.send(RunEvent::RunFinished {
-                run: updated.clone(),
-                autorun_streak: None,
-            });
-        }
-        Ok(updated)
+        self.supervisor
+            .cancel_run(trace_id)
+            .await
+            .map_err(|e| e.into_string())?
+            .ok_or_else(|| format!("run `{trace_id}` not found"))
     }
 
     /// Aggregates historical run, token, cost, active-run, and pending-approval metrics.
@@ -1291,7 +993,7 @@ impl DaemonState {
         let should_vacuum = (request_vacuum
             || prune_res.deleted_runs >= 100
             || (prune_res.deleted_runs >= 50 && before.db_bytes >= 16 * 1024 * 1024))
-            && self.active_runs.load(Ordering::Relaxed) == 0;
+            && self.supervisor.active_run_count() == 0;
         let mut vacuumed = false;
         if should_vacuum && self.store.compact_database().await.is_ok() {
             vacuumed = true;

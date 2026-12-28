@@ -7,9 +7,12 @@ use marklet_core::config::tools::load_tools_file;
 use marklet_core::config::workflow::parse_workflow_markdown;
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::RunStatus;
-use marklet_core::engine::runner::{execute_workflow_run, ExecuteRunParams};
+use marklet_core::llm::LiveLlmAdapter;
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
+use marklet_core::supervisor::{
+    HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SupervisorConfig, WorkflowTarget,
+};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -208,30 +211,31 @@ Summarize {{steps.retrieve.output}}
 
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: format!("trc_{}", uuid::Uuid::new_v4().simple()),
-        workspace: ws,
-        workflow: wf,
-        input: json!({}),
-        session_id: "s1".to_string(),
-        source: "test".to_string(),
-        actor: None,
-        models,
-        default_model: Some("scripted".to_string()),
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        conversation_key: None,
-    })
-    .await
-    .unwrap();
+    let sup = RunSupervisor::for_test_snapshot_with(
+        SupervisorConfig::new(resolver.marklet_home().to_path_buf())
+            .with_events_and_broker(events_tx, broker),
+        HostWorkspaceSnapshot {
+            workspace: ws.clone(),
+            workspace_config: Default::default(),
+            actors_file: Default::default(),
+            models,
+            default_model: Some("scripted".to_string()),
+            registry,
+            resolver,
+            redactor,
+        },
+        store.clone(),
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
+    let run = sup
+        .run(&ws.id, WorkflowTarget::Parsed(wf))
+        .trace_id(format!("trc_{}", uuid::Uuid::new_v4().simple()))
+        .session_id("s1")
+        .input(json!({}))
+        .source("test")
+        .await
+        .unwrap();
     assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
 
     // System instruction injected
@@ -293,30 +297,31 @@ Answer
     .unwrap();
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
-    let r1 = execute_workflow_run(ExecuteRunParams {
-        trace_id: format!("trc_{}", uuid::Uuid::new_v4().simple()),
-        workspace: ws.clone(),
-        workflow: wf_missing,
-        input: json!({}),
-        session_id: "s_miss".to_string(),
-        source: "test".to_string(),
-        actor: None,
-        models: models.clone(),
-        default_model: Some("scripted".to_string()),
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        conversation_key: None,
-    })
-    .await
-    .unwrap();
+    let sup = RunSupervisor::for_test_snapshot_with(
+        SupervisorConfig::new(resolver.marklet_home().to_path_buf())
+            .with_events_and_broker(events_tx, broker),
+        HostWorkspaceSnapshot {
+            workspace: ws.clone(),
+            workspace_config: Default::default(),
+            actors_file: Default::default(),
+            models,
+            default_model: Some("scripted".to_string()),
+            registry,
+            resolver,
+            redactor,
+        },
+        store.clone(),
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
+    let r1 = sup
+        .run(&ws.id, WorkflowTarget::Parsed(wf_missing))
+        .trace_id(format!("trc_{}", uuid::Uuid::new_v4().simple()))
+        .session_id("s_miss")
+        .input(json!({}))
+        .source("test")
+        .await
+        .unwrap();
     assert_eq!(r1.status, RunStatus::Failed);
     assert!(r1.error.as_deref().unwrap_or("").starts_with("citation_missing:"), "{:?}", r1.error);
 
@@ -346,30 +351,14 @@ Recovered safely: {{steps.answer.error}}
 "#,
     )
     .unwrap();
-    let r2 = execute_workflow_run(ExecuteRunParams {
-        trace_id: format!("trc_{}", uuid::Uuid::new_v4().simple()),
-        workspace: ws,
-        workflow: wf_unknown_routed,
-        input: json!({}),
-        session_id: "s_unk".to_string(),
-        source: "test".to_string(),
-        actor: None,
-        models,
-        default_model: Some("scripted".to_string()),
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        conversation_key: None,
-    })
-    .await
-    .unwrap();
+    let r2 = sup
+        .run(&ws.id, WorkflowTarget::Parsed(wf_unknown_routed))
+        .trace_id(format!("trc_{}", uuid::Uuid::new_v4().simple()))
+        .session_id("s_unk")
+        .input(json!({}))
+        .source("test")
+        .await
+        .unwrap();
     assert_eq!(r2.status, RunStatus::Completed, "{:?}", r2.error);
     assert!(r2.final_output.unwrap().contains("citation_unknown_source:"));
     let detail = store.get_run_detail(&r2.trace_id).await.unwrap().unwrap();
@@ -413,30 +402,31 @@ FOUND_BRANCH
     .unwrap();
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: format!("trc_{}", uuid::Uuid::new_v4().simple()),
-        workspace: ws,
-        workflow: wf,
-        input: json!({}),
-        session_id: "s_empty".to_string(),
-        source: "test".to_string(),
-        actor: None,
-        models: BTreeMap::new(),
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
+    let sup = RunSupervisor::for_test_snapshot_with(
+        SupervisorConfig::new(resolver.marklet_home().to_path_buf())
+            .with_events_and_broker(events_tx, broker),
+        HostWorkspaceSnapshot {
+            workspace: ws.clone(),
+            workspace_config: Default::default(),
+            actors_file: Default::default(),
+            models: BTreeMap::new(),
+            default_model: None,
+            registry,
+            resolver,
+            redactor,
+        },
         store,
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        conversation_key: None,
-    })
-    .await
-    .unwrap();
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
+    let run = sup
+        .run(&ws.id, WorkflowTarget::Parsed(wf))
+        .trace_id(format!("trc_{}", uuid::Uuid::new_v4().simple()))
+        .session_id("s_empty")
+        .input(json!({}))
+        .source("test")
+        .await
+        .unwrap();
     assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
     assert_eq!(run.final_output.as_deref(), Some("EMPTY_BRANCH"));
 }

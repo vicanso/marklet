@@ -17,6 +17,7 @@ mod state_recovery;
 mod state_registry;
 mod state_runs_and_services;
 mod state_workflows;
+mod supervisor_host;
 mod triggers_and_scheduler;
 mod types;
 mod workspace_runtime;
@@ -24,7 +25,7 @@ mod workspace_runtime;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -97,10 +98,9 @@ pub struct DaemonState {
     pub store: Arc<TursoStore>,
     pub events_tx: broadcast::Sender<RunEvent>,
     pub approval_broker: Arc<ApprovalBroker>,
+    pub supervisor: Arc<marklet_core::supervisor::RunSupervisor>,
     pub services: Arc<ServiceManager>,
     pub runtimes: Arc<RwLock<HashMap<String, Arc<WorkspaceRuntime>>>>,
-    pub active_runs: AtomicUsize,
-    pub running_cancels: RwLock<HashMap<String, CancellationToken>>,
     pub scheduler_last_fire: RwLock<HashMap<(String, String), String>>,
     pub scheduler_last_skip: RwLock<HashMap<(String, String), String>>,
     pub started_at: Instant,
@@ -136,7 +136,6 @@ pub struct DaemonState {
         std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>>>,
     pub(crate) knowledge_watcher_started: AtomicBool,
     pub(crate) _scheduler_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
-    pub(crate) _lease_renew_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(crate) _lease_adopt_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub relay_stop: RwLock<Option<CancellationToken>>,
     pub cli_agent_id_override: RwLock<Option<String>>,

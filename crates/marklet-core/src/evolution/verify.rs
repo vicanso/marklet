@@ -23,8 +23,10 @@ use crate::config::workflow::{
 };
 use crate::engine::approval::ApprovalBroker;
 use crate::engine::events::{RunEvent, RunOrigin, RunStatus};
-use crate::engine::runner::{
-    apply_input_defaults, execute_workflow_run_in_eval_sandbox, validate_run_input, ExecuteRunParams,
+use crate::engine::runner::{apply_input_defaults, validate_run_input};
+use crate::llm::LiveLlmAdapter;
+use crate::supervisor::{
+    HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SupervisorConfig, WorkflowTarget,
 };
 use crate::evals::{
     discover_workspace_eval_files, run_workspace_evals, validate_eval_file_with_context,
@@ -1124,37 +1126,50 @@ async fn verify_candidate_inner(
 
     let trial_actor = resolve_trial_actor(&target_wf, &actors_file);
 
-    let run_res = execute_workflow_run_in_eval_sandbox(
-        ExecuteRunParams {
-            trace_id: format!("trc_cand_{}", uuid::Uuid::new_v4().simple()),
-            session_id: format!("ses_cand_{}", uuid::Uuid::new_v4().simple()),
-            workspace: cand_ws_record,
-            workflow: target_wf,
-            input: resolved_input,
-            source: "eval".to_string(),
-            models: effective_models,
-            default_model: effective_default_model,
-            registry: live_registry,
-            resolver: resolver_arc,
-            redactor: redactor_arc,
-            store: ephemeral_store.clone(),
-            approval_broker: Arc::new(ApprovalBroker::new(events_tx.clone(), ephemeral_store)),
-            events_tx,
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: trial_actor,
-            conversation_key,
-        },
-        Some(RunOrigin {
+    let broker = Arc::new(ApprovalBroker::new(
+        events_tx.clone(),
+        ephemeral_store.clone(),
+    ));
+    let snapshot = HostWorkspaceSnapshot {
+        workspace: cand_ws_record.clone(),
+        workspace_config: crate::config::workspace::load_workspace_config(Path::new(
+            &cand_ws_record.path,
+        ))
+        .unwrap_or_default(),
+        actors_file: actors_file.clone(),
+        models: effective_models,
+        default_model: effective_default_model,
+        registry: live_registry,
+        resolver: resolver_arc.clone(),
+        redactor: redactor_arc.clone(),
+    };
+    let mut cfg = SupervisorConfig::new(resolver_arc.marklet_home().to_path_buf())
+        .with_events_and_broker(events_tx, broker);
+    cfg.approval_timeout_ms = 5_000;
+    let sup = RunSupervisor::for_test_snapshot_with(
+        cfg,
+        snapshot,
+        ephemeral_store,
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
+
+    let run_res = sup
+        .run(&cand_ws_record.id, WorkflowTarget::Parsed(target_wf))
+        .trace_id(format!("trc_cand_{}", uuid::Uuid::new_v4().simple()))
+        .session_id(format!("ses_cand_{}", uuid::Uuid::new_v4().simple()))
+        .input(resolved_input)
+        .source("eval")
+        .origin(RunOrigin {
             kind: "eval".to_string(),
             trigger_id: Some(format!("candidate:{candidate_id}")),
             catch_up: false,
-        }),
-        sandbox.clone(),
-    )
-    .await;
+        })
+        .maybe_actor(trial_actor)
+        .maybe_conversation_key(conversation_key)
+        .approval_timeout_ms(5_000)
+        .in_eval_sandbox(sandbox.clone())
+        .await;
 
     let l3_intercepted_side_effects: Vec<String> = sandbox
         .intercepted_calls()
@@ -1173,7 +1188,7 @@ async fn verify_candidate_inner(
             false,
             Some("failed".to_string()),
             None,
-            Some(redactor.redact_str(&err)),
+            Some(redactor.redact_str(err.as_str())),
         ),
     };
 

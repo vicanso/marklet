@@ -16,9 +16,12 @@ use crate::config::workflow::{
 };
 use crate::engine::approval::ApprovalBroker;
 use crate::engine::events::{RunEvent, RunOrigin, RunStatus};
-use crate::engine::runner::{execute_workflow_run_in_sandbox, ExecuteRunParams};
+use crate::llm::LiveLlmAdapter;
 use crate::registry::ToolRegistry;
 use crate::store::turso::{TursoStore, WorkspaceRecord};
+use crate::supervisor::{
+    HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SupervisorConfig, WorkflowTarget,
+};
 
 use super::assertions::{evaluate_case_expectations, validate_test_file_with_context};
 use super::types::{
@@ -242,37 +245,44 @@ async fn evaluate_and_run_case(
     let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
     let session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
 
-    let run_res = execute_workflow_run_in_sandbox(
-        ExecuteRunParams {
-            trace_id: trace_id.clone(),
-            session_id,
-            workspace,
-            workflow: workflow.clone(),
-            input: case.input.clone(),
-            source: "test".to_string(),
-            models,
-            default_model,
-            registry,
-            resolver,
-            redactor,
-            store: ephemeral_store.clone(),
-            approval_broker,
-            events_tx,
-            approval_timeout_ms: 1_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key,
-        },
-        Some(RunOrigin {
+    let ws_path = Path::new(&workspace.path);
+    let snapshot = HostWorkspaceSnapshot {
+        workspace: workspace.clone(),
+        workspace_config: crate::config::workspace::load_workspace_config(ws_path)
+            .unwrap_or_default(),
+        actors_file: crate::config::actors::load_actors_yaml(ws_path).unwrap_or_default(),
+        models,
+        default_model,
+        registry,
+        resolver: resolver.clone(),
+        redactor,
+    };
+    let mut cfg = SupervisorConfig::new(resolver.marklet_home().to_path_buf())
+        .with_events_and_broker(events_tx, approval_broker);
+    cfg.approval_timeout_ms = 1_000;
+    let sup = RunSupervisor::for_test_snapshot_with(
+        cfg,
+        snapshot,
+        ephemeral_store.clone(),
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
+
+    let run_res = sup
+        .run(&workspace.id, WorkflowTarget::Parsed(workflow.clone()))
+        .trace_id(trace_id.clone())
+        .session_id(session_id)
+        .input(case.input.clone())
+        .source("test")
+        .origin(RunOrigin {
             kind: "test".to_string(),
             trigger_id: Some(case_name.clone()),
             catch_up: false,
-        }),
-        sandbox.clone(),
-    )
-    .await;
+        })
+        .maybe_conversation_key(conversation_key)
+        .approval_timeout_ms(1_000)
+        .in_test_sandbox(sandbox.clone())
+        .await;
 
     let run = match run_res {
         Ok(r) => r,
@@ -281,7 +291,7 @@ async fn evaluate_and_run_case(
                 workflow: wf_name,
                 case_name,
                 passed: false,
-                failures: vec![err],
+                failures: vec![err.into_string()],
                 duration_ms: t0.elapsed().as_millis() as u64,
             };
         }

@@ -4,37 +4,39 @@ use std::time::Instant;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use serde_json::{json, Value};
 
-use crate::config::workflow::BUILTIN_EVOLVE_WORKFLOW_NAME;
+use crate::config::workflow::{BUILTIN_EVOLVE_WORKFLOW_NAME, BUILTIN_REVERT_WORKFLOW_NAME};
 use crate::engine::approval::{ApprovalDecision, DecideError};
 use crate::engine::events::{
-    ApprovalRequestRecord, ApprovalStatus, HumanInputRequestRecord, RunEvent, RunRecord, RunStatus,
+    ApprovalRequestRecord, ApprovalStatus, HumanInputRequestRecord, RunEvent, RunStatus,
 };
 use crate::evolution::candidate::sha256_hex;
 use crate::evolution::{discard_candidate, get_candidate, CandidateStatus};
-use crate::registry::bash::ToolExecOutcome;
+use crate::registry::bash::{validate_tool_args, ToolExecOutcome};
 use crate::registry::builtins::{builtin_tool_defs, BUILTIN_APPROVAL};
 use crate::registry::ToolDetailedResult;
 use crate::store::kv_engine::{kv_engine_get, kv_engine_set};
 use crate::store::turso::tool_kv::{KvScope, KvSetOptions};
 
-use super::budget_and_input::ExecuteRunParams;
-use super::candidate_tools::{
-    effective_evolve_dispatcher, hydrate_human_input_candidate_fields, non_empty_str,
-    normalize_builtin_optional_args, parse_string_list, FORBIDDEN_BUILTIN_APPROVAL_ERR,
+use super::su_chat::{
+    hydrate_human_input_candidate_fields, non_empty_str, normalize_builtin_optional_args,
+    parse_string_list,
+};
+use super::tools::{
+    resolve_active_supervisor, EvolutionRunContext, FORBIDDEN_BUILTIN_APPROVAL_ERR,
 };
 
 const APPROVAL_DEDUP_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const APPROVAL_PROMOTE_WAIT_TIMEOUT_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ApprovalCommandKind {
+enum ApprovalCommandKind {
     Approve,
     Reject,
     Reply,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedApprovalCommand {
+struct ParsedApprovalCommand {
     pub kind: ApprovalCommandKind,
     pub target_id: Option<String>,
     pub reason: Option<String>,
@@ -117,7 +119,7 @@ fn match_command_prefix<'a>(text: &'a str, prefixes: &[(&str, bool)]) -> Option<
     None
 }
 
-pub(crate) fn parse_approval_command(raw: &str) -> Option<ParsedApprovalCommand> {
+fn parse_approval_command(raw: &str) -> Option<ParsedApprovalCommand> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains("[AI]") {
         return None;
@@ -329,7 +331,6 @@ fn parse_message_timestamp_ms(raw: &Value, now_local: DateTime<Local>) -> Option
         return Some((dt.timestamp_millis(), 0));
     }
 
-    // HH:MM or HH:MM:SS in local timezone
     if let Some((h_str, rest)) = s.split_once(':') {
         let parts: Vec<&str> = rest.split(':').collect();
         if (parts.len() == 1 || parts.len() == 2)
@@ -407,12 +408,12 @@ fn extract_candidate_id(apr: &ApprovalRequestRecord) -> String {
 }
 
 async fn load_filtered_pending_approvals(
-    params: &ExecuteRunParams,
+    ctx: &EvolutionRunContext,
     workflow_names: &[String],
     tool_names: &[String],
     max_age_minutes: f64,
 ) -> Result<Vec<ApprovalRequestRecord>, String> {
-    let mut rows = params.store.list_pending_approvals().await?;
+    let mut rows = ctx.store.list_pending_approvals().await?;
     let now = Utc::now();
     let cutoff = if max_age_minutes > 0.0 {
         Some(now - chrono::Duration::milliseconds((max_age_minutes * 60_000.0) as i64))
@@ -423,7 +424,7 @@ async fn load_filtered_pending_approvals(
     let tool_set: HashSet<&str> = tool_names.iter().map(String::as_str).collect();
 
     rows.retain(|apr| {
-        if apr.workspace_id != params.workspace.id || apr.status != ApprovalStatus::Pending {
+        if apr.workspace_id != ctx.workspace.id || apr.status != ApprovalStatus::Pending {
             return false;
         }
         let not_expired = DateTime::parse_from_rfc3339(&apr.expires_at)
@@ -440,8 +441,13 @@ async fn load_filtered_pending_approvals(
                 return false;
             }
         }
-        if !wf_set.is_empty() && !wf_set.contains(apr.workflow_name.as_str()) {
-            return false;
+        if !wf_set.is_empty() {
+            let matches_wf = wf_set.contains(apr.workflow_name.as_str())
+                || (apr.workflow_name == BUILTIN_REVERT_WORKFLOW_NAME
+                    && wf_set.contains(BUILTIN_EVOLVE_WORKFLOW_NAME));
+            if !matches_wf {
+                return false;
+            }
         }
         if !tool_set.is_empty() && !tool_set.contains(apr.tool_name.as_str()) {
             return false;
@@ -453,7 +459,7 @@ async fn load_filtered_pending_approvals(
 }
 
 async fn load_filtered_pending_human_inputs(
-    params: &ExecuteRunParams,
+    ctx: &EvolutionRunContext,
     workflow_names: &[String],
     tool_names: &[String],
     max_age_minutes: f64,
@@ -468,7 +474,7 @@ async fn load_filtered_pending_human_inputs(
     {
         return Ok(Vec::new());
     }
-    let mut rows = params.store.list_pending_human_inputs().await?;
+    let mut rows = ctx.store.list_pending_human_inputs().await?;
     let now = Utc::now();
     let cutoff = if max_age_minutes > 0.0 {
         Some(now - chrono::Duration::milliseconds((max_age_minutes * 60_000.0) as i64))
@@ -476,7 +482,7 @@ async fn load_filtered_pending_human_inputs(
         None
     };
     rows.retain(|inp| {
-        if inp.workspace_id != params.workspace.id
+        if inp.workspace_id != ctx.workspace.id
             || inp.workflow_name != BUILTIN_EVOLVE_WORKFLOW_NAME
         {
             return false;
@@ -497,9 +503,9 @@ async fn load_filtered_pending_human_inputs(
         }
         true
     });
-    let marklet_home = params.resolver.marklet_home();
+    let marklet_home = ctx.resolver.marklet_home();
     for inp in &mut rows {
-        hydrate_human_input_candidate_fields(&params.store, marklet_home, &params.workspace.id, inp)
+        hydrate_human_input_candidate_fields(&ctx.store, marklet_home, &ctx.workspace.id, inp)
             .await;
     }
     rows.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -612,13 +618,13 @@ fn build_human_input_reply_values(step_id: &str, content: &str) -> Result<Value,
 }
 
 async fn apply_human_input_reply(
-    params: &ExecuteRunParams,
+    ctx: &EvolutionRunContext,
     target: &HumanInputRequestRecord,
     values: Value,
     group: &str,
     remaining_pending_count: usize,
 ) -> Result<Value, String> {
-    let record = params
+    let record = ctx
         .approval_broker
         .human_inputs
         .submit(&target.request_id, values)
@@ -668,23 +674,19 @@ async fn apply_human_input_reply(
 }
 
 async fn apply_human_input_reject(
-    params: &ExecuteRunParams,
+    ctx: &EvolutionRunContext,
     target: &HumanInputRequestRecord,
     reason: Option<String>,
     group: &str,
     remaining_pending_count: usize,
 ) -> Result<Value, String> {
     let cancel_reason = reason.unwrap_or_else(|| "Rejected by reviewer".to_string());
-    let mut cancelled_via_dispatcher = false;
-    if let Some(dispatcher) = effective_evolve_dispatcher(params).await
-        && dispatcher.cancel_run(&target.trace_id).await.is_ok()
-    {
-        cancelled_via_dispatcher = true;
-    }
-    params.approval_broker.cancel_for_trace(&target.trace_id).await;
-    if !cancelled_via_dispatcher {
+    let sup = resolve_active_supervisor(ctx);
+    let cancelled = sup.cancel_run(&target.trace_id).await.is_ok();
+    ctx.approval_broker.cancel_for_trace(&target.trace_id).await;
+    if !cancelled {
         let now = Utc::now().to_rfc3339();
-        let _ = params
+        let _ = ctx
             .store
             .cancel_run_row(&target.trace_id, &cancel_reason, &now)
             .await;
@@ -693,9 +695,9 @@ async fn apply_human_input_reject(
     let cid = target.candidate_id.clone().unwrap_or_default();
     if !cid.is_empty()
         && let Ok(det) = get_candidate(
-            &params.store,
-            params.resolver.marklet_home(),
-            &params.workspace.id,
+            &ctx.store,
+            ctx.resolver.marklet_home(),
+            &ctx.workspace.id,
             &cid,
         )
         .await
@@ -705,9 +707,9 @@ async fn apply_human_input_reject(
         )
     {
         let _ = discard_candidate(
-            &params.store,
-            params.resolver.marklet_home(),
-            &params.workspace.id,
+            &ctx.store,
+            ctx.resolver.marklet_home(),
+            &ctx.workspace.id,
             &cid,
         )
         .await;
@@ -744,7 +746,7 @@ async fn apply_human_input_reject(
 }
 
 async fn apply_approval_decision(
-    params: &ExecuteRunParams,
+    ctx: &EvolutionRunContext,
     target: &ApprovalRequestRecord,
     approved: bool,
     reason: Option<String>,
@@ -752,8 +754,8 @@ async fn apply_approval_decision(
     group: &str,
     remaining_pending_count: usize,
 ) -> Result<Value, String> {
-    let mut evt_rx = approved.then(|| params.events_tx.subscribe());
-    let updated = params
+    let mut evt_rx = approved.then(|| ctx.events_tx.subscribe());
+    let updated = ctx
         .approval_broker
         .decide_checked(
             &target.approval_id,
@@ -784,7 +786,7 @@ async fn apply_approval_decision(
                         }
                         Ok(_) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if let Ok(Some(rec)) = params.store.get_run_record(&trace_id).await
+                            if let Ok(Some(rec)) = ctx.store.get_run_record(&trace_id).await
                                 && !matches!(
                                     rec.status,
                                     RunStatus::Queued
@@ -805,9 +807,6 @@ async fn apply_approval_decision(
                 wait_fut,
             )
             .await;
-        }
-        if let Some(dispatcher) = effective_evolve_dispatcher(params).await {
-            let _ = dispatcher.reload_workspace(&updated.workspace_id).await;
         }
     }
 
@@ -840,10 +839,7 @@ async fn apply_approval_decision(
     }))
 }
 
-fn skipped_approval_result(
-    skipped_reason: &str,
-    remaining_pending_count: usize,
-) -> Value {
+fn skipped_approval_result(skipped_reason: &str, remaining_pending_count: usize) -> Value {
     json!({
         "decided": false,
         "skipped_reason": skipped_reason,
@@ -860,12 +856,13 @@ fn skipped_approval_result(
 }
 
 async fn check_and_mark_consumed(
-    params: &ExecuteRunParams,
+    ctx: &EvolutionRunContext,
     dedup_key: &str,
     mark_consumed: bool,
 ) -> Result<bool, String> {
-    let ws_cfg = params.registry.workspace_config().await;
-    let (prefs, _) = crate::config::preferences::load_preferences_with_status(params.resolver.marklet_home());
+    let ws_cfg = ctx.registry.workspace_config().await;
+    let (prefs, _) =
+        crate::config::preferences::load_preferences_with_status(ctx.resolver.marklet_home());
     let eff_cfg = crate::config::kv_cache::resolve_effective_kv_cache(
         &prefs.kv_cache,
         ws_cfg.kv_cache.as_ref(),
@@ -873,21 +870,21 @@ async fn check_and_mark_consumed(
     if !mark_consumed {
         return Ok(kv_engine_get(
             &eff_cfg,
-            Some(&params.store),
-            &params.workspace.id,
+            Some(&ctx.store),
+            &ctx.workspace.id,
             BUILTIN_APPROVAL,
             KvScope::Workspace,
             dedup_key,
-            &params.resolver,
-            &params.redactor,
+            &ctx.resolver,
+            &ctx.redactor,
         )
         .await?
         .is_none());
     }
     kv_engine_set(
         &eff_cfg,
-        Some(&params.store),
-        &params.workspace.id,
+        Some(&ctx.store),
+        &ctx.workspace.id,
         BUILTIN_APPROVAL,
         dedup_key,
         &Value::Bool(true),
@@ -897,8 +894,8 @@ async fn check_and_mark_consumed(
             nx: true,
             memory_only: false,
         },
-        &params.resolver,
-        &params.redactor,
+        &ctx.resolver,
+        &ctx.redactor,
     )
     .await
 }
@@ -914,13 +911,12 @@ fn resolve_decided_by(sender: &str, self_name: &str) -> String {
     }
 }
 
-pub(super) async fn execute_builtin_approval(
-    params: &ExecuteRunParams,
-    _run: &RunRecord,
+pub(crate) async fn execute_builtin_approval_ctx(
+    ctx: &EvolutionRunContext,
     args: &Value,
 ) -> ToolDetailedResult {
     let t0 = Instant::now();
-    if params.workflow.is_builtin {
+    if ctx.workflow_is_builtin {
         return ToolDetailedResult {
             outcome: ToolExecOutcome::ValidationError(FORBIDDEN_BUILTIN_APPROVAL_ERR.to_string()),
             sources: Vec::new(),
@@ -936,7 +932,7 @@ pub(super) async fn execute_builtin_approval(
         .find(|d| d.name == BUILTIN_APPROVAL)
     {
         let normalized = normalize_builtin_optional_args(&def.parameters, args);
-        if let Err(err) = crate::registry::bash::validate_tool_args(&def.parameters, &normalized) {
+        if let Err(err) = validate_tool_args(&def.parameters, &normalized) {
             return ToolDetailedResult {
                 outcome: ToolExecOutcome::ValidationError(err),
                 sources: Vec::new(),
@@ -951,13 +947,13 @@ pub(super) async fn execute_builtin_approval(
         args.clone()
     };
 
-    let outcome = match execute_builtin_approval_inner(params, &effective_args).await {
+    let outcome = match execute_builtin_approval_inner(ctx, &effective_args).await {
         Ok(val) => {
-            let redacted = params.redactor.redact_json(&val);
+            let redacted = ctx.redactor.redact_json(&val);
             ToolExecOutcome::Success(redacted.to_string())
         }
         Err((is_validation, msg)) => {
-            let clean = params.redactor.redact_str(&msg);
+            let clean = ctx.redactor.redact_str(&msg);
             if is_validation {
                 ToolExecOutcome::ValidationError(clean)
             } else {
@@ -977,7 +973,7 @@ pub(super) async fn execute_builtin_approval(
 }
 
 async fn execute_builtin_approval_inner(
-    params: &ExecuteRunParams,
+    ctx: &EvolutionRunContext,
     args: &Value,
 ) -> Result<Value, (bool, String)> {
     let has_chats = args.get("chats").is_some_and(|v| !v.is_null())
@@ -1001,11 +997,11 @@ async fn execute_builtin_approval_inner(
         .and_then(|v| v.as_f64())
         .unwrap_or(30.0);
 
-    let pending = load_filtered_pending_approvals(params, &workflow_names, &tool_names, max_age_minutes)
+    let pending = load_filtered_pending_approvals(ctx, &workflow_names, &tool_names, max_age_minutes)
         .await
         .map_err(|e| (false, e))?;
     let pending_inputs =
-        load_filtered_pending_human_inputs(params, &workflow_names, &tool_names, max_age_minutes)
+        load_filtered_pending_human_inputs(ctx, &workflow_names, &tool_names, max_age_minutes)
             .await
             .map_err(|e| (false, e))?;
     let total_pending = pending.len() + pending_inputs.len();
@@ -1100,7 +1096,7 @@ async fn execute_builtin_approval_inner(
                             total_pending,
                         ));
                     };
-                    apply_approval_decision(params, target, true, reason, decided_by, "", remaining)
+                    apply_approval_decision(ctx, target, true, reason, decided_by, "", remaining)
                         .await
                         .map_err(|e| (false, e))
                 }
@@ -1116,7 +1112,7 @@ async fn execute_builtin_approval_inner(
                     let content = reason.as_deref().unwrap_or("");
                     let values = build_human_input_reply_values(&target.step_id, content)
                         .map_err(|e| (true, e))?;
-                    apply_human_input_reply(params, target, values, "", remaining)
+                    apply_human_input_reply(ctx, target, values, "", remaining)
                         .await
                         .map_err(|e| (false, e))
                 }
@@ -1128,12 +1124,12 @@ async fn execute_builtin_approval_inner(
                         None,
                     ) {
                         Some(PendingRejectTarget::Approval(target)) => apply_approval_decision(
-                            params, target, false, reason, decided_by, "", remaining,
+                            ctx, target, false, reason, decided_by, "", remaining,
                         )
                         .await
                         .map_err(|e| (false, e)),
                         Some(PendingRejectTarget::HumanInput(target)) => {
-                            apply_human_input_reject(params, target, reason, "", remaining)
+                            apply_human_input_reject(ctx, target, reason, "", remaining)
                                 .await
                                 .map_err(|e| (false, e))
                         }
@@ -1151,7 +1147,8 @@ async fn execute_builtin_approval_inner(
             }
 
             let raw_chats = args.get("chats").or_else(|| args.get("messages_json"));
-            let fallback_groups = non_empty_str(args, "groups").map(split_group_tokens).unwrap_or_default();
+            let fallback_groups =
+                non_empty_str(args, "groups").map(split_group_tokens).unwrap_or_default();
             let chat_list = unwrap_chats_list(raw_chats, fallback_groups.first().map(String::as_str));
             if chat_list.is_empty() {
                 return Ok(skipped_approval_result("no_messages", total_pending));
@@ -1277,7 +1274,6 @@ async fn execute_builtin_approval_inner(
                 }
             }
 
-            // Sort newest message first (using parsed timestamp when available, then reverse appearance order).
             candidates.sort_by(|(a, _), (b, _)| {
                 let ts_a = a.parsed_ts.map(|(ms, _)| ms);
                 let ts_b = b.parsed_ts.map(|(ms, _)| ms);
@@ -1307,7 +1303,7 @@ async fn execute_builtin_approval_inner(
                     &sha256_hex(dedup_source.as_bytes())[..24]
                 );
 
-                if !check_and_mark_consumed(params, &kv_key, false)
+                if !check_and_mark_consumed(ctx, &kv_key, false)
                     .await
                     .map_err(|e| (false, e))?
                 {
@@ -1327,14 +1323,14 @@ async fn execute_builtin_approval_inner(
                         ) else {
                             continue;
                         };
-                        if !check_and_mark_consumed(params, &kv_key, true)
+                        if !check_and_mark_consumed(ctx, &kv_key, true)
                             .await
                             .map_err(|e| (false, e))?
                         {
                             continue;
                         }
                         match apply_approval_decision(
-                            params,
+                            ctx,
                             target,
                             true,
                             cmd.reason,
@@ -1363,14 +1359,14 @@ async fn execute_builtin_approval_inner(
                         ) else {
                             continue;
                         };
-                        if !check_and_mark_consumed(params, &kv_key, true)
+                        if !check_and_mark_consumed(ctx, &kv_key, true)
                             .await
                             .map_err(|e| (false, e))?
                         {
                             continue;
                         }
                         match apply_human_input_reply(
-                            params,
+                            ctx,
                             target,
                             values,
                             &msg.group,
@@ -1392,7 +1388,7 @@ async fn execute_builtin_approval_inner(
                         ) else {
                             continue;
                         };
-                        if !check_and_mark_consumed(params, &kv_key, true)
+                        if !check_and_mark_consumed(ctx, &kv_key, true)
                             .await
                             .map_err(|e| (false, e))?
                         {
@@ -1401,7 +1397,7 @@ async fn execute_builtin_approval_inner(
                         match target {
                             PendingRejectTarget::Approval(apr) => {
                                 match apply_approval_decision(
-                                    params,
+                                    ctx,
                                     apr,
                                     false,
                                     cmd.reason,
@@ -1418,7 +1414,7 @@ async fn execute_builtin_approval_inner(
                             }
                             PendingRejectTarget::HumanInput(inp) => {
                                 return apply_human_input_reject(
-                                    params,
+                                    ctx,
                                     inp,
                                     cmd.reason,
                                     &msg.group,

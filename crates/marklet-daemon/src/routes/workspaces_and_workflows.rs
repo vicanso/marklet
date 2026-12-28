@@ -67,7 +67,7 @@ pub(super) async fn health(State(state): State<Arc<DaemonState>>) -> impl IntoRe
         "uptime_ms": elapsed.as_millis() as u64,
         "url": url,
         "workspaces_count": ws_count,
-        "active_runs": state.active_runs.load(Ordering::Relaxed),
+        "active_runs": state.supervisor.active_run_count(),
         "pending_approvals": pending_approvals,
         "mcp_connected": mcp_connected,
         "mcp_total": mcp_total

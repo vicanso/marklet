@@ -26,10 +26,9 @@ use super::super::recovery::{
 };
 use super::action_dispatch::execute_action_step_core;
 use super::budget_and_input::{
-    apply_input_defaults, check_workflow_token_budget, current_eval_sandbox,
-    current_evolve_dispatcher, current_test_sandbox, is_cancelled, load_debug_rerun_seed,
-    resolve_step_llm_model, validate_run_input, ExecuteRunParams, RunExecutionOptions,
-    RunLeaseMeta, ACTIVE_EVOLVE_DISPATCHER, ACTIVE_LEASE_META,
+    apply_input_defaults, check_workflow_token_budget, current_eval_sandbox, current_test_sandbox,
+    is_cancelled, load_debug_rerun_seed, resolve_step_llm_model, validate_run_input,
+    ExecuteRunParams, RunExecutionOptions, RunLeaseMeta, ACTIVE_LEASE_META,
 };
 use super::control_and_state::{
     apply_action_outcome_to_record, build_initial_step_record, execute_control_step,
@@ -47,12 +46,13 @@ fn should_skip_empty_patrol_trace_logs(marklet_home: &Path) -> bool {
 use super::parallel_group::{execute_parallel_group_step, ParallelGroupDisposition};
 
 /// Executes a workflow run with default origin inferred from `params.source`.
-pub async fn execute_workflow_run(params: ExecuteRunParams) -> Result<RunRecord, String> {
+#[allow(dead_code)]
+pub(crate) async fn execute_workflow_run(params: ExecuteRunParams) -> Result<RunRecord, String> {
     execute_workflow_run_with_origin(params, None).await
 }
 
 /// Executes a workflow run end-to-end, persisting trace records and emitting live events.
-pub async fn execute_workflow_run_with_origin(
+pub(crate) async fn execute_workflow_run_with_origin(
     params: ExecuteRunParams,
     origin: Option<RunOrigin>,
 ) -> Result<RunRecord, String> {
@@ -60,7 +60,7 @@ pub async fn execute_workflow_run_with_origin(
 }
 
 /// Executes a workflow run with an optional pre-enqueued conversation ticket.
-pub async fn execute_workflow_run_with_ticket(
+pub(crate) async fn execute_workflow_run_with_ticket(
     params: ExecuteRunParams,
     origin: Option<RunOrigin>,
     queued_ticket: Option<QueuedRunTicket>,
@@ -70,7 +70,7 @@ pub async fn execute_workflow_run_with_ticket(
 }
 
 /// Executes a workflow run with optional lease metadata and Run Recovery context.
-pub async fn execute_workflow_run_with_options(
+pub(crate) async fn execute_workflow_run_with_options(
     params: ExecuteRunParams,
     origin: Option<RunOrigin>,
     queued_ticket: Option<QueuedRunTicket>,
@@ -555,6 +555,34 @@ async fn execute_workflow_run_with_options_inner(
         && state_origin.as_ref().is_some_and(|o| o.kind == "schedule")
         && params.parent_trace_id.is_none()
         && should_skip_empty_patrol_trace_logs(params.resolver.marklet_home());
+    let inherited_evo = crate::evolution::tools::current_evolution_run_ctx();
+    let supervisor_weak = options
+        .supervisor
+        .or_else(crate::supervisor::current_inline_supervisor_weak)
+        .or_else(|| inherited_evo.as_ref().and_then(|c| c.supervisor.clone()));
+    let llm_factory = options
+        .llm_factory
+        .or_else(crate::llm::current_llm_factory)
+        .or_else(|| inherited_evo.as_ref().and_then(|c| c.llm_factory.clone()));
+    let evo_ctx = crate::evolution::tools::EvolutionRunContext {
+        workspace: params.workspace.clone(),
+        workflow_name: params.workflow.name.clone(),
+        workflow_is_builtin: params.workflow.is_builtin,
+        workflow_model: params.workflow.model.clone(),
+        run_input: ctx.input.clone(),
+        models: params.models.clone(),
+        default_model: params.default_model.clone(),
+        registry: params.registry.clone(),
+        resolver: params.resolver.clone(),
+        redactor: params.redactor.clone(),
+        store: params.store.clone(),
+        approval_broker: params.approval_broker.clone(),
+        events_tx: params.events_tx.clone(),
+        approval_timeout_ms: params.approval_timeout_ms,
+        trace_id: run.trace_id.clone(),
+        supervisor: supervisor_weak,
+        llm_factory: llm_factory.clone(),
+    };
     let run_future = Box::pin(execute_workflow_steps_loop(
         &params,
         run,
@@ -609,25 +637,27 @@ async fn execute_workflow_run_with_options_inner(
         executor_id: options.executor_id,
         lease_ttl_ms: options.lease_ttl_ms,
     };
-    let evolve_dispatcher = options
-        .evolve_dispatcher
-        .or_else(current_evolve_dispatcher);
     let active_events_tx = Some(params.events_tx.clone());
-    crate::engine::approval::ACTIVE_RUN_EVENTS_TX
-        .scope(
-            active_events_tx,
-            ACTIVE_EVOLVE_DISPATCHER.scope(
-                evolve_dispatcher,
-                ACTIVE_LEASE_META.scope(
-                    lease_meta,
-                    crate::registry::connections::ACTIVE_RUN_STORE.scope(
-                        run_store,
-                        crate::registry::connections::ACTIVE_RUN_STATE.scope(state, run_future),
-                    ),
+    let scoped_fut = crate::engine::approval::ACTIVE_RUN_EVENTS_TX.scope(
+        active_events_tx,
+        crate::evolution::tools::ACTIVE_EVOLUTION_RUN_CTX.scope(
+            evo_ctx,
+            ACTIVE_LEASE_META.scope(
+                lease_meta,
+                crate::registry::connections::ACTIVE_RUN_STORE.scope(
+                    run_store,
+                    crate::registry::connections::ACTIVE_RUN_STATE.scope(state, run_future),
                 ),
             ),
-        )
-        .await
+        ),
+    );
+    if let Some(factory) = llm_factory {
+        crate::llm::ACTIVE_LLM_FACTORY
+            .scope(factory, scoped_fut)
+            .await
+    } else {
+        scoped_fut.await
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -660,12 +690,14 @@ async fn execute_workflow_steps_loop(
         run_error = Some(msg);
     }
 
-    if run_error.is_none()
-        && !params.workflow.is_builtin
-        && super::candidate_tools::workflow_references_candidate_primitives(&params.workflow)
-    {
-        terminal_status = RunStatus::Failed;
-        run_error = Some(super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string());
+    if run_error.is_none() {
+        if let Err(msg) = params
+            .registry
+            .check_workflow_tool_visibility(&params.workflow)
+        {
+            terminal_status = RunStatus::Failed;
+            run_error = Some(msg);
+        }
     }
 
     if run_error.is_none() {

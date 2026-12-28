@@ -21,11 +21,12 @@ use marklet_core::config::workflow::{
 };
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::{RunOrigin, RunStatus};
-use marklet_core::engine::runner::{
-    execute_workflow_run, execute_workflow_run_with_origin, ExecuteRunParams,
-};
+use marklet_core::llm::LiveLlmAdapter;
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::turso::{prune_expired_attachments, TursoStore, WorkspaceRecord};
+use marklet_core::supervisor::{
+    HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SupervisorConfig, WorkflowTarget,
+};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -419,30 +420,31 @@ Describe the images with citation.
     .unwrap();
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
-    let run_local = execute_workflow_run(ExecuteRunParams {
-        trace_id: format!("trc_{}", uuid::Uuid::new_v4().simple()),
-        workspace: ws.clone(),
-        workflow: wf_local,
-        input: json!({}),
-        session_id: "s_mm_1".to_string(),
-        source: "studio".to_string(),
-        actor: None,
-        models: models.clone(),
-        default_model: Some("vision-model".to_string()),
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: events_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        conversation_key: None,
-    })
-    .await
-    .unwrap();
+    let sup = RunSupervisor::for_test_snapshot_with(
+        SupervisorConfig::new(home.path().to_path_buf())
+            .with_events_and_broker(events_tx, broker),
+        HostWorkspaceSnapshot {
+            workspace: ws.clone(),
+            workspace_config: Default::default(),
+            actors_file: Default::default(),
+            models,
+            default_model: Some("vision-model".to_string()),
+            registry,
+            resolver,
+            redactor,
+        },
+        store.clone(),
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
+    let run_local = sup
+        .run(&ws.id, WorkflowTarget::Parsed(wf_local))
+        .trace_id(format!("trc_{}", uuid::Uuid::new_v4().simple()))
+        .session_id("s_mm_1")
+        .input(json!({}))
+        .source("studio")
+        .await
+        .unwrap();
     assert_eq!(run_local.status, RunStatus::Completed, "{:?}", run_local.error);
 
     let captured = reqs.lock().unwrap();
@@ -487,33 +489,16 @@ Inspect uploaded image.
     )
     .unwrap();
 
-    let run_spooled = execute_workflow_run_with_origin(
-        ExecuteRunParams {
-            trace_id: format!("trc_{}", uuid::Uuid::new_v4().simple()),
-            workspace: ws.clone(),
-            workflow: wf_input.clone(),
-            input: json!({ "img": spooled.path.to_string_lossy() }),
-            session_id: "s_mm_wh_ok".to_string(),
-            source: "trigger".to_string(),
-            actor: Some(Actor::default_for_origin("webhook", Some("/hooks/test"))),
-            models: models.clone(),
-            default_model: Some("vision-model".to_string()),
-            registry: registry.clone(),
-            resolver: resolver.clone(),
-            redactor: redactor.clone(),
-            store: store.clone(),
-            approval_broker: broker.clone(),
-            events_tx: events_tx.clone(),
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            conversation_key: None,
-        },
-        Some(RunOrigin::new("webhook", Some("/hooks/test".into()))),
-    )
-    .await
-    .unwrap();
+    let run_spooled = sup
+        .run(&ws.id, WorkflowTarget::Parsed(wf_input.clone()))
+        .trace_id(format!("trc_{}", uuid::Uuid::new_v4().simple()))
+        .session_id("s_mm_wh_ok")
+        .input(json!({ "img": spooled.path.to_string_lossy() }))
+        .source("trigger")
+        .actor(Actor::default_for_origin("webhook", Some("/hooks/test")))
+        .origin(RunOrigin::new("webhook", Some("/hooks/test".into())))
+        .await
+        .unwrap();
     assert_eq!(
         run_spooled.status,
         RunStatus::Completed,
@@ -521,33 +506,16 @@ Inspect uploaded image.
         run_spooled.error
     );
 
-    let run_blocked = execute_workflow_run_with_origin(
-        ExecuteRunParams {
-            trace_id: format!("trc_{}", uuid::Uuid::new_v4().simple()),
-            workspace: ws,
-            workflow: wf_input,
-            input: json!({ "img": ws_dir.path().join("local_photo.png").to_string_lossy() }),
-            session_id: "s_mm_wh_deny".to_string(),
-            source: "trigger".to_string(),
-            actor: Some(Actor::default_for_origin("webhook", Some("/hooks/test"))),
-            models,
-            default_model: Some("vision-model".to_string()),
-            registry,
-            resolver,
-            redactor,
-            store,
-            approval_broker: broker,
-            events_tx,
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            conversation_key: None,
-        },
-        Some(RunOrigin::new("webhook", Some("/hooks/test".into()))),
-    )
-    .await
-    .unwrap();
+    let run_blocked = sup
+        .run(&ws.id, WorkflowTarget::Parsed(wf_input))
+        .trace_id(format!("trc_{}", uuid::Uuid::new_v4().simple()))
+        .session_id("s_mm_wh_deny")
+        .input(json!({ "img": ws_dir.path().join("local_photo.png").to_string_lossy() }))
+        .source("trigger")
+        .actor(Actor::default_for_origin("webhook", Some("/hooks/test")))
+        .origin(RunOrigin::new("webhook", Some("/hooks/test".into())))
+        .await
+        .unwrap();
     assert_eq!(run_blocked.status, RunStatus::Failed);
     assert!(
         run_blocked

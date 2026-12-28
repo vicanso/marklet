@@ -214,7 +214,7 @@ impl DaemonState {
                         if disposed > 0
                             || evicted > 0
                             || (sweep_ticks % 3 == 0
-                                && state.active_runs.load(std::sync::atomic::Ordering::Relaxed) == 0)
+                                && state.supervisor.active_run_count() == 0)
                         {
                             marklet_core::memory::reclaim_process_memory();
                         }

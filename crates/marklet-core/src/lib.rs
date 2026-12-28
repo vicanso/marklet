@@ -10,6 +10,7 @@ pub mod panels;
 pub mod registry;
 pub mod shell_env;
 pub mod store;
+pub mod supervisor;
 pub mod testing;
 
 pub fn engine_version() -> &'static str {

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const BUILTIN_EVOLVE_WORKFLOW_NAME: &str = "builtin.evolve_workflow";
+pub const BUILTIN_REVERT_WORKFLOW_NAME: &str = "builtin.revert_workflow";
+pub const BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME: &str = "builtin.query_workspace";
 pub const DEFAULT_MAX_REVISIONS_PER_WORKSPACE: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

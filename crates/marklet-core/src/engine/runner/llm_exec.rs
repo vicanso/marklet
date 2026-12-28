@@ -20,7 +20,7 @@ use crate::config::template::{expand_prompt_partials_with_home, render_string_wi
 use crate::config::workflow::StepDefinition;
 use crate::config::workspace::resolve_effective_token_budget;
 use crate::llm::{
-    build_provider, complete_with_structured_fallback, ChatMessage, ImageAttachment,
+    build_active_provider, complete_with_structured_fallback, ChatMessage, ImageAttachment,
     LlmCompletionResponse, TokenUsage,
 };
 use crate::registry::bash::truncate_chars;
@@ -205,7 +205,7 @@ pub(super) async fn execute_llm_attempt(
         .redactor
         .redact_str(&truncate_chars(&rendered_prompt, 400));
 
-    let provider = match build_provider(&m_cfg, &params.resolver, &params.redactor) {
+    let provider = match build_active_provider(m_name, &m_cfg, &params.resolver, &params.redactor) {
         Ok(p) => p,
         Err(e) => {
             return AttemptResult {

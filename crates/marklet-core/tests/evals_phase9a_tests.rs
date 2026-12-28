@@ -15,11 +15,13 @@ use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::{
     RunEvent, RunOrigin, RunRecord, RunStatus, StepExecutionRecord, ToolCallTrace,
 };
-use marklet_core::engine::runner::{execute_workflow_run, ExecuteRunParams};
 use marklet_core::evals::{
     run_workspace_evals, validate_workspace_eval_files, RunWorkspaceEvalsOptions,
 };
-use marklet_core::llm::TokenUsage;
+use marklet_core::llm::{LiveLlmAdapter, TokenUsage};
+use marklet_core::supervisor::{
+    HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SupervisorConfig, WorkflowTarget,
+};
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::turso::{
     EvalCaseDiffStatus, EvalCaseResultRecord, EvalRunRecord, TursoStore, WorkspaceRecord,
@@ -931,31 +933,33 @@ steps:
     .unwrap();
     let (ev_tx, _) = broadcast::channel::<RunEvent>(64);
     let broker = Arc::new(ApprovalBroker::new(ev_tx.clone(), store.clone()));
+    let sup = RunSupervisor::for_test_snapshot_with(
+        SupervisorConfig::new(resolver.marklet_home().to_path_buf())
+            .with_events_and_broker(ev_tx, broker),
+        HostWorkspaceSnapshot {
+            workspace: ws_rec.clone(),
+            workspace_config: Default::default(),
+            actors_file: Default::default(),
+            models: BTreeMap::new(),
+            default_model: None,
+            registry,
+            resolver,
+            redactor,
+        },
+        store.clone(),
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
 
-    let fail_no_conv = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_no_conv".to_string(),
-        session_id: "ses_1".to_string(),
-        workspace: ws_rec.clone(),
-        workflow: wf.clone(),
-        input: json!({}),
-        source: "manual".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry: registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: ev_tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: Some("c1".to_string()),
-    })
-    .await
-    .unwrap();
+    let fail_no_conv = sup
+        .run(&ws_rec.id, WorkflowTarget::Parsed(wf.clone()))
+        .trace_id("trc_no_conv")
+        .session_id("ses_1")
+        .input(json!({}))
+        .source("manual")
+        .conversation_key("c1")
+        .await
+        .unwrap();
     assert_eq!(fail_no_conv.status, RunStatus::Failed);
     assert!(
         fail_no_conv
@@ -982,30 +986,15 @@ steps:
         )
         .await
         .unwrap();
-    let ok_turn = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_turn2".to_string(),
-        session_id: "ses_1".to_string(),
-        workspace: ws_rec.clone(),
-        workflow: wf,
-        input: json!({}),
-        source: "manual".to_string(),
-        models: BTreeMap::new(),
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
-        store: store.clone(),
-        approval_broker: broker,
-        events_tx: ev_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: Some("c1".to_string()),
-    })
-    .await
-    .unwrap();
+    let ok_turn = sup
+        .run(&ws_rec.id, WorkflowTarget::Parsed(wf))
+        .trace_id("trc_turn2")
+        .session_id("ses_1")
+        .input(json!({}))
+        .source("manual")
+        .conversation_key("c1")
+        .await
+        .unwrap();
     assert_eq!(ok_turn.status, RunStatus::Completed, "{:?}", ok_turn.error);
     let fbs = store
         .list_feedback(&ws_rec.id, Some("trc_seed_prev"), None, false, 10)

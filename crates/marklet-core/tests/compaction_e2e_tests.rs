@@ -7,9 +7,12 @@ use marklet_core::config::tools::load_tools_file;
 use marklet_core::config::workflow::parse_workflow_markdown;
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::RunStatus;
-use marklet_core::engine::runner::{execute_workflow_run, ExecuteRunParams};
+use marklet_core::llm::LiveLlmAdapter;
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
+use marklet_core::supervisor::{
+    HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SupervisorConfig, WorkflowTarget,
+};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -268,31 +271,32 @@ Diagnose the failing trace: {{input.question}}
 
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
-
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_cmp_llm_1".to_string(),
-        session_id: "sess_cmp_llm_1".to_string(),
-        workspace: ws,
-        workflow: wf,
-        input: json!({ "question": "why did login fail?" }),
-        source: "test".to_string(),
-        models,
-        default_model: None,
-        registry,
-        resolver,
-        redactor,
+    let sup = RunSupervisor::for_test_snapshot_with(
+        SupervisorConfig::new(resolver.marklet_home().to_path_buf())
+            .with_events_and_broker(events_tx, broker),
+        HostWorkspaceSnapshot {
+            workspace: ws.clone(),
+            workspace_config: Default::default(),
+            actors_file: Default::default(),
+            models,
+            default_model: None,
+            registry,
+            resolver,
+            redactor,
+        },
         store,
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
-    .await
-    .unwrap();
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
+
+    let run = sup
+        .run(&ws.id, WorkflowTarget::Parsed(wf))
+        .trace_id("trc_cmp_llm_1")
+        .session_id("sess_cmp_llm_1")
+        .input(json!({ "question": "why did login fail?" }))
+        .source("test")
+        .await
+        .unwrap();
 
     assert_eq!(run.status, RunStatus::Completed, "err={:?}", run.error);
     assert_eq!(run.final_output.as_deref(), Some("Resolved root cause"));
@@ -362,6 +366,23 @@ LAST_IN={{input.msg}}
     let redactor = Arc::new(SecretRedactor::new());
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let sup = RunSupervisor::for_test_snapshot_with(
+        SupervisorConfig::new(home.path().to_path_buf())
+            .with_events_and_broker(events_tx, broker),
+        HostWorkspaceSnapshot {
+            workspace: ws.clone(),
+            workspace_config: Default::default(),
+            actors_file: Default::default(),
+            models: BTreeMap::new(),
+            default_model: None,
+            registry,
+            resolver,
+            redactor,
+        },
+        store.clone(),
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
 
     let payloads = [
         "Turn 1 ticket GFHAL-10001 acct 010180099999 error report",
@@ -371,30 +392,15 @@ LAST_IN={{input.msg}}
     ];
     let mut last_output = String::new();
     for (idx, msg) in payloads.iter().enumerate() {
-        let r = execute_workflow_run(ExecuteRunParams {
-            trace_id: format!("trc_roll_{}", idx + 1),
-            session_id: format!("sess_roll_{}", idx + 1),
-            workspace: ws.clone(),
-            workflow: wf.clone(),
-            input: json!({ "msg": msg }),
-            source: "test".to_string(),
-            models: BTreeMap::new(),
-            default_model: None,
-            registry: registry.clone(),
-            resolver: resolver.clone(),
-            redactor: redactor.clone(),
-            store: store.clone(),
-            approval_broker: broker.clone(),
-            events_tx: events_tx.clone(),
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: Some("k-roll".to_string()),
-        })
-        .await
-        .unwrap();
+        let r = sup
+            .run(&ws.id, WorkflowTarget::Parsed(wf.clone()))
+            .trace_id(format!("trc_roll_{}", idx + 1))
+            .session_id(format!("sess_roll_{}", idx + 1))
+            .input(json!({ "msg": msg }))
+            .source("test")
+            .conversation_key("k-roll")
+            .await
+            .unwrap();
         assert_eq!(r.status, RunStatus::Completed, "err={:?}", r.error);
         last_output = r.final_output.unwrap_or_default();
     }

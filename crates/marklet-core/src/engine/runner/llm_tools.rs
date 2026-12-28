@@ -186,14 +186,9 @@ pub(super) async fn collect_llm_step_tools(
     params: &ExecuteRunParams,
     step_def: &StepDefinition,
 ) -> Result<(Vec<UnifiedToolInfo>, BTreeMap<String, ParsedWorkflow>), String> {
-    if !params.workflow.is_builtin
-        && step_def
-            .tools
-            .iter()
-            .any(|t| super::candidate_tools::is_candidate_primitive(t))
-    {
-        return Err(super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string());
-    }
+    params
+        .registry
+        .check_step_tools_visibility(step_def, params.workflow.is_builtin)?;
 
     let mut allowed_tools: Vec<UnifiedToolInfo> = if step_def.tools.is_empty() {
         Vec::new()
@@ -202,37 +197,13 @@ pub(super) async fn collect_llm_step_tools(
             .registry
             .ensure_mcp_servers_for_patterns(&step_def.tools, &params.resolver, &params.redactor)
             .await;
-        let mut list: Vec<UnifiedToolInfo> = params
+        params
             .registry
-            .list_tools()
+            .list_tools_for_workflow(params.workflow.is_builtin)
             .await
             .into_iter()
-            .filter(|info| {
-                is_allowed_tool(&step_def.tools, &info.name)
-                    && (!params.workflow.is_builtin
-                        || !matches!(
-                            info.name.as_str(),
-                            crate::registry::builtins::BUILTIN_EVOLVE
-                                | crate::registry::builtins::BUILTIN_APPROVAL
-                        ))
-            })
-            .collect();
-        if params.workflow.is_builtin {
-            let candidate_patterns: Vec<String> = step_def
-                .tools
-                .iter()
-                .filter(|t| super::candidate_tools::is_candidate_primitive(t))
-                .cloned()
-                .collect();
-            if !candidate_patterns.is_empty() {
-                for info in super::candidate_tools::candidate_tool_defs() {
-                    if is_allowed_tool(&candidate_patterns, &info.name) {
-                        list.push(info);
-                    }
-                }
-            }
-        }
-        list
+            .filter(|info| is_allowed_tool(&step_def.tools, &info.name))
+            .collect()
     };
 
     let mut wf_tool_map: BTreeMap<String, ParsedWorkflow> = BTreeMap::new();
@@ -296,19 +267,10 @@ pub(super) async fn execute_llm_tool_call(
 ) -> LlmToolCallResult {
     let sandbox_opt = current_test_sandbox();
     let t0 = Instant::now();
-    let is_builtin_evolve = tc.function.name == crate::registry::builtins::BUILTIN_EVOLVE;
-    let is_builtin_approval = tc.function.name == crate::registry::builtins::BUILTIN_APPROVAL;
-    if (super::candidate_tools::is_candidate_primitive(&tc.function.name) && !params.workflow.is_builtin)
-        || ((is_builtin_evolve || is_builtin_approval) && params.workflow.is_builtin)
+    if let Err(msg) = params
+        .registry
+        .check_tool_visibility_for_workflow(&tc.function.name, params.workflow.is_builtin)
     {
-        let msg = if is_builtin_evolve {
-            super::candidate_tools::FORBIDDEN_BUILTIN_EVOLVE_ERR
-        } else if is_builtin_approval {
-            super::candidate_tools::FORBIDDEN_BUILTIN_APPROVAL_ERR
-        } else {
-            super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR
-        }
-        .to_string();
         return (
             tc.id.clone(),
             msg.clone(),
@@ -704,7 +666,8 @@ async fn execute_llm_callable_workflow(
             recovery: child_recovery_opt,
             already_inserted: false,
             rerun_seed: None,
-            evolve_dispatcher: None,
+            supervisor: None,
+            llm_factory: None,
         };
         let mut ancestors = current_ancestor_timers();
         ancestors.push(journal.workflow_timer.clone());
@@ -884,59 +847,46 @@ async fn execute_llm_registered_tool(
     parsed_args: Value,
     t0: Instant,
 ) -> LlmToolCallResult {
-    let is_candidate_tool = super::candidate_tools::is_candidate_primitive(&tc.function.name);
-    let is_builtin_evolve = tc.function.name == crate::registry::builtins::BUILTIN_EVOLVE;
-    let is_builtin_approval = tc.function.name == crate::registry::builtins::BUILTIN_APPROVAL;
-    if (is_candidate_tool && !params.workflow.is_builtin)
-        || ((is_builtin_evolve || is_builtin_approval) && params.workflow.is_builtin)
+    let tool_info = match params
+        .registry
+        .get_tool_info_for_workflow_or_connect(
+            &tc.function.name,
+            params.workflow.is_builtin,
+            &params.resolver,
+            &params.redactor,
+        )
+        .await
     {
-        let msg = if is_builtin_evolve {
-            super::candidate_tools::FORBIDDEN_BUILTIN_EVOLVE_ERR
-        } else if is_builtin_approval {
-            super::candidate_tools::FORBIDDEN_BUILTIN_APPROVAL_ERR
-        } else {
-            super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR
+        Ok(info) => info,
+        Err(msg) => {
+            let orig_redacted = params.redactor.redact_json(&parsed_args);
+            return (
+                tc.id.clone(),
+                msg.clone(),
+                ToolCallTrace {
+                    call_id: tc.id,
+                    tool_name: tc.function.name,
+                    arguments: orig_redacted,
+                    original_args: None,
+                    edited: false,
+                    output_summary: truncate_chars(&msg, 500),
+                    status: "error".to_string(),
+                    latency_ms: 0,
+                    require_approval: false,
+                    child_trace_id: None,
+                    sources: Vec::new(),
+                    ..Default::default()
+                },
+                TokenUsage::default(),
+                Some((RunStatus::Failed, Some(msg))),
+            );
         }
-        .to_string();
-        let orig_redacted = params.redactor.redact_json(&parsed_args);
-        return (
-            tc.id.clone(),
-            msg.clone(),
-            ToolCallTrace {
-                call_id: tc.id,
-                tool_name: tc.function.name,
-                arguments: orig_redacted,
-                original_args: None,
-                edited: false,
-                output_summary: truncate_chars(&msg, 500),
-                status: "error".to_string(),
-                latency_ms: 0,
-                require_approval: false,
-                child_trace_id: None,
-                sources: Vec::new(),
-                ..Default::default()
-            },
-            TokenUsage::default(),
-            Some((RunStatus::Failed, Some(msg))),
-        );
-    }
-    let tool_info = if is_candidate_tool {
-        super::candidate_tools::candidate_tool_info(&tc.function.name)
-    } else {
-        params
-            .registry
-            .get_tool_info_or_connect(&tc.function.name, &params.resolver, &params.redactor)
-            .await
     };
     let mut effective_args = parsed_args;
-    let req_approval = if is_candidate_tool {
-        tool_info.as_ref().is_some_and(|t| t.require_approval)
-    } else {
-        params
-            .registry
-            .tool_requires_approval(&tc.function.name, &effective_args)
-            .await
-    };
+    let req_approval = params
+        .registry
+        .tool_requires_approval(&tc.function.name, &effective_args)
+        .await;
     let mut orig_args: Option<Value> = None;
     let orig_redacted_ver = params.redactor.version();
     let orig_redacted = params.redactor.redact_json(&effective_args);
@@ -1410,17 +1360,11 @@ async fn execute_llm_registered_tool(
             if let Some(st) = step_timer {
                 st.end_replay_pause();
             }
-            let is_side_effect = if is_candidate_tool {
-                tool_info.as_ref().is_some_and(|t| t.side_effect)
-            } else {
-                params
-                    .registry
-                    .is_side_effect_tool_call(&tc.function.name, &effective_args)
-                    .await
-            };
-            let a2a_task_id = if !is_candidate_tool
-                && params.registry.is_a2a_send_tool(&tc.function.name).await
-            {
+            let is_side_effect = params
+                .registry
+                .is_side_effect_tool_call(&tc.function.name, &effective_args)
+                .await;
+            let a2a_task_id = if params.registry.is_a2a_send_tool(&tc.function.name).await {
                 Some(crate::registry::a2a::derive_deterministic_a2a_task_id(
                     &run.trace_id,
                     &tool_pos,
@@ -1442,43 +1386,20 @@ async fn execute_llm_registered_tool(
                 collect_authorized_secret_keys(&params.workflow, &params.input);
             let attempt_cancel_opt = crate::registry::connections::current_step_exec_meta()
                 .and_then(|m| m.cancel_token);
-            let det = if is_candidate_tool {
-                super::candidate_tools::execute_candidate_tool(
-                    params,
-                    run,
-                    &tc.function.name,
-                    &effective_args,
+            let det = crate::registry::connections::ACTIVE_A2A_TASK_ID
+                .scope(
+                    a2a_task_id,
+                    params.registry.execute_tool_detailed_for_workflow(
+                        &tc.function.name,
+                        params.workflow.is_builtin,
+                        &effective_args,
+                        &params.resolver,
+                        &params.redactor,
+                        attempt_cancel_opt,
+                        Some(&allowed_secrets),
+                    ),
                 )
-                .await
-            } else if is_builtin_evolve {
-                super::candidate_tools::execute_builtin_evolve(
-                    params,
-                    run,
-                    &effective_args,
-                )
-                .await
-            } else if is_builtin_approval {
-                super::approval_tools::execute_builtin_approval(
-                    params,
-                    run,
-                    &effective_args,
-                )
-                .await
-            } else {
-                crate::registry::connections::ACTIVE_A2A_TASK_ID
-                    .scope(
-                        a2a_task_id,
-                        params.registry.execute_tool_detailed_with_secret_scope(
-                            &tc.function.name,
-                            &effective_args,
-                            &params.resolver,
-                            &params.redactor,
-                            attempt_cancel_opt,
-                            Some(&allowed_secrets),
-                        ),
-                    )
-                    .await
-            };
+                .await;
             let active_ms = call_t0.elapsed().as_millis() as u64;
             let payload = JournalToolCallPayload {
                 outcome: det.outcome.clone(),

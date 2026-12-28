@@ -359,114 +359,49 @@ async fn execute_single_tool(
     step_timer: Option<&Arc<PausableActiveTimer>>,
 ) -> SingleToolExecResult {
     let t_start = Instant::now();
-    let is_candidate_tool = super::candidate_tools::is_candidate_primitive(tool_name);
-    let is_builtin_evolve = tool_name == crate::registry::builtins::BUILTIN_EVOLVE;
-    let is_builtin_approval = tool_name == crate::registry::builtins::BUILTIN_APPROVAL;
-    if is_candidate_tool && !params.workflow.is_builtin {
-        let err_msg = super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string();
-        let orig_redacted = params.redactor.redact_json(&rendered_args);
-        return SingleToolExecResult {
-            status: RunStatus::Failed,
-            content: String::new(),
-            parsed_json: None,
-            error: Some(err_msg.clone()),
-            trace_entry: Some(ToolCallTrace {
-                call_id,
-                tool_name: tool_name.to_string(),
-                arguments: orig_redacted,
-                original_args: None,
-                edited: false,
-                output_summary: truncate_chars(&err_msg, 500),
-                status: "error".to_string(),
-                latency_ms: 0,
-                require_approval: false,
-                child_trace_id: None,
-                sources: Vec::new(),
-                ..Default::default()
-            }),
-            is_validation_error: true,
-            is_fatal_isolation: true,
-            is_recovery_fatal: false,
-        };
-    }
-    if (is_builtin_evolve || is_builtin_approval) && params.workflow.is_builtin {
-        let err_msg = if is_builtin_evolve {
-            super::candidate_tools::FORBIDDEN_BUILTIN_EVOLVE_ERR
-        } else {
-            super::candidate_tools::FORBIDDEN_BUILTIN_APPROVAL_ERR
+    let tool_info = match params
+        .registry
+        .get_tool_info_for_workflow_or_connect(
+            tool_name,
+            params.workflow.is_builtin,
+            &params.resolver,
+            &params.redactor,
+        )
+        .await
+    {
+        Ok(info) => info,
+        Err(err_msg) => {
+            let orig_redacted = params.redactor.redact_json(&rendered_args);
+            return SingleToolExecResult {
+                status: RunStatus::Failed,
+                content: String::new(),
+                parsed_json: None,
+                error: Some(err_msg.clone()),
+                trace_entry: Some(ToolCallTrace {
+                    call_id,
+                    tool_name: tool_name.to_string(),
+                    arguments: orig_redacted,
+                    original_args: None,
+                    edited: false,
+                    output_summary: truncate_chars(&err_msg, 500),
+                    status: "error".to_string(),
+                    latency_ms: 0,
+                    require_approval: false,
+                    child_trace_id: None,
+                    sources: Vec::new(),
+                    ..Default::default()
+                }),
+                is_validation_error: true,
+                is_fatal_isolation: true,
+                is_recovery_fatal: false,
+            };
         }
-        .to_string();
-        let orig_redacted = params.redactor.redact_json(&rendered_args);
-        return SingleToolExecResult {
-            status: RunStatus::Failed,
-            content: String::new(),
-            parsed_json: None,
-            error: Some(err_msg.clone()),
-            trace_entry: Some(ToolCallTrace {
-                call_id,
-                tool_name: tool_name.to_string(),
-                arguments: orig_redacted,
-                original_args: None,
-                edited: false,
-                output_summary: truncate_chars(&err_msg, 500),
-                status: "error".to_string(),
-                latency_ms: 0,
-                require_approval: false,
-                child_trace_id: None,
-                sources: Vec::new(),
-                ..Default::default()
-            }),
-            is_validation_error: true,
-            is_fatal_isolation: true,
-            is_recovery_fatal: false,
-        };
-    }
-    let tool_info = if is_candidate_tool {
-        match super::candidate_tools::candidate_tool_info(tool_name) {
-            Some(info) => Some(info),
-            None => {
-                let err_msg = format!("unknown_candidate_primitive: unknown candidate primitive `{tool_name}`");
-                let orig_redacted = params.redactor.redact_json(&rendered_args);
-                return SingleToolExecResult {
-                    status: RunStatus::Failed,
-                    content: String::new(),
-                    parsed_json: None,
-                    error: Some(err_msg.clone()),
-                    trace_entry: Some(ToolCallTrace {
-                        call_id,
-                        tool_name: tool_name.to_string(),
-                        arguments: orig_redacted,
-                        original_args: None,
-                        edited: false,
-                        output_summary: truncate_chars(&err_msg, 500),
-                        status: "error".to_string(),
-                        latency_ms: 0,
-                        require_approval: false,
-                        child_trace_id: None,
-                        sources: Vec::new(),
-                        ..Default::default()
-                    }),
-                    is_validation_error: true,
-                    is_fatal_isolation: true,
-                    is_recovery_fatal: false,
-                };
-            }
-        }
-    } else {
-        params
-            .registry
-            .get_tool_info_or_connect(tool_name, &params.resolver, &params.redactor)
-            .await
     };
     let mut effective_args = rendered_args;
-    let requires_approval = if is_candidate_tool {
-        tool_info.as_ref().is_some_and(|t| t.require_approval)
-    } else {
-        params
-            .registry
-            .tool_requires_approval(tool_name, &effective_args)
-            .await
-    };
+    let requires_approval = params
+        .registry
+        .tool_requires_approval(tool_name, &effective_args)
+        .await;
     let mut orig_args: Option<Value> = None;
     let orig_redacted_ver = params.redactor.version();
     let orig_redacted = params.redactor.redact_json(&effective_args);
@@ -956,17 +891,11 @@ async fn execute_single_tool(
             if let Some(st) = step_timer {
                 st.end_replay_pause();
             }
-            let is_side_effect = if is_candidate_tool {
-                tool_info.as_ref().is_some_and(|t| t.side_effect)
-            } else {
-                params
-                    .registry
-                    .is_side_effect_tool_call(tool_name, &effective_args)
-                    .await
-            };
-            let a2a_task_id = if !is_candidate_tool
-                && params.registry.is_a2a_send_tool(tool_name).await
-            {
+            let is_side_effect = params
+                .registry
+                .is_side_effect_tool_call(tool_name, &effective_args)
+                .await;
+            let a2a_task_id = if params.registry.is_a2a_send_tool(tool_name).await {
                 Some(crate::registry::a2a::derive_deterministic_a2a_task_id(
                     &run.trace_id,
                     &tool_pos,
@@ -986,44 +915,18 @@ async fn execute_single_tool(
             let is_ts_tool = tool_info
                 .as_ref()
                 .is_some_and(|t| matches!(t.source, crate::registry::UnifiedToolSource::Ts { .. }));
-            let exec_fut = async {
-                if is_candidate_tool {
-                    super::candidate_tools::execute_candidate_tool(
-                        params,
-                        run,
-                        tool_name,
-                        &effective_args,
-                    )
-                    .await
-                } else if is_builtin_evolve {
-                    super::candidate_tools::execute_builtin_evolve(
-                        params,
-                        run,
-                        &effective_args,
-                    )
-                    .await
-                } else if is_builtin_approval {
-                    super::approval_tools::execute_builtin_approval(
-                        params,
-                        run,
-                        &effective_args,
-                    )
-                    .await
-                } else {
-                    crate::registry::connections::ACTIVE_A2A_TASK_ID
-                        .scope(
-                            a2a_task_id,
-                            params.registry.execute_tool_detailed(
-                                tool_name,
-                                &effective_args,
-                                &params.resolver,
-                                &params.redactor,
-                                attempt_cancel.clone(),
-                            ),
-                        )
-                        .await
-                }
-            };
+            let exec_fut = crate::registry::connections::ACTIVE_A2A_TASK_ID.scope(
+                a2a_task_id,
+                params.registry.execute_tool_detailed_for_workflow(
+                    tool_name,
+                    params.workflow.is_builtin,
+                    &effective_args,
+                    &params.resolver,
+                    &params.redactor,
+                    attempt_cancel.clone(),
+                    None,
+                ),
+            );
             tokio::pin!(exec_fut);
             let live_opt = tokio::select! {
                 _ = wait_cancelled(attempt_cancel) => {
@@ -1523,7 +1426,8 @@ async fn execute_single_subworkflow(
         recovery: child_recovery_opt,
         already_inserted: false,
         rerun_seed: None,
-        evolve_dispatcher: None,
+        supervisor: None,
+        llm_factory: None,
     };
     let mut ancestors = current_ancestor_timers();
     ancestors.push(journal.workflow_timer.clone());

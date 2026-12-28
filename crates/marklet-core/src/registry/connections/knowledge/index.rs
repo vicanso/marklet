@@ -11,7 +11,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::config::connections::ConnectionConfig;
 use crate::config::models::{ModelConfig, ModelKind};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
-use crate::llm::build_provider;
+use crate::llm::build_active_provider;
 
 use super::chunker::{chunk_text, parse_knowledge_file, tokenize_for_bm25};
 use super::discover::discover_knowledge_files;
@@ -495,7 +495,7 @@ async fn reindex_connection_locked_inner(
                 let _ = write_json_atomic(&status_file_path(idx_dir), &running_status);
                 return Err(err);
             }
-            Some(build_provider(cfg, resolver, redactor).map_err(|e| e.to_string())?)
+            Some(build_active_provider(name, cfg, resolver, redactor).map_err(|e| e.to_string())?)
         }
     };
 

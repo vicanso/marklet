@@ -338,10 +338,10 @@ pub(super) async fn execute_action_step_core(
     pos_ctx: &StepPositionContext,
 ) -> ActionStepOutcome {
     let step_timer = Instant::now();
-    if !params.workflow.is_builtin
-        && super::candidate_tools::step_references_candidate_primitives(step_def)
+    if let Err(err_msg) = params
+        .registry
+        .check_step_tools_visibility(step_def, params.workflow.is_builtin)
     {
-        let err_msg = super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string();
         return ActionStepOutcome {
             status: RunStatus::Failed,
             error: Some(err_msg),

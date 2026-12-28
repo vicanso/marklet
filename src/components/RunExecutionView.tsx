@@ -937,7 +937,7 @@ export function RunExecutionView(props: RunExecutionViewProps) {
         when={
           props.detail.run.status === "failed" &&
           !props.detail.run.workflow_name.startsWith("job:") &&
-          props.detail.run.workflow_name !== "builtin.evolve_workflow"
+          !props.detail.run.workflow_name.startsWith("builtin.")
         }
       >
         <View

@@ -8,13 +8,15 @@ use marklet_core::config::models::{
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::workflow::{
     parse_workflow_markdown, resolve_builtin_workflow, BUILTIN_EVOLVE_WORKFLOW_NAME,
+    BUILTIN_REVERT_WORKFLOW_NAME,
 };
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::{RunEvent, RunStatus};
-use marklet_core::engine::runner::{
-    execute_workflow_run, ExecuteRunParams, WorkspaceQueryDispatchRequest,
-};
 use marklet_core::evolution::stage_candidate;
+use marklet_core::llm::LiveLlmAdapter;
+use marklet_core::supervisor::{
+    HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SupervisorConfig, WorkflowTarget,
+};
 use marklet_daemon::{DaemonConfig, DaemonState};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -275,6 +277,26 @@ async fn candidate_primitives_are_hidden_and_forbidden_in_regular_workflows() {
     let redactor = Arc::new(SecretRedactor::new());
     let (tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(tx.clone(), state.store.clone()));
+    let snapshot = HostWorkspaceSnapshot {
+        workspace: ws.clone(),
+        workspace_config: rt.workspace_config.clone(),
+        actors_file: rt.actors_file.clone(),
+        models,
+        default_model: Some("scripted-llm".to_string()),
+        registry: rt.registry.clone(),
+        resolver,
+        redactor,
+    };
+    let mut cfg = SupervisorConfig::new(state.marklet_home.clone())
+        .with_events_and_broker(tx, broker);
+    cfg.approval_timeout_ms = 5_000;
+    let sup = RunSupervisor::for_test_snapshot_with(
+        cfg,
+        snapshot,
+        state.store.clone(),
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
 
     let tool_wf = parse_workflow_markdown(
         r#"---
@@ -293,30 +315,14 @@ steps:
     .unwrap();
     assert!(!tool_wf.is_builtin);
 
-    let run1 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_evil_tool".to_string(),
-        session_id: "sess_evil".to_string(),
-        workspace: ws.clone(),
-        workflow: tool_wf,
-        input: json!({}),
-        source: "manual".to_string(),
-        models: models.clone(),
-        default_model: Some("scripted-llm".to_string()),
-        registry: rt.registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: state.store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
-    .await
-    .unwrap();
+    let run1 = sup
+        .run(&ws.id, WorkflowTarget::Parsed(tool_wf))
+        .trace_id("trc_evil_tool")
+        .session_id("sess_evil")
+        .input(json!({}))
+        .source("manual")
+        .await
+        .unwrap();
     assert_eq!(run1.status, RunStatus::Failed);
     assert!(
         run1.error
@@ -343,30 +349,14 @@ Read files.
 "#,
     )
     .unwrap();
-    let run2 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_evil_llm_list".to_string(),
-        session_id: "sess_evil".to_string(),
-        workspace: ws.clone(),
-        workflow: llm_list_wf,
-        input: json!({}),
-        source: "manual".to_string(),
-        models: models.clone(),
-        default_model: Some("scripted-llm".to_string()),
-        registry: rt.registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: state.store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
-    .await
-    .unwrap();
+    let run2 = sup
+        .run(&ws.id, WorkflowTarget::Parsed(llm_list_wf))
+        .trace_id("trc_evil_llm_list")
+        .session_id("sess_evil")
+        .input(json!({}))
+        .source("manual")
+        .await
+        .unwrap();
     assert_eq!(run2.status, RunStatus::Failed);
     assert!(
         run2.error
@@ -393,30 +383,14 @@ Call candidate.inspect.
 "#,
     )
     .unwrap();
-    let run3 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_evil_llm_call".to_string(),
-        session_id: "sess_evil".to_string(),
-        workspace: ws.clone(),
-        workflow: llm_call_wf,
-        input: json!({}),
-        source: "manual".to_string(),
-        models: models.clone(),
-        default_model: Some("scripted-llm".to_string()),
-        registry: rt.registry.clone(),
-        resolver: resolver.clone(),
-        redactor: redactor.clone(),
-        store: state.store.clone(),
-        approval_broker: broker.clone(),
-        events_tx: tx.clone(),
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
-    .await
-    .unwrap();
+    let run3 = sup
+        .run(&ws.id, WorkflowTarget::Parsed(llm_call_wf))
+        .trace_id("trc_evil_llm_call")
+        .session_id("sess_evil")
+        .input(json!({}))
+        .source("manual")
+        .await
+        .unwrap();
     assert_eq!(run3.status, RunStatus::Failed);
     assert!(
         run3.error
@@ -462,30 +436,14 @@ steps:
     )
     .unwrap();
     builtin_read_wf.is_builtin = true;
-    let run4 = execute_workflow_run(ExecuteRunParams {
-        trace_id: "trc_builtin_read".to_string(),
-        session_id: "sess_builtin_read".to_string(),
-        workspace: ws,
-        workflow: builtin_read_wf,
-        input: json!({ "candidate_id": cand.candidate_id }),
-        source: "manual".to_string(),
-        models,
-        default_model: Some("scripted-llm".to_string()),
-        registry: rt.registry.clone(),
-        resolver,
-        redactor,
-        store: state.store.clone(),
-        approval_broker: broker,
-        events_tx: tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: None,
-    })
-    .await
-    .unwrap();
+    let run4 = sup
+        .run(&ws.id, WorkflowTarget::Parsed(builtin_read_wf))
+        .trace_id("trc_builtin_read")
+        .session_id("sess_builtin_read")
+        .input(json!({ "candidate_id": cand.candidate_id }))
+        .source("manual")
+        .await
+        .unwrap();
     assert_eq!(run4.status, RunStatus::Completed, "{:?}", run4.error);
     assert!(
         run4.final_output
@@ -2373,7 +2331,7 @@ async fn su_help_history_revert_and_chat_approval_hot_reload_end_to_end() {
     assert!(rev_res["reply_message"].as_str().unwrap().ends_with("\n🌳 [AI]"));
 
     let rev_paused = wait_for_evolve_approval_request(&state, &rev_trace_id).await;
-    assert_eq!(rev_paused["detail"]["run"]["workflow_name"], "builtin.evolve_workflow");
+    assert_eq!(rev_paused["detail"]["run"]["workflow_name"], BUILTIN_REVERT_WORKFLOW_NAME);
     assert_eq!(rev_paused["detail"]["run"]["source"], "evolve-revert");
     assert_eq!(rev_paused["detail"]["approvals"][0]["tool_name"], "candidate.promote");
 
@@ -3299,18 +3257,13 @@ async fn evolve_and_query_resolve_ready_chat_model_without_workspace_default() {
 
     // 2. Workspace query without `model` also resolves `scripted-llm`
     let q_res = state
-        .start_workspace_query(WorkspaceQueryDispatchRequest {
-            workspace_id: ws_id.clone(),
-            question: "What does gh_sync do?".to_string(),
-            target_workflow: Some("gh_sync".to_string()),
-            seed_run_id: None,
-            model: None,
-            notify_tool: None,
-            notify_args: None,
-        })
+        .supervisor
+        .query_workspace(&ws_id, "What does gh_sync do?")
+        .target_workflow("gh_sync")
+        .spawn()
         .await
         .expect("query without default model should succeed");
-    let q_done = wait_for_run_terminal(&state, &q_res.trace_id).await;
+    let q_done = wait_for_run_terminal(&state, &q_res.initial.trace_id).await;
     assert_eq!(q_done["detail"]["run"]["status"], "completed", "{q_done}");
     assert_eq!(recorded.lock().unwrap().len(), 2);
 

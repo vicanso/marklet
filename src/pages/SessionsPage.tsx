@@ -1348,7 +1348,7 @@ export function SessionsPage() {
                 when={
                   Boolean(detail()) &&
                   !detail()!.run.workflow_name.startsWith("job:") &&
-                  detail()!.run.workflow_name !== "builtin.evolve_workflow"
+                  detail()!.run.workflow_name.startsWith("builtin.") === false
                 }
               >
                 <Button
@@ -1366,7 +1366,7 @@ export function SessionsPage() {
                 when={
                   Boolean(detail()) &&
                   !detail()!.run.workflow_name.startsWith("job:") &&
-                  detail()!.run.workflow_name !== "builtin.evolve_workflow"
+                  detail()!.run.workflow_name.startsWith("builtin.") === false
                 }
               >
                 <Button
@@ -1417,7 +1417,7 @@ export function SessionsPage() {
                 when={
                   Boolean(detail()) &&
                   !detail()!.run.workflow_name.startsWith("job:") &&
-                  detail()!.run.workflow_name !== "builtin.evolve_workflow"
+                  detail()!.run.workflow_name.startsWith("builtin.") === false
                 }
               >
                 <Button
@@ -1435,7 +1435,7 @@ export function SessionsPage() {
                 when={
                   Boolean(detail()) &&
                   !detail()!.run.workflow_name.startsWith("job:") &&
-                  detail()!.run.workflow_name !== "builtin.evolve_workflow"
+                  detail()!.run.workflow_name.startsWith("builtin.") === false
                 }
               >
                 <Button

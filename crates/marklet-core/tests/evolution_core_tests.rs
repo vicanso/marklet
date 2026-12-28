@@ -1810,25 +1810,57 @@ steps:
 
 mod su_evolve_and_approval_tests {
     use super::*;
-    use std::future::Future;
-    use std::pin::Pin;
     use std::sync::Mutex;
     use marklet_core::config::tools::load_tools_for_workspace;
     use marklet_core::config::workflow::{
-        parse_workflow_markdown, BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME,
+        parse_workflow_markdown, BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME, BUILTIN_REVERT_WORKFLOW_NAME,
     };
     use marklet_core::engine::approval::ApprovalBroker;
-    use marklet_core::engine::events::StepExecutionRecord;
-    use marklet_core::engine::runner::{
-        execute_workflow_run, parse_su_command, resolve_workspace_workflow_name,
-        EvolveDispatchRequest, EvolveDispatchResult, EvolveDispatcher, EvolveRevertDispatchRequest,
-        ExecuteRunParams, WorkspaceQueryDispatchRequest, WorkspaceQueryDispatchResult,
-    };
+    use marklet_core::engine::events::{RunEvent, StepExecutionRecord};
+    use marklet_core::evolution::{parse_su_command, resolve_workspace_workflow_name};
     use marklet_core::evals::{run_workspace_evals, RunWorkspaceEvalsOptions};
+    use marklet_core::llm::{LiveLlmAdapter, ScriptedLlmAdapter, ScriptedTurn};
     use marklet_core::registry::ToolRegistry;
+    use marklet_core::supervisor::{
+        HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SnapshotSupervisorHost,
+        SupervisorConfig, SupervisorError, SupervisorHost, WorkflowPrepareMode, WorkflowTarget,
+    };
     use marklet_core::testing::{run_workspace_tests, RunWorkspaceTestsOptions};
     use serde_json::Value;
     use tokio::sync::broadcast;
+
+    fn test_supervisor(
+        home: &Path,
+        ws_rec: &WorkspaceRecord,
+        models: BTreeMap<String, ModelConfig>,
+        default_model: Option<String>,
+        registry: &Arc<ToolRegistry>,
+        resolver: &Arc<SecretResolver>,
+        redactor: &Arc<SecretRedactor>,
+        store: &Arc<TursoStore>,
+        broker: &Arc<ApprovalBroker>,
+        tx: &broadcast::Sender<RunEvent>,
+    ) -> Arc<RunSupervisor> {
+        let mut cfg = SupervisorConfig::new(home.to_path_buf())
+            .with_events_and_broker(tx.clone(), broker.clone());
+        cfg.approval_timeout_ms = 5_000;
+        RunSupervisor::for_test_snapshot_with(
+            cfg,
+            HostWorkspaceSnapshot {
+                workspace: ws_rec.clone(),
+                workspace_config: Default::default(),
+                actors_file: Default::default(),
+                models,
+                default_model,
+                registry: registry.clone(),
+                resolver: resolver.clone(),
+                redactor: redactor.clone(),
+            },
+            store.clone(),
+            Arc::new(LiveLlmAdapter),
+            LeasePolicy::Unleased,
+        )
+    }
 
     fn mock_models_map() -> BTreeMap<String, ModelConfig> {
         let mut models = BTreeMap::new();
@@ -2185,30 +2217,27 @@ steps:
         let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
         let redactor = Arc::new(SecretRedactor::new());
 
-        let finished = execute_workflow_run(ExecuteRunParams {
-            trace_id: "trc_evo_inspect".to_string(),
-            session_id: "sess_inspect".to_string(),
-            workspace: ws_rec,
-            workflow: inspect_wf,
-            input: json!({}),
-            source: "evolve".to_string(),
-            models: mock_models_map(),
-            default_model: Some("mock-chat".to_string()),
-            registry,
-            resolver,
-            redactor,
-            store,
-            approval_broker: broker,
-            events_tx: tx,
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
-        })
-        .await
-        .unwrap();
+        let sup = test_supervisor(
+            &home,
+            &ws_rec,
+            mock_models_map(),
+            Some("mock-chat".to_string()),
+            &registry,
+            &resolver,
+            &redactor,
+            &store,
+            &broker,
+            &tx,
+        );
+
+        let finished = sup
+            .run(&ws_rec.id, WorkflowTarget::Parsed(inspect_wf))
+            .trace_id("trc_evo_inspect")
+            .session_id("sess_inspect")
+            .input(json!({}))
+            .source("evolve")
+            .await
+            .unwrap();
 
         assert_eq!(finished.status, RunStatus::Completed, "{finished:?}");
         let out: Value = serde_json::from_str(finished.final_output.as_deref().unwrap()).unwrap();
@@ -2251,51 +2280,6 @@ steps:
             .as_str()
             .unwrap_or("")
             .contains("parsed without trace_id"));
-    }
-
-    struct RecordingEvolveDispatcher {
-        requests: Arc<Mutex<Vec<EvolveDispatchRequest>>>,
-    }
-
-    impl EvolveDispatcher for RecordingEvolveDispatcher {
-        fn dispatch_evolve<'a>(
-            &'a self,
-            req: EvolveDispatchRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>
-        {
-            Box::pin(async move {
-                let target = req.target_workflow.clone();
-                self.requests.lock().unwrap().push(req);
-                Ok(EvolveDispatchResult {
-                    trace_id: "trc_hook_evo_1".to_string(),
-                    session_id: "sess_hook_1".to_string(),
-                    candidate_id: "cand_hook_1".to_string(),
-                    target_workflow: target,
-                })
-            })
-        }
-
-        fn dispatch_evolve_revert<'a>(
-            &'a self,
-            req: EvolveRevertDispatchRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>
-        {
-            Box::pin(async move {
-                Ok(EvolveDispatchResult {
-                    trace_id: "trc_hook_rev_1".to_string(),
-                    session_id: "sess_hook_rev_1".to_string(),
-                    candidate_id: req.candidate_id,
-                    target_workflow: req.target_workflow,
-                })
-            })
-        }
-
-        fn reload_workspace<'a>(
-            &'a self,
-            _workspace_id: &'a str,
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-            Box::pin(async { Ok(()) })
-        }
     }
 
     #[tokio::test]
@@ -2387,72 +2371,53 @@ steps:
         let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
         let redactor = Arc::new(SecretRedactor::new());
 
-        let hook_reqs = Arc::new(Mutex::new(Vec::new()));
-        let dispatcher = Arc::new(RecordingEvolveDispatcher {
-            requests: hook_reqs.clone(),
-        });
         let registry = build_registry(&home, &ws).await;
-        registry.attach_evolve_dispatcher(dispatcher).await;
-
-        let mk_params = |trace: &str, wf: marklet_core::config::workflow::ParsedWorkflow, input: Value, reg: Arc<ToolRegistry>| {
-            ExecuteRunParams {
-                trace_id: trace.to_string(),
-                session_id: format!("sess_{trace}"),
-                workspace: ws_rec.clone(),
-                workflow: wf,
-                input,
-                source: "manual".to_string(),
-                models: mock_models_map(),
-                default_model: Some("mock-chat".to_string()),
-                registry: reg,
-                resolver: resolver.clone(),
-                redactor: redactor.clone(),
-                store: store.clone(),
-                approval_broker: broker.clone(),
-                events_tx: tx.clone(),
-                approval_timeout_ms: 5_000,
-                cancel_token: None,
-                depth: 0,
-                parent_trace_id: None,
-                actor: None,
-                conversation_key: None,
-            }
-        };
+        let sup = test_supervisor(
+            &home,
+            &ws_rec,
+            mock_models_map(),
+            Some("mock-chat".to_string()),
+            &registry,
+            &resolver,
+            &redactor,
+            &store,
+            &broker,
+            &tx,
+        );
 
         // 1. Unauthorized sender succeeds with dispatched=false (zero Auto-run error)
-        let unauth = execute_workflow_run(mk_params(
-            "trc_unauth_1",
-            watcher_wf.clone(),
-            json!({
+        let unauth = sup
+            .run(&ws_rec.id, WorkflowTarget::Parsed(watcher_wf.clone()))
+            .trace_id("trc_unauth_1")
+            .session_id("sess_trc_unauth_1")
+            .input(json!({
                 "command": "/su fix",
                 "sender": "intruder",
                 "allowed_senders": ["张三, 李四"]
-            }),
-            registry.clone(),
-        ))
-        .await
-        .unwrap();
+            }))
+            .source("manual")
+            .await
+            .unwrap();
         assert_eq!(unauth.status, RunStatus::Completed);
         let unauth_v: Value = serde_json::from_str(unauth.final_output.as_deref().unwrap()).unwrap();
         assert_eq!(unauth_v["dispatched"], false);
         assert_eq!(unauth_v["should_reply"], false);
         assert_eq!(unauth_v["action"], "skipped");
         assert_eq!(unauth_v["skipped_reason"], "unauthorized_sender");
-        assert!(hook_reqs.lock().unwrap().is_empty());
 
         // 2. Non-empty sender with blank allowlist entry also skips safely
-        let blank_allow = execute_workflow_run(mk_params(
-            "trc_unauth_2",
-            watcher_wf.clone(),
-            json!({
+        let blank_allow = sup
+            .run(&ws_rec.id, WorkflowTarget::Parsed(watcher_wf.clone()))
+            .trace_id("trc_unauth_2")
+            .session_id("sess_trc_unauth_2")
+            .input(json!({
                 "command": "/su fix",
                 "sender": "Bob",
                 "allowed_senders": [""]
-            }),
-            registry.clone(),
-        ))
-        .await
-        .unwrap();
+            }))
+            .source("manual")
+            .await
+            .unwrap();
         assert_eq!(blank_allow.status, RunStatus::Completed);
         let blank_v: Value =
             serde_json::from_str(blank_allow.final_output.as_deref().unwrap()).unwrap();
@@ -2460,19 +2425,19 @@ steps:
         assert_eq!(blank_v["should_reply"], false);
         assert_eq!(blank_v["action"], "skipped");
 
-        // 3. Authorized sender dispatches via hook and auto-selects trc_valid_seed (ignoring eval/debug)
-        let auth = execute_workflow_run(mk_params(
-            "trc_auth_1",
-            watcher_wf.clone(),
-            json!({
+        // 3. Authorized sender dispatches via RunSupervisor and auto-selects trc_valid_seed
+        let auth = sup
+            .run(&ws_rec.id, WorkflowTarget::Parsed(watcher_wf.clone()))
+            .trace_id("trc_auth_1")
+            .session_id("sess_trc_auth_1")
+            .input(json!({
                 "command": "/su 把超时日志的 trace_id 也提取出来",
                 "sender": "李四",
                 "allowed_senders": ["张三, 李四"]
-            }),
-            registry.clone(),
-        ))
-        .await
-        .unwrap();
+            }))
+            .source("manual")
+            .await
+            .unwrap();
         assert_eq!(auth.status, RunStatus::Completed, "{auth:?}");
         let auth_v: Value = serde_json::from_str(auth.final_output.as_deref().unwrap()).unwrap();
         assert_eq!(auth_v["dispatched"], true);
@@ -2480,54 +2445,60 @@ steps:
         assert_eq!(auth_v["action"], "evolve");
         assert_eq!(auth_v["target_workflow"], "qa_intent_router");
         assert_eq!(auth_v["seed_run_id"], "trc_valid_seed");
-        assert!(auth_v["reply_message"]
-            .as_str()
+        let auth_cand = auth_v["candidate_id"].as_str().unwrap();
+        assert!(auth_v["reply_message"].as_str().unwrap().contains(auth_cand));
+        let auth_run = store
+            .get_run_record(auth_v["trace_id"].as_str().unwrap())
+            .await
             .unwrap()
-            .contains("cand_hook_1"));
+            .unwrap();
+        assert_eq!(auth_run.input_json["target_workflow"], "qa_intent_router");
+        assert_eq!(auth_run.input_json["seed_run_id"], "trc_valid_seed");
+        assert_eq!(auth_run.source, "evolve");
 
         // 4. `/su @issue_triage_loop ...` routes to explicit subworkflow
-        let sub_override = execute_workflow_run(mk_params(
-            "trc_auth_2",
-            watcher_wf.clone(),
-            json!({
+        let sub_override = sup
+            .run(&ws_rec.id, WorkflowTarget::Parsed(watcher_wf.clone()))
+            .trace_id("trc_auth_2")
+            .session_id("sess_trc_auth_2")
+            .input(json!({
                 "command": "/su @issue_triage_loop 只改子工作流",
                 "sender": "anyone",
                 "allowed_senders": ["*"]
-            }),
-            registry.clone(),
-        ))
-        .await
-        .unwrap();
+            }))
+            .source("manual")
+            .await
+            .unwrap();
         assert_eq!(sub_override.status, RunStatus::Completed);
         let sub_v: Value =
             serde_json::from_str(sub_override.final_output.as_deref().unwrap()).unwrap();
         assert_eq!(sub_v["target_workflow"], "issue_triage_loop");
 
         // 5. Refuse built-in workflow target or nonexistent workflow
-        let bad_target = execute_workflow_run(mk_params(
-            "trc_bad_target",
-            watcher_wf.clone(),
-            json!({
+        let bad_target = sup
+            .run(&ws_rec.id, WorkflowTarget::Parsed(watcher_wf.clone()))
+            .trace_id("trc_bad_target")
+            .session_id("sess_trc_bad_target")
+            .input(json!({
                 "command": "/su something",
                 "target_workflow": "builtin.evolve_workflow"
-            }),
-            registry.clone(),
-        ))
-        .await
-        .unwrap();
+            }))
+            .source("manual")
+            .await
+            .unwrap();
         assert_eq!(bad_target.status, RunStatus::Failed);
 
         // 6. Refuse builtin.evolve and builtin.approval when called inside is_builtin=true workflow
         let mut builtin_caller = watcher_wf.clone();
         builtin_caller.is_builtin = true;
-        let blocked_builtin = execute_workflow_run(mk_params(
-            "trc_builtin_caller",
-            builtin_caller,
-            json!({ "command": "/su test" }),
-            registry.clone(),
-        ))
-        .await
-        .unwrap();
+        let blocked_builtin = sup
+            .run(&ws_rec.id, WorkflowTarget::Parsed(builtin_caller))
+            .trace_id("trc_builtin_caller")
+            .session_id("sess_trc_builtin_caller")
+            .input(json!({ "command": "/su test" }))
+            .source("manual")
+            .await
+            .unwrap();
         assert_eq!(blocked_builtin.status, RunStatus::Failed);
         assert!(blocked_builtin
             .error
@@ -2535,20 +2506,19 @@ steps:
             .unwrap_or("")
             .contains("forbidden_builtin_evolve"));
 
-        // 7. In-core async fallback (no EvolveDispatcher attached) spawns source="evolve" run immediately
-        let raw_registry = build_registry(&home, &ws).await;
-        let fallback = execute_workflow_run(mk_params(
-            "trc_fallback_1",
-            watcher_wf,
-            json!({
+        // 7. In-core RunSupervisor spawns source="evolve" run immediately
+        let fallback = sup
+            .run(&ws_rec.id, WorkflowTarget::Parsed(watcher_wf))
+            .trace_id("trc_fallback_1")
+            .session_id("sess_trc_fallback_1")
+            .input(json!({
                 "command": "/su 提取 trace_id",
                 "sender": "张三",
                 "allowed_senders": ["张三"]
-            }),
-            raw_registry,
-        ))
-        .await
-        .unwrap();
+            }))
+            .source("manual")
+            .await
+            .unwrap();
         assert_eq!(fallback.status, RunStatus::Completed, "{fallback:?}");
         let fb_v: Value = serde_json::from_str(fallback.final_output.as_deref().unwrap()).unwrap();
         assert_eq!(fb_v["dispatched"], true);
@@ -2788,29 +2758,34 @@ steps:
         }
         assert_eq!(store.list_pending_approvals().await.unwrap().len(), 2);
 
+        let sup = test_supervisor(
+            &home,
+            &ws_rec,
+            mock_models_map(),
+            Some("mock-chat".to_string()),
+            &registry,
+            &resolver,
+            &redactor,
+            &store,
+            &broker,
+            &tx,
+        );
+
         let run_apr = |trace: &str, input: Value| {
-            execute_workflow_run(ExecuteRunParams {
-                trace_id: trace.to_string(),
-                session_id: format!("sess_{trace}"),
-                workspace: ws_rec.clone(),
-                workflow: wf.clone(),
-                input,
-                source: "manual".to_string(),
-                models: mock_models_map(),
-                default_model: Some("mock-chat".to_string()),
-                registry: registry.clone(),
-                resolver: resolver.clone(),
-                redactor: redactor.clone(),
-                store: store.clone(),
-                approval_broker: broker.clone(),
-                events_tx: tx.clone(),
-                approval_timeout_ms: 5_000,
-                cancel_token: None,
-                depth: 0,
-                parent_trace_id: None,
-                actor: None,
-                conversation_key: None,
-            })
+            let sup_c = sup.clone();
+            let ws_id = ws_rec.id.clone();
+            let wf_c = wf.clone();
+            let trace_s = trace.to_string();
+            async move {
+                sup_c
+                    .run(&ws_id, WorkflowTarget::Parsed(wf_c))
+                    .trace_id(trace_s.clone())
+                    .session_id(format!("sess_{trace_s}"))
+                    .input(input)
+                    .source("manual")
+                    .await
+                    .map_err(|e| e.into_string())
+            }
         };
 
         // 1. List pending approvals
@@ -3067,29 +3042,34 @@ steps:
         let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
         let redactor = Arc::new(SecretRedactor::new());
 
+        let sup = test_supervisor(
+            &home,
+            &ws_rec,
+            mock_models_map(),
+            Some("mock-chat".to_string()),
+            &registry,
+            &resolver,
+            &redactor,
+            &store,
+            &broker,
+            &tx,
+        );
+
         let run_router = |trace: &str, input: Value| {
-            execute_workflow_run(ExecuteRunParams {
-                trace_id: trace.to_string(),
-                session_id: format!("sess_{trace}"),
-                workspace: ws_rec.clone(),
-                workflow: wf.clone(),
-                input,
-                source: "manual".to_string(),
-                models: mock_models_map(),
-                default_model: Some("mock-chat".to_string()),
-                registry: registry.clone(),
-                resolver: resolver.clone(),
-                redactor: redactor.clone(),
-                store: store.clone(),
-                approval_broker: broker.clone(),
-                events_tx: tx.clone(),
-                approval_timeout_ms: 5_000,
-                cancel_token: None,
-                depth: 0,
-                parent_trace_id: None,
-                actor: None,
-                conversation_key: None,
-            })
+            let sup_c = sup.clone();
+            let ws_id = ws_rec.id.clone();
+            let wf_c = wf.clone();
+            let trace_s = trace.to_string();
+            async move {
+                sup_c
+                    .run(&ws_id, WorkflowTarget::Parsed(wf_c))
+                    .trace_id(trace_s.clone())
+                    .session_id(format!("sess_{trace_s}"))
+                    .input(input)
+                    .source("manual")
+                    .await
+                    .map_err(|e| e.into_string())
+            }
         };
 
         // 1. Unauthorized sender returns should_reply: false, action: "skipped", zero LLM calls
@@ -3288,7 +3268,7 @@ steps:
                 && det.run.status == RunStatus::WaitingApproval
                 && !det.approvals.is_empty()
             {
-                assert_eq!(det.run.workflow_name, BUILTIN_EVOLVE_WORKFLOW_NAME);
+                assert_eq!(det.run.workflow_name, BUILTIN_REVERT_WORKFLOW_NAME);
                 assert_eq!(det.run.source, "evolve-revert");
                 assert_eq!(det.approvals[0].tool_name, "candidate.promote");
                 break;
@@ -3414,30 +3394,27 @@ steps:
         let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
         let redactor = Arc::new(SecretRedactor::new());
 
-        let inspect_res = execute_workflow_run(ExecuteRunParams {
-            trace_id: "trc_big_inspect".to_string(),
-            session_id: "sess_big_inspect".to_string(),
-            workspace: ws_rec.clone(),
-            workflow: inspect_wf,
-            input: json!({}),
-            source: "evolve".to_string(),
-            models: mock_models_map(),
-            default_model: Some("mock-chat".to_string()),
-            registry: registry.clone(),
-            resolver: resolver.clone(),
-            redactor: redactor.clone(),
-            store: store.clone(),
-            approval_broker: broker.clone(),
-            events_tx: tx.clone(),
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
-        })
-        .await
-        .unwrap();
+        let sup = test_supervisor(
+            &home,
+            &ws_rec,
+            mock_models_map(),
+            Some("mock-chat".to_string()),
+            &registry,
+            &resolver,
+            &redactor,
+            &store,
+            &broker,
+            &tx,
+        );
+
+        let inspect_res = sup
+            .run(&ws_rec.id, WorkflowTarget::Parsed(inspect_wf))
+            .trace_id("trc_big_inspect")
+            .session_id("sess_big_inspect")
+            .input(json!({}))
+            .source("evolve")
+            .await
+            .unwrap();
 
         let payload: Value =
             serde_json::from_str(inspect_res.final_output.as_deref().unwrap()).unwrap();
@@ -3485,30 +3462,14 @@ steps:
         ))
         .unwrap();
         empty_apply_wf.is_builtin = true;
-        let apply_res = execute_workflow_run(ExecuteRunParams {
-            trace_id: "trc_empty_apply".to_string(),
-            session_id: "sess_empty_apply".to_string(),
-            workspace: ws_rec.clone(),
-            workflow: empty_apply_wf,
-            input: json!({}),
-            source: "evolve".to_string(),
-            models: mock_models_map(),
-            default_model: Some("mock-chat".to_string()),
-            registry,
-            resolver: resolver.clone(),
-            redactor: redactor.clone(),
-            store: store.clone(),
-            approval_broker: broker,
-            events_tx: tx,
-            approval_timeout_ms: 5_000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
-        })
-        .await
-        .unwrap();
+        let apply_res = sup
+            .run(&ws_rec.id, WorkflowTarget::Parsed(empty_apply_wf))
+            .trace_id("trc_empty_apply")
+            .session_id("sess_empty_apply")
+            .input(json!({}))
+            .source("evolve")
+            .await
+            .unwrap();
         assert_eq!(apply_res.status, RunStatus::Failed);
         assert!(
             apply_res
@@ -3709,29 +3670,34 @@ steps:
         }
         assert_eq!(store.list_pending_human_inputs().await.unwrap().len(), 2);
 
+        let sup = test_supervisor(
+            &home,
+            &ws_rec,
+            mock_models_map(),
+            Some("mock-chat".to_string()),
+            &registry,
+            &resolver,
+            &redactor,
+            &store,
+            &broker,
+            &tx,
+        );
+
         let run_wf = |trace: &str, input: Value| {
-            execute_workflow_run(ExecuteRunParams {
-                trace_id: trace.to_string(),
-                session_id: format!("sess_{trace}"),
-                workspace: ws_rec.clone(),
-                workflow: wf.clone(),
-                input,
-                source: "manual".to_string(),
-                models: mock_models_map(),
-                default_model: Some("mock-chat".to_string()),
-                registry: registry.clone(),
-                resolver: resolver.clone(),
-                redactor: redactor.clone(),
-                store: store.clone(),
-                approval_broker: broker.clone(),
-                events_tx: tx.clone(),
-                approval_timeout_ms: 5_000,
-                cancel_token: None,
-                depth: 0,
-                parent_trace_id: None,
-                actor: None,
-                conversation_key: None,
-            })
+            let sup_c = sup.clone();
+            let ws_id = ws_rec.id.clone();
+            let wf_c = wf.clone();
+            let trace_s = trace.to_string();
+            async move {
+                sup_c
+                    .run(&ws_id, WorkflowTarget::Parsed(wf_c))
+                    .trace_id(trace_s.clone())
+                    .session_id(format!("sess_{trace_s}"))
+                    .input(input)
+                    .source("manual")
+                    .await
+                    .map_err(|e| e.into_string())
+            }
         };
 
         // 1. `builtin.approval` list includes pending `human_inputs` hydrated with candidate_id
@@ -3883,35 +3849,39 @@ steps:
         let (tx, _) = broadcast::channel(32);
         let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
 
+        let sup = test_supervisor(
+            &home,
+            &ws_rec,
+            mock_models_map(),
+            Some("mock-chat".to_string()),
+            &registry,
+            &resolver,
+            &redactor,
+            &store,
+            &broker,
+            &tx,
+        );
+
         let run_builtin_wf = |trace: &str, yaml_body: &str, input: Value| {
             let mut wf = parse_workflow_markdown(yaml_body).unwrap();
             wf.is_builtin = true;
-            ExecuteRunParams {
-                trace_id: trace.to_string(),
-                session_id: format!("sess_{trace}"),
-                workspace: ws_rec.clone(),
-                workflow: wf,
-                input,
-                source: "query".to_string(),
-                models: mock_models_map(),
-                default_model: Some("mock-chat".to_string()),
-                registry: registry.clone(),
-                resolver: resolver.clone(),
-                redactor: redactor.clone(),
-                store: store.clone(),
-                approval_broker: broker.clone(),
-                events_tx: tx.clone(),
-                approval_timeout_ms: 5_000,
-                cancel_token: None,
-                depth: 0,
-                parent_trace_id: None,
-                actor: None,
-                conversation_key: None,
+            let sup_c = sup.clone();
+            let ws_id = ws_rec.id.clone();
+            let trace_s = trace.to_string();
+            async move {
+                sup_c
+                    .run(&ws_id, WorkflowTarget::Parsed(wf))
+                    .trace_id(trace_s.clone())
+                    .session_id(format!("sess_{trace_s}"))
+                    .input(input)
+                    .source("query")
+                    .await
+                    .map_err(|e| e.into_string())
             }
         };
 
         // 1. workspace_catalog
-        let cat_run = execute_workflow_run(run_builtin_wf(
+        let cat_run = run_builtin_wf(
             "trc_cat",
             r#"---
 name: test.cat
@@ -3925,7 +3895,7 @@ steps:
 ---
 "#,
             json!({}),
-        ))
+        )
         .await
         .unwrap();
         assert_eq!(cat_run.status, RunStatus::Completed, "{cat_run:?}");
@@ -3944,7 +3914,7 @@ steps:
         );
 
         // 2. workspace_search finds inline tool in config/tools.yaml with hint_tool_name
-        let search_run = execute_workflow_run(run_builtin_wf(
+        let search_run = run_builtin_wf(
             "trc_search",
             r#"---
 name: test.search
@@ -3958,7 +3928,7 @@ steps:
 ---
 "#,
             json!({}),
-        ))
+        )
         .await
         .unwrap();
         assert_eq!(search_run.status, RunStatus::Completed, "{search_run:?}");
@@ -3970,7 +3940,7 @@ steps:
         assert_eq!(hits[0]["hint_tool_name"], "save_todos_cache", "{hits:?}");
 
         // 3. workspace_read reads inline tool definition and workflow definition
-        let read_tool_run = execute_workflow_run(run_builtin_wf(
+        let read_tool_run = run_builtin_wf(
             "trc_read_tool",
             r#"---
 name: test.read_tool
@@ -3984,7 +3954,7 @@ steps:
 ---
 "#,
             json!({}),
-        ))
+        )
         .await
         .unwrap();
         assert_eq!(read_tool_run.status, RunStatus::Completed, "{read_tool_run:?}");
@@ -4000,7 +3970,7 @@ steps:
             "{rt_v}"
         );
 
-        let read_wf_run = execute_workflow_run(run_builtin_wf(
+        let read_wf_run = run_builtin_wf(
             "trc_read_wf",
             r#"---
 name: test.read_wf
@@ -4014,7 +3984,7 @@ steps:
 ---
 "#,
             json!({}),
-        ))
+        )
         .await
         .unwrap();
         assert_eq!(read_wf_run.status, RunStatus::Completed, "{read_wf_run:?}");
@@ -4032,13 +4002,13 @@ steps:
             .into_iter()
             .enumerate()
         {
-            let err_run = execute_workflow_run(run_builtin_wf(
+            let err_run = run_builtin_wf(
                 &format!("trc_bad_read_{idx}"),
                 &format!(
                     "---\nname: test.bad_read\nsteps:\n  - id: r\n    type: tool\n    tool: candidate.workspace_read\n    terminal: true\n    args:\n      path: \"{bad_path}\"\n---\n"
                 ),
                 json!({}),
-            ))
+            )
             .await
             .unwrap();
             assert_eq!(err_run.status, RunStatus::Failed, "{bad_path}: {err_run:?}");
@@ -4052,73 +4022,6 @@ steps:
 
     #[tokio::test]
     async fn builtin_evolve_su_query_mode_routing_vs_evolve() {
-        struct DualRecorder {
-            evolve_reqs: Arc<Mutex<Vec<EvolveDispatchRequest>>>,
-            query_reqs: Arc<Mutex<Vec<WorkspaceQueryDispatchRequest>>>,
-        }
-
-        impl EvolveDispatcher for DualRecorder {
-            fn dispatch_evolve<'a>(
-                &'a self,
-                req: EvolveDispatchRequest,
-            ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>
-            {
-                Box::pin(async move {
-                    let target = req.target_workflow.clone();
-                    self.evolve_reqs.lock().unwrap().push(req);
-                    Ok(EvolveDispatchResult {
-                        trace_id: "trc_rec_evo".to_string(),
-                        session_id: "sess_rec_evo".to_string(),
-                        candidate_id: "cand_rec_evo".to_string(),
-                        target_workflow: target,
-                    })
-                })
-            }
-
-            fn dispatch_evolve_revert<'a>(
-                &'a self,
-                req: EvolveRevertDispatchRequest,
-            ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>
-            {
-                Box::pin(async move {
-                    Ok(EvolveDispatchResult {
-                        trace_id: "trc_rec_rev".to_string(),
-                        session_id: "sess_rec_rev".to_string(),
-                        candidate_id: req.candidate_id,
-                        target_workflow: req.target_workflow,
-                    })
-                })
-            }
-
-            fn dispatch_workspace_query<'a>(
-                &'a self,
-                req: WorkspaceQueryDispatchRequest,
-            ) -> Pin<
-                Box<
-                    dyn Future<Output = Result<WorkspaceQueryDispatchResult, String>>
-                        + Send
-                        + 'a,
-                >,
-            > {
-                Box::pin(async move {
-                    let target = req.target_workflow.clone().unwrap_or_default();
-                    self.query_reqs.lock().unwrap().push(req);
-                    Ok(WorkspaceQueryDispatchResult {
-                        trace_id: "trc_rec_query".to_string(),
-                        session_id: "sess_rec_query".to_string(),
-                        target_workflow: target,
-                    })
-                })
-            }
-
-            fn reload_workspace<'a>(
-                &'a self,
-                _workspace_id: &'a str,
-            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-                Box::pin(async { Ok(()) })
-            }
-        }
-
         let dir = tempdir().unwrap();
         let home = dir.path().join("home");
         let ws = dir.path().join("ws");
@@ -4155,15 +4058,7 @@ steps:
         let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
         let ws_rec = make_ws_record("ws-su-q", &ws);
         store.upsert_workspace(&ws_rec).await.unwrap();
-        let evolve_reqs = Arc::new(Mutex::new(Vec::new()));
-        let query_reqs = Arc::new(Mutex::new(Vec::new()));
         let registry = build_registry(&home, &ws).await;
-        registry
-            .attach_evolve_dispatcher(Arc::new(DualRecorder {
-                evolve_reqs: evolve_reqs.clone(),
-                query_reqs: query_reqs.clone(),
-            }))
-            .await;
         let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
         let redactor = Arc::new(SecretRedactor::new());
         let (tx, _) = broadcast::channel(32);
@@ -4172,29 +4067,46 @@ steps:
             parse_workflow_markdown(&std::fs::read_to_string(ws.join("workflows/watcher.md")).unwrap())
                 .unwrap();
 
-        let run_cmd = |trace: &str, cmd: &str| {
-            execute_workflow_run(ExecuteRunParams {
-                trace_id: trace.to_string(),
-                session_id: format!("sess_{trace}"),
+        let mut cfg = SupervisorConfig::new(home.clone()).with_events_and_broker(tx, broker);
+        cfg.approval_timeout_ms = 5_000;
+        let scripted_llm = Arc::new(ScriptedLlmAdapter::new(vec![
+            ScriptedTurn::Text("Answer 1".into()),
+            ScriptedTurn::Text("Answer 2".into()),
+            ScriptedTurn::Text("Answer 3".into()),
+        ]));
+        let sup = RunSupervisor::for_test_snapshot_with(
+            cfg,
+            HostWorkspaceSnapshot {
                 workspace: ws_rec.clone(),
-                workflow: watcher_wf.clone(),
-                input: json!({ "command": cmd }),
-                source: "manual".to_string(),
+                workspace_config: Default::default(),
+                actors_file: Default::default(),
                 models: mock_models_map(),
                 default_model: Some("mock-chat".to_string()),
-                registry: registry.clone(),
-                resolver: resolver.clone(),
-                redactor: redactor.clone(),
-                store: store.clone(),
-                approval_broker: broker.clone(),
-                events_tx: tx.clone(),
-                approval_timeout_ms: 5_000,
-                cancel_token: None,
-                depth: 0,
-                parent_trace_id: None,
-                actor: None,
-                conversation_key: None,
-            })
+                registry,
+                resolver,
+                redactor,
+            },
+            store.clone(),
+            scripted_llm,
+            LeasePolicy::Unleased,
+        );
+
+        let run_cmd = |trace: &str, cmd: &str| {
+            let sup_c = sup.clone();
+            let ws_id = ws_rec.id.clone();
+            let wf_c = watcher_wf.clone();
+            let trace_s = trace.to_string();
+            let cmd_s = cmd.to_string();
+            async move {
+                sup_c
+                    .run(&ws_id, WorkflowTarget::Parsed(wf_c))
+                    .trace_id(trace_s.clone())
+                    .session_id(format!("sess_{trace_s}"))
+                    .input(json!({ "command": cmd_s }))
+                    .source("manual")
+                    .await
+                    .map_err(|e| e.into_string())
+            }
         };
 
         // 1. Bare `/su 查` returns usage guide (`query_help`) without dispatch
@@ -4217,8 +4129,13 @@ steps:
         assert_eq!(v_q1["dispatched"], true);
         assert_eq!(v_q1["candidate_id"], "");
         assert_eq!(v_q1["target_workflow"], "");
-        assert_eq!(query_reqs.lock().unwrap().len(), 1);
-        assert_eq!(evolve_reqs.lock().unwrap().len(), 0);
+        let q1_rec = store
+            .get_run_record(v_q1["trace_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(q1_rec.workflow_name, BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME);
+        assert_eq!(q1_rec.source, "query");
 
         // 3. Natural-language `/su ...` without `查`, even with a quoted mutation keyword in quote block
         let r_q2 = run_cmd(
@@ -4234,6 +4151,12 @@ steps:
             .as_str()
             .unwrap()
             .contains("[企微引用消息]"));
+        let q2_rec = store
+            .get_run_record(v_q2["trace_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(q2_rec.workflow_name, BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME);
 
         // 4. Scoped `/su 查 @issue_triage_loop` populates target_workflow & non-empty question
         let r_q3 = run_cmd("trc_q3", "/su 查 @issue_triage_loop").await.unwrap();
@@ -4246,10 +4169,513 @@ steps:
         let r_e1 = run_cmd("trc_e1", "/su 把超时日志的 trace_id 也提取出来").await.unwrap();
         let v_e1: Value = serde_json::from_str(r_e1.final_output.as_deref().unwrap()).unwrap();
         assert_eq!(v_e1["action"], "evolve");
+        let e1_rec = store
+            .get_run_record(v_e1["trace_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(e1_rec.workflow_name, BUILTIN_EVOLVE_WORKFLOW_NAME);
+        assert_eq!(e1_rec.source, "evolve");
+
         let r_e2 = run_cmd("trc_e2", "/su @issue_triage_loop 优化输出结构").await.unwrap();
         let v_e2: Value = serde_json::from_str(r_e2.final_output.as_deref().unwrap()).unwrap();
         assert_eq!(v_e2["action"], "evolve");
-        assert_eq!(evolve_reqs.lock().unwrap().len(), 2);
-        assert_eq!(query_reqs.lock().unwrap().len(), 3);
+        let e2_rec = store
+            .get_run_record(v_e2["trace_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(e2_rec.input_json["target_workflow"], "issue_triage_loop");
+    }
+
+    fn setup_pure_tool_workspace(ws: &Path) {
+        std::fs::create_dir_all(ws.join("workflows")).unwrap();
+        std::fs::create_dir_all(ws.join("scripts")).unwrap();
+        std::fs::create_dir_all(ws.join("config")).unwrap();
+        std::fs::write(
+            ws.join("scripts/parse_timeout.ts"),
+            "export default async function(input: { log: string }) { return { parsed: input.log }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("config/tools.yaml"),
+            r#"tools:
+  - name: inspect_timeout_log
+    type: ts
+    runtime: sandbox
+    script: scripts/parse_timeout.ts
+    description: Parse timeout log
+    parameters:
+      type: object
+      required: [log]
+      properties:
+        log:
+          type: string
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("workflows/pure_tool_router.md"),
+            r#"---
+name: pure_tool_router
+steps:
+  - id: parse
+    type: tool
+    tool: inspect_timeout_log
+    args:
+      log: "timeout"
+    terminal: true
+---
+"#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revert_workflow_recovers_after_simulated_crash_without_llm_models_and_calls_promotion_before_run_finished() {
+        use marklet_core::engine::approval::ApprovalDecision;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct OrderingHost {
+            inner: SnapshotSupervisorHost,
+            order_log: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl SupervisorHost for OrderingHost {
+            fn lease_policy(&self) -> &LeasePolicy {
+                self.inner.lease_policy()
+            }
+
+            fn load_workspace_snapshot<'a>(
+                &'a self,
+                workspace_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<HostWorkspaceSnapshot, SupervisorError>> + Send + 'a>> {
+                self.inner.load_workspace_snapshot(workspace_id)
+            }
+
+            fn prepare_workflow<'a>(
+                &'a self,
+                workspace_id: &'a str,
+                workflow_name: &'a str,
+                mode: WorkflowPrepareMode,
+            ) -> Pin<Box<dyn Future<Output = Result<marklet_core::config::workflow::ParsedWorkflow, SupervisorError>> + Send + 'a>> {
+                self.inner.prepare_workflow(workspace_id, workflow_name, mode)
+            }
+
+            fn on_candidate_promoted<'a>(
+                &'a self,
+                workspace_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+                let log = self.order_log.clone();
+                let ws_id = workspace_id.to_string();
+                Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    log.lock().unwrap().push(format!("promoted:{ws_id}"));
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        setup_pure_tool_workspace(&ws);
+
+        let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+        let ws_rec = make_ws_record("ws-rev-nomodel", &ws);
+        store.upsert_workspace(&ws_rec).await.unwrap();
+
+        let rev1 = marklet_core::evolution::create_manual_revision(
+            &store,
+            &ws_rec,
+            Some("pure_tool_router"),
+            "Baseline v1",
+        )
+        .await
+        .unwrap();
+
+        // Apply v2 change and promote without any LLM models configured in workspace.
+        let cand_v2 = stage_candidate(
+            &store,
+            &home,
+            &ws_rec,
+            "pure_tool_router",
+            "Upgrade script to v2",
+            None,
+        )
+        .await
+        .unwrap();
+        let mut files_v2 = BTreeMap::new();
+        files_v2.insert(
+            "scripts/parse_timeout.ts".to_string(),
+            "export default async function(input: { log: string }) { return { parsed: 'v2:' + input.log }; }\n"
+                .to_string(),
+        );
+        marklet_core::evolution::write_candidate_files(
+            &store,
+            &home,
+            &ws_rec.id,
+            &cand_v2.candidate_id,
+            &files_v2,
+        )
+        .await
+        .unwrap();
+        let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
+        let redactor = Arc::new(SecretRedactor::new());
+        let rep = marklet_core::evolution::verify_candidate(
+            &store,
+            &home,
+            &ws_rec,
+            &BTreeMap::new(),
+            None,
+            &resolver,
+            &redactor,
+            &cand_v2.candidate_id,
+            VerifyCandidateOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(rep.passed, "{rep:?}");
+        marklet_core::evolution::promote_candidate(
+            &store,
+            &home,
+            &ws_rec,
+            &cand_v2.candidate_id,
+            Some("Promote v2"),
+        )
+        .await
+        .unwrap();
+        assert!(std::fs::read_to_string(ws.join("scripts/parse_timeout.ts")).unwrap().contains("v2:"));
+
+        let registry = build_registry(&home, &ws).await;
+        let snapshot = HostWorkspaceSnapshot {
+            workspace: ws_rec.clone(),
+            workspace_config: Default::default(),
+            actors_file: Default::default(),
+            models: BTreeMap::new(),
+            default_model: None,
+            registry,
+            resolver,
+            redactor,
+        };
+
+        // sup1 (no LLM models at all) launches builtin.revert_workflow
+        let sup1 = RunSupervisor::new(
+            SupervisorConfig::new(home.clone()),
+            store.clone(),
+            Arc::new(SnapshotSupervisorHost::new(
+                snapshot.clone(),
+                LeasePolicy::Recoverable {
+                    executor_id: "exec-1".to_string(),
+                    lease_ttl_ms: 5_000,
+                },
+            )),
+            Arc::new(LiveLlmAdapter),
+        );
+        let handle = sup1
+            .revert(&ws_rec.id, &rev1.revision.revision_id, RevertMode::RestoreSnapshot)
+            .spawn()
+            .await
+            .expect("revert without models must succeed");
+        let rev_trace = handle.initial.trace_id.clone();
+        assert_eq!(handle.initial.workflow_name, BUILTIN_REVERT_WORKFLOW_NAME);
+
+        let mut approval_id = None;
+        for _ in 0..80 {
+            if let Ok(Some(det)) = store.get_run_detail(&rev_trace).await
+                && det.run.status == RunStatus::WaitingApproval
+                && !det.approvals.is_empty()
+            {
+                approval_id = Some(det.approvals[0].approval_id.clone());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let orig_apr_id = approval_id.expect("revert should pause at candidate.promote");
+
+        // Simulate crash of sup1 and release/expire exec-1's lease so sup2 can adopt immediately.
+        drop(handle);
+        drop(sup1);
+        store
+            .release_executor_leases("exec-1", &(Utc::now() - Duration::seconds(5)).to_rfc3339())
+            .await
+            .unwrap();
+
+        let order_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let host2 = Arc::new(OrderingHost {
+            inner: SnapshotSupervisorHost::new(
+                snapshot,
+                LeasePolicy::Recoverable {
+                    executor_id: "exec-2".to_string(),
+                    lease_ttl_ms: 5_000,
+                },
+            ),
+            order_log: order_log.clone(),
+        });
+        let sup2 = RunSupervisor::new(
+            SupervisorConfig::new(home.clone()),
+            store.clone(),
+            host2,
+            Arc::new(LiveLlmAdapter),
+        );
+        let mut rx2 = sup2.subscribe_events();
+        let order_evt_log = order_log.clone();
+        let rev_trace_evt = rev_trace.clone();
+        let evt_listener = tokio::spawn(async move {
+            while let Ok(evt) = rx2.recv().await {
+                if let RunEvent::RunFinished { run, .. } = evt
+                    && run.trace_id == rev_trace_evt
+                {
+                    order_evt_log.lock().unwrap().push(format!("finished:{}", run.status.as_str()));
+                    break;
+                }
+            }
+        });
+
+        let report = sup2.adopt_expired_runs().await;
+        assert_eq!(report.adopted_active, 1, "{report:?}");
+
+        // Wait until recovered run re-arms the exact approval_id in WaitingApproval.
+        let mut rearmed = false;
+        for _ in 0..80 {
+            if let Ok(Some(det)) = store.get_run_detail(&rev_trace).await
+                && det.run.status == RunStatus::WaitingApproval
+                && !det.run.recovery_events.is_empty()
+            {
+                rearmed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(rearmed, "recovered revert run did not re-arm WaitingApproval");
+
+        sup2.approval_broker()
+            .decide(
+                &orig_apr_id,
+                ApprovalDecision {
+                    approved: true,
+                    reason: Some("Approve recovered revert".to_string()),
+                    decided_by: "tester".to_string(),
+                    edited_args: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        evt_listener.await.unwrap();
+        let log_snapshot = order_log.lock().unwrap().clone();
+        assert_eq!(
+            log_snapshot,
+            vec![format!("promoted:{}", ws_rec.id), "finished:completed".to_string()],
+            "on_candidate_promoted must complete strictly before RunFinished"
+        );
+        assert!(
+            std::fs::read_to_string(ws.join("scripts/parse_timeout.ts"))
+                .unwrap()
+                .contains("return { parsed: input.log }")
+        );
+    }
+
+    #[tokio::test]
+    async fn candidate_auto_discards_on_cancel_reject_and_ephemeral_cli_direct_interruption() {
+        use marklet_core::engine::approval::ApprovalDecision;
+
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        setup_pure_tool_workspace(&ws);
+
+        let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+        let ws_rec = make_ws_record("ws-cand-discard", &ws);
+        store.upsert_workspace(&ws_rec).await.unwrap();
+        let rev1 = marklet_core::evolution::create_manual_revision(
+            &store,
+            &ws_rec,
+            Some("pure_tool_router"),
+            "Baseline",
+        )
+        .await
+        .unwrap();
+        let cand_v2 = stage_candidate(
+            &store,
+            &home,
+            &ws_rec,
+            "pure_tool_router",
+            "v2",
+            None,
+        )
+        .await
+        .unwrap();
+        let mut files_v2 = BTreeMap::new();
+        files_v2.insert(
+            "scripts/parse_timeout.ts".to_string(),
+            "export default async function(input: { log: string }) { return { parsed: 'v2' }; }\n"
+                .to_string(),
+        );
+        marklet_core::evolution::write_candidate_files(
+            &store,
+            &home,
+            &ws_rec.id,
+            &cand_v2.candidate_id,
+            &files_v2,
+        )
+        .await
+        .unwrap();
+        let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
+        let redactor = Arc::new(SecretRedactor::new());
+        let rep = marklet_core::evolution::verify_candidate(
+            &store,
+            &home,
+            &ws_rec,
+            &mock_models_map(),
+            Some("mock-chat"),
+            &resolver,
+            &redactor,
+            &cand_v2.candidate_id,
+            VerifyCandidateOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(rep.passed, "{rep:?}");
+        marklet_core::evolution::promote_candidate(&store, &home, &ws_rec, &cand_v2.candidate_id, None)
+            .await
+            .unwrap();
+
+        let registry = build_registry(&home, &ws).await;
+        let snapshot = HostWorkspaceSnapshot {
+            workspace: ws_rec.clone(),
+            workspace_config: Default::default(),
+            actors_file: Default::default(),
+            models: mock_models_map(),
+            default_model: Some("mock-chat".to_string()),
+            registry,
+            resolver,
+            redactor,
+        };
+
+        // 1. Cancel paused revert run -> candidate auto-discarded
+        let sup_rec = RunSupervisor::new(
+            SupervisorConfig::new(home.clone()),
+            store.clone(),
+            Arc::new(SnapshotSupervisorHost::new(
+                snapshot.clone(),
+                LeasePolicy::Recoverable {
+                    executor_id: "exec-rec".to_string(),
+                    lease_ttl_ms: 5_000,
+                },
+            )),
+            Arc::new(LiveLlmAdapter),
+        );
+        let h_cancel = sup_rec
+            .revert(&ws_rec.id, &rev1.revision.revision_id, RevertMode::RestoreSnapshot)
+            .spawn()
+            .await
+            .unwrap();
+        let cand_cancel = h_cancel.candidate_id.clone().unwrap();
+        let trace_cancel = h_cancel.initial.trace_id.clone();
+        for _ in 0..80 {
+            if let Ok(Some(det)) = store.get_run_detail(&trace_cancel).await
+                && det.run.status == RunStatus::WaitingApproval
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sup_rec.cancel_run(&trace_cancel).await.unwrap();
+        let _ = h_cancel.wait().await;
+        let c1 = get_candidate(&store, &home, &ws_rec.id, &cand_cancel).await.unwrap();
+        assert_eq!(c1.status, CandidateStatus::Discarded);
+
+        // 2. Reject approval gate -> candidate auto-discarded
+        let h_reject = sup_rec
+            .revert(&ws_rec.id, &rev1.revision.revision_id, RevertMode::RestoreSnapshot)
+            .spawn()
+            .await
+            .unwrap();
+        let cand_reject = h_reject.candidate_id.clone().unwrap();
+        let trace_reject = h_reject.initial.trace_id.clone();
+        let mut rej_apr = None;
+        for _ in 0..80 {
+            if let Ok(Some(det)) = store.get_run_detail(&trace_reject).await
+                && det.run.status == RunStatus::WaitingApproval
+                && !det.approvals.is_empty()
+            {
+                rej_apr = Some(det.approvals[0].approval_id.clone());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sup_rec
+            .approval_broker()
+            .decide(
+                &rej_apr.unwrap(),
+                ApprovalDecision {
+                    approved: false,
+                    reason: Some("Reject revert".to_string()),
+                    decided_by: "tester".to_string(),
+                    edited_args: None,
+                },
+            )
+            .await
+            .unwrap();
+        let _ = h_reject.wait().await;
+        let c2 = get_candidate(&store, &home, &ws_rec.id, &cand_reject).await.unwrap();
+        assert_eq!(c2.status, CandidateStatus::Discarded);
+
+        // 3. Ephemeral cli-direct interruption -> daemon adopt_expired_runs fails run & discards candidate
+        let sup_cli = RunSupervisor::new(
+            SupervisorConfig::new(home.clone()),
+            store.clone(),
+            Arc::new(SnapshotSupervisorHost::new(
+                snapshot,
+                LeasePolicy::Ephemeral {
+                    executor_id: "cli-direct:9999".to_string(),
+                    lease_ttl_ms: 5_000,
+                },
+            )),
+            Arc::new(LiveLlmAdapter),
+        );
+        let h_cli = sup_cli
+            .revert(&ws_rec.id, &rev1.revision.revision_id, RevertMode::RestoreSnapshot)
+            .spawn()
+            .await
+            .unwrap();
+        let cand_cli = h_cli.candidate_id.clone().unwrap();
+        let trace_cli = h_cli.initial.trace_id.clone();
+        for _ in 0..80 {
+            if let Ok(Some(det)) = store.get_run_detail(&trace_cli).await
+                && det.run.status == RunStatus::WaitingApproval
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(h_cli);
+        drop(sup_cli);
+        store
+            .release_executor_leases(
+                "cli-direct:9999",
+                &(Utc::now() - Duration::seconds(5)).to_rfc3339(),
+            )
+            .await
+            .unwrap();
+
+        let report = sup_rec.adopt_expired_runs().await;
+        assert_eq!(report.failed_interrupted, 1, "{report:?}");
+        let rec_cli = store.get_run_record(&trace_cli).await.unwrap().unwrap();
+        assert_eq!(rec_cli.status, RunStatus::Failed);
+        assert!(
+            rec_cli
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("cli_direct_interrupted:"),
+            "{:?}",
+            rec_cli.error
+        );
+        let c3 = get_candidate(&store, &home, &ws_rec.id, &cand_cli).await.unwrap();
+        assert_eq!(c3.status, CandidateStatus::Discarded);
     }
 }

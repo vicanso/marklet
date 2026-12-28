@@ -12,8 +12,9 @@ use marklet_core::config::tools::{
 use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
 use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
 use marklet_core::engine::events::{RunOrigin, RunStatus};
-use marklet_core::engine::runner::{
-    execute_workflow_run_in_sandbox, execute_workflow_run_with_origin, ExecuteRunParams,
+use marklet_core::llm::LiveLlmAdapter;
+use marklet_core::supervisor::{
+    HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SupervisorConfig, WorkflowTarget,
 };
 use marklet_core::registry::ts::{
     detect_ts_host_runtime, execute_ts_tool, execute_ts_tool_with_runtime_override,
@@ -733,34 +734,32 @@ steps:
         },
         store.clone(),
     ));
-    let sb_run = execute_workflow_run_in_sandbox(
-        ExecuteRunParams {
-            trace_id: "trc_kv_sb".to_string(),
-            session_id: "sess_kv_sb".to_string(),
+    let sup = RunSupervisor::for_test_snapshot_with(
+        SupervisorConfig::new(resolver.marklet_home().to_path_buf())
+            .with_events_and_broker(events_tx.clone(), broker.clone()),
+        HostWorkspaceSnapshot {
             workspace: ws_rec.clone(),
-            workflow: wf,
-            input: json!({}),
-            source: "test".to_string(),
-            models: models.clone(),
+            workspace_config: Default::default(),
+            actors_file: Default::default(),
+            models,
             default_model: Some("mock-fast".to_string()),
-            registry: registry.clone(),
-            resolver: resolver.clone(),
-            redactor: redactor.clone(),
-            store: store.clone(),
-            approval_broker: broker.clone(),
-            events_tx: events_tx.clone(),
-            approval_timeout_ms: 5000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
+            registry,
+            resolver,
+            redactor,
         },
-        None,
-        sb,
-    )
-    .await
-    .unwrap();
+        store.clone(),
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
+    let sb_run = sup
+        .run(&ws_rec.id, WorkflowTarget::Parsed(wf))
+        .trace_id("trc_kv_sb")
+        .session_id("sess_kv_sb")
+        .input(json!({}))
+        .source("test")
+        .in_test_sandbox(sb)
+        .await
+        .unwrap();
     assert_eq!(sb_run.status, RunStatus::Completed, "{:?}", sb_run.error);
     let sb_out: Value = serde_json::from_str(&sb_run.final_output.unwrap()).unwrap();
     assert_eq!(sb_out["before"], 100);
@@ -807,37 +806,19 @@ steps:
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     });
-    let rw_run = execute_workflow_run_with_origin(
-        ExecuteRunParams {
-            trace_id: "trc_rw".to_string(),
-            session_id: "sess_rw".to_string(),
-            workspace: ws_rec,
-            workflow: rw_wf,
-            input: json!({}),
-            source: "manual".to_string(),
-            models,
-            default_model: Some("mock-fast".to_string()),
-            registry,
-            resolver,
-            redactor,
-            store,
-            approval_broker: broker,
-            events_tx,
-            approval_timeout_ms: 5000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
-        },
-        Some(RunOrigin {
+    let rw_run = sup
+        .run(&ws_rec.id, WorkflowTarget::Parsed(rw_wf))
+        .trace_id("trc_rw")
+        .session_id("sess_rw")
+        .input(json!({}))
+        .source("manual")
+        .origin(RunOrigin {
             kind: "manual".to_string(),
             trigger_id: None,
             catch_up: false,
-        }),
-    )
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap();
     srv.abort();
     assert_eq!(rw_run.status, RunStatus::Completed, "{:?}", rw_run.error);
     let rw_val: Value = serde_json::from_str(&rw_run.final_output.unwrap()).unwrap();
@@ -976,7 +957,6 @@ fn marklet_env_dts_is_deterministic_ambient_declarations() {
 #[tokio::test]
 async fn ctx_kv_nx_workspace_scope_and_eval_sandbox_isolation() {
     use marklet_core::config::tools::load_tools_file;
-    use marklet_core::engine::runner::execute_workflow_run_in_eval_sandbox;
     use marklet_core::evals::{EvalCase, EvalSandbox};
     use std::sync::atomic::AtomicU64;
 
@@ -1078,34 +1058,32 @@ steps:
     ));
     let (events_tx, _) = broadcast::channel(16);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
-    let eval_run = execute_workflow_run_in_eval_sandbox(
-        ExecuteRunParams {
-            trace_id: "trc_eval_kv".to_string(),
-            session_id: "sess_eval_kv".to_string(),
+    let sup = RunSupervisor::for_test_snapshot_with(
+        SupervisorConfig::new(resolver.marklet_home().to_path_buf())
+            .with_events_and_broker(events_tx, broker),
+        HostWorkspaceSnapshot {
             workspace: ws_rec.clone(),
-            workflow: wf,
-            input: json!({}),
-            source: "eval".to_string(),
+            workspace_config: Default::default(),
+            actors_file: Default::default(),
             models,
             default_model: Some("mock-fast".to_string()),
             registry,
             resolver,
             redactor,
-            store: store.clone(),
-            approval_broker: broker,
-            events_tx,
-            approval_timeout_ms: 5000,
-            cancel_token: None,
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
         },
-        None,
-        eb.clone(),
-    )
-    .await
-    .unwrap();
+        store.clone(),
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
+    let eval_run = sup
+        .run(&ws_rec.id, WorkflowTarget::Parsed(wf))
+        .trace_id("trc_eval_kv")
+        .session_id("sess_eval_kv")
+        .input(json!({}))
+        .source("eval")
+        .in_eval_sandbox(eb.clone())
+        .await
+        .unwrap();
     assert_eq!(eval_run.status, RunStatus::Completed);
     let eval_lock = eb
         .kv_get_scoped(

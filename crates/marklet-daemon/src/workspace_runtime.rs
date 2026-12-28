@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -240,61 +240,79 @@ impl DaemonState {
 
         let (trigger_watcher_tx, trigger_watcher_rx) = tokio::sync::mpsc::unbounded_channel();
         let (knowledge_watcher_tx, knowledge_watcher_rx) = tokio::sync::mpsc::unbounded_channel();
-        let state = Arc::new(Self {
-            marklet_home: config.marklet_home.clone(),
-            executor_id,
+        let lease_policy = marklet_core::supervisor::LeasePolicy::Recoverable {
+            executor_id: executor_id.clone(),
             lease_ttl_ms,
-            store,
-            events_tx,
-            approval_broker,
-            services,
-            runtimes: Arc::new(RwLock::new(HashMap::new())),
-            active_runs: AtomicUsize::new(0),
-            running_cancels: RwLock::new(HashMap::new()),
-            scheduler_last_fire: RwLock::new(HashMap::new()),
-            scheduler_last_skip: RwLock::new(HashMap::new()),
-            started_at: Instant::now(),
-            approval_timeout_ms: config.approval_timeout_ms,
-            listen_url: RwLock::new(None),
-            gateway_listen_url: RwLock::new(None),
-            mcp_reconnect_interval: Arc::new(RwLock::new(default_mcp_reconnect_interval())),
-            mcp_refresh_interval: Arc::new(RwLock::new(default_mcp_refresh_interval_override())),
-            in_process_router: std::sync::Mutex::new(None),
-            gateway_in_process_router: std::sync::Mutex::new(None),
-            workflow_dir_cache: RwLock::new(HashMap::new()),
-            self_config_write_until: RwLock::new(HashMap::new()),
-            self_panel_write_until: RwLock::new(HashMap::new()),
-            prefs_lock: tokio::sync::Mutex::new(()),
-            networks_lock: tokio::sync::Mutex::new(()),
-            network_eval_cache: RwLock::new(crate::state_networks::NetworkEvalCache::default()),
-            storage_cleanup_lock: tokio::sync::Mutex::new(()),
-            shutdown_done: Arc::new(AtomicBool::new(false)),
-            self_weak: std::sync::OnceLock::new(),
-            _watcher_stop: RwLock::new(None),
-            watcher_reg_tx: RwLock::new(None),
-            _trigger_watcher_stop: RwLock::new(None),
-            trigger_watcher_tx,
-            trigger_watcher_rx: std::sync::Mutex::new(Some(trigger_watcher_rx)),
-            trigger_watcher_started: AtomicBool::new(false),
-            _knowledge_watcher_stop: RwLock::new(None),
-            knowledge_watcher_tx,
-            knowledge_watcher_rx: std::sync::Mutex::new(Some(knowledge_watcher_rx)),
-            knowledge_watcher_started: AtomicBool::new(false),
-            _scheduler_stop: RwLock::new(None),
-            _lease_renew_stop: RwLock::new(None),
-            _lease_adopt_stop: RwLock::new(None),
-            relay_stop: RwLock::new(None),
-            cli_agent_id_override: RwLock::new(None),
-            self_egress_hash: RwLock::new(None),
-            jti_replay_cache: Arc::new(marklet_core::config::identity::ReplayJtiCache::new()),
-            pki_cache: RwLock::new(crate::CachedPkiDirectory::default()),
-            pki_miss_cooldown: RwLock::new(HashMap::new()),
-            identity_cache: RwLock::new(crate::CachedNodeIdentity::default()),
-            hub_connected: AtomicBool::new(false),
-            panel_sessions: RwLock::new(HashMap::new()),
-            active_panel_workspace: RwLock::new(None),
-            active_panel_workbench: RwLock::new(HashMap::new()),
-            _panel_events_stop: RwLock::new(None),
+        };
+        let state = Arc::new_cyclic(|weak| {
+            let host = Arc::new(crate::supervisor_host::DaemonSupervisorHost::new(
+                weak.clone(),
+                lease_policy,
+            ));
+            let mut sup_cfg =
+                marklet_core::supervisor::SupervisorConfig::new(config.marklet_home.clone())
+                    .with_events_and_broker(events_tx.clone(), approval_broker.clone());
+            sup_cfg.approval_timeout_ms = config.approval_timeout_ms;
+            let supervisor = marklet_core::supervisor::RunSupervisor::new(
+                sup_cfg,
+                store.clone(),
+                host,
+                Arc::new(marklet_core::llm::LiveLlmAdapter),
+            );
+            Self {
+                marklet_home: config.marklet_home.clone(),
+                executor_id,
+                lease_ttl_ms,
+                store,
+                events_tx,
+                approval_broker,
+                supervisor,
+                services,
+                runtimes: Arc::new(RwLock::new(HashMap::new())),
+                scheduler_last_fire: RwLock::new(HashMap::new()),
+                scheduler_last_skip: RwLock::new(HashMap::new()),
+                started_at: Instant::now(),
+                approval_timeout_ms: config.approval_timeout_ms,
+                listen_url: RwLock::new(None),
+                gateway_listen_url: RwLock::new(None),
+                mcp_reconnect_interval: Arc::new(RwLock::new(default_mcp_reconnect_interval())),
+                mcp_refresh_interval: Arc::new(RwLock::new(default_mcp_refresh_interval_override())),
+                in_process_router: std::sync::Mutex::new(None),
+                gateway_in_process_router: std::sync::Mutex::new(None),
+                workflow_dir_cache: RwLock::new(HashMap::new()),
+                self_config_write_until: RwLock::new(HashMap::new()),
+                self_panel_write_until: RwLock::new(HashMap::new()),
+                prefs_lock: tokio::sync::Mutex::new(()),
+                networks_lock: tokio::sync::Mutex::new(()),
+                network_eval_cache: RwLock::new(crate::state_networks::NetworkEvalCache::default()),
+                storage_cleanup_lock: tokio::sync::Mutex::new(()),
+                shutdown_done: Arc::new(AtomicBool::new(false)),
+                self_weak: std::sync::OnceLock::new(),
+                _watcher_stop: RwLock::new(None),
+                watcher_reg_tx: RwLock::new(None),
+                _trigger_watcher_stop: RwLock::new(None),
+                trigger_watcher_tx,
+                trigger_watcher_rx: std::sync::Mutex::new(Some(trigger_watcher_rx)),
+                trigger_watcher_started: AtomicBool::new(false),
+                _knowledge_watcher_stop: RwLock::new(None),
+                knowledge_watcher_tx,
+                knowledge_watcher_rx: std::sync::Mutex::new(Some(knowledge_watcher_rx)),
+                knowledge_watcher_started: AtomicBool::new(false),
+                _scheduler_stop: RwLock::new(None),
+                _lease_adopt_stop: RwLock::new(None),
+                relay_stop: RwLock::new(None),
+                cli_agent_id_override: RwLock::new(None),
+                self_egress_hash: RwLock::new(None),
+                jti_replay_cache: Arc::new(marklet_core::config::identity::ReplayJtiCache::new()),
+                pki_cache: RwLock::new(crate::CachedPkiDirectory::default()),
+                pki_miss_cooldown: RwLock::new(HashMap::new()),
+                identity_cache: RwLock::new(crate::CachedNodeIdentity::default()),
+                hub_connected: AtomicBool::new(false),
+                panel_sessions: RwLock::new(HashMap::new()),
+                active_panel_workspace: RwLock::new(None),
+                active_panel_workbench: RwLock::new(HashMap::new()),
+                _panel_events_stop: RwLock::new(None),
+            }
         });
         let _ = state.self_weak.set(Arc::downgrade(&state));
 
@@ -315,7 +333,6 @@ impl DaemonState {
         state.start_trigger_watcher().await;
         state.start_knowledge_watcher().await;
         state.start_panel_event_forwarder().await;
-        state.start_lease_renewer().await;
         state.adopt_expired_runs().await;
         state.start_lease_adoption_sweep().await;
         if std::env::var("MARKLET_DISABLE_SCHEDULER").ok().as_deref() != Some("1") {
@@ -354,12 +371,6 @@ impl DaemonState {
             }
         }
         {
-            let mut renew_stop = self._lease_renew_stop.write().await;
-            if let Some(tx) = renew_stop.take() {
-                let _ = tx.send(());
-            }
-        }
-        {
             let mut adopt_stop = self._lease_adopt_stop.write().await;
             if let Some(tx) = adopt_stop.take() {
                 let _ = tx.send(());
@@ -371,10 +382,7 @@ impl DaemonState {
                 tok.cancel();
             }
         }
-        let _ = self
-            .store
-            .release_executor_leases(&self.executor_id, &Utc::now().to_rfc3339())
-            .await;
+        self.supervisor.shutdown().await;
         {
             let mut sched_stop = self._scheduler_stop.write().await;
             if let Some(tx) = sched_stop.take() {
@@ -921,9 +929,6 @@ impl DaemonState {
             .await;
         registry.attach_models(cfg.models.clone()).await;
         registry
-            .attach_evolve_dispatcher(self.evolve_dispatcher())
-            .await;
-        registry
             .load_local_and_seed_mcp(&cfg.ws_dir, &cfg.tools_file)
             .await;
 
@@ -1139,9 +1144,6 @@ impl DaemonState {
             )
             .await;
         registry.attach_models(cfg.models.clone()).await;
-        registry
-            .attach_evolve_dispatcher(self.evolve_dispatcher())
-            .await;
 
         let connections_changed = prev_rt
             .as_ref()

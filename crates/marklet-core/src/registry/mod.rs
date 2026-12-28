@@ -60,13 +60,28 @@ use self::connections::{
 use self::http::execute_http_tool;
 use self::mcp::{McpPool, McpServerState, McpServerStatus};
 use self::ts::{execute_ts_tool_with_context, TsExecContext};
-use crate::engine::runner::{current_eval_sandbox, current_test_sandbox, EvolveDispatcher};
+use crate::engine::runner::{current_eval_sandbox, current_test_sandbox};
+use crate::evolution::tools::{
+    execute_evolution_tool, is_candidate_primitive, BUILTIN_APPROVAL_NAME, BUILTIN_EVOLVE_NAME,
+    FORBIDDEN_BUILTIN_APPROVAL_ERR, FORBIDDEN_BUILTIN_EVOLVE_ERR, FORBIDDEN_CANDIDATE_PRIMITIVE_ERR,
+};
 use crate::store::starter::default_marklet_home;
 use crate::store::turso::TursoStore;
 
 pub use self::catalog::register_connection_secrets;
 pub use self::mcp::McpRefreshOutcome;
 pub use self::ts_sandbox::{evict_all_sandbox_runtimes, evict_idle_sandbox_runtimes};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolVisibility {
+    #[default]
+    AllWorkflows,
+    /// Callable by ordinary user `Workflows`; forbidden inside `Built-in Workflows`.
+    UserWorkflowOnly,
+    /// Hidden from workspace catalogs and ordinary `Workflows`; callable only inside `Built-in Workflows`.
+    BuiltinWorkflowOnly,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,7 +140,6 @@ pub struct ToolRegistry {
     a2a_pool: Arc<A2aPeerPool>,
     http_client: reqwest::Client,
     store: RwLock<Option<Arc<TursoStore>>>,
-    evolve_dispatcher: RwLock<Option<Arc<dyn EvolveDispatcher>>>,
     rebuild_lock: AsyncMutex<()>,
 }
 
@@ -146,7 +160,6 @@ impl ToolRegistry {
             a2a_pool: Arc::new(A2aPeerPool::new(default_marklet_home())),
             http_client: ts_http::shared_http_client(),
             store: RwLock::new(None),
-            evolve_dispatcher: RwLock::new(None),
             rebuild_lock: AsyncMutex::new(()),
         }
     }
@@ -154,14 +167,6 @@ impl ToolRegistry {
     pub async fn attach_store(&self, workspace_id: String, store: Arc<TursoStore>) {
         *self.workspace_id.write().await = workspace_id;
         *self.store.write().await = Some(store);
-    }
-
-    pub async fn attach_evolve_dispatcher(&self, dispatcher: Arc<dyn EvolveDispatcher>) {
-        *self.evolve_dispatcher.write().await = Some(dispatcher);
-    }
-
-    pub async fn evolve_dispatcher(&self) -> Option<Arc<dyn EvolveDispatcher>> {
-        self.evolve_dispatcher.read().await.clone()
     }
 
     pub async fn attach_marklet_home(&self, marklet_home: PathBuf) {
@@ -372,19 +377,86 @@ impl ToolRegistry {
 
     pub async fn list_tools(&self) -> Vec<UnifiedToolInfo> {
         let guard = self.tools.read().await;
-        guard.values().map(|t| t.info.clone()).collect()
+        guard
+            .values()
+            .filter(|t| t.visibility != ToolVisibility::BuiltinWorkflowOnly)
+            .map(|t| t.info.clone())
+            .collect()
+    }
+
+    pub(crate) async fn list_tools_for_workflow(
+        &self,
+        is_builtin_workflow: bool,
+    ) -> Vec<UnifiedToolInfo> {
+        let guard = self.tools.read().await;
+        guard
+            .values()
+            .filter(|t| match t.visibility {
+                ToolVisibility::AllWorkflows => true,
+                ToolVisibility::UserWorkflowOnly => !is_builtin_workflow,
+                ToolVisibility::BuiltinWorkflowOnly => is_builtin_workflow,
+            })
+            .map(|t| t.info.clone())
+            .collect()
+    }
+
+    pub(crate) fn check_tool_visibility_for_workflow(
+        &self,
+        name: &str,
+        is_builtin_workflow: bool,
+    ) -> Result<(), String> {
+        let trimmed = name.trim();
+        if is_candidate_primitive(trimmed) && !is_builtin_workflow {
+            return Err(FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string());
+        }
+        if is_builtin_workflow {
+            if trimmed == BUILTIN_EVOLVE_NAME {
+                return Err(FORBIDDEN_BUILTIN_EVOLVE_ERR.to_string());
+            }
+            if trimmed == BUILTIN_APPROVAL_NAME {
+                return Err(FORBIDDEN_BUILTIN_APPROVAL_ERR.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_step_tools_visibility(
+        &self,
+        step: &crate::config::workflow::StepDefinition,
+        is_builtin_workflow: bool,
+    ) -> Result<(), String> {
+        if !is_builtin_workflow
+            && crate::evolution::tools::step_references_candidate_primitives(step)
+        {
+            return Err(FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_workflow_tool_visibility(
+        &self,
+        wf: &crate::config::workflow::ParsedWorkflow,
+    ) -> Result<(), String> {
+        if !wf.is_builtin && crate::evolution::tools::workflow_references_candidate_primitives(wf) {
+            return Err(FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string());
+        }
+        Ok(())
     }
 
     pub async fn registered_names(&self) -> HashSet<String> {
         let guard = self.tools.read().await;
-        guard.keys().cloned().collect()
+        guard
+            .values()
+            .filter(|t| t.visibility != ToolVisibility::BuiltinWorkflowOnly)
+            .map(|t| t.info.name.clone())
+            .collect()
     }
 
     pub async fn approval_gated_names(&self) -> HashSet<String> {
         let guard = self.tools.read().await;
         guard
             .values()
-            .filter(|t| t.info.require_approval)
+            .filter(|t| t.visibility != ToolVisibility::BuiltinWorkflowOnly && t.info.require_approval)
             .map(|t| t.info.name.clone())
             .collect()
     }
@@ -394,7 +466,8 @@ impl ToolRegistry {
         guard
             .values()
             .filter(|t| {
-                t.info.side_effect
+                t.visibility != ToolVisibility::BuiltinWorkflowOnly
+                    && t.info.side_effect
                     && !t.info.require_approval
                     && matches!(
                         t.info.source,
@@ -413,16 +486,17 @@ impl ToolRegistry {
         guard
             .values()
             .filter(|t| {
-                t.info.require_approval
-                    || t.info.side_effect
-                    || matches!(
-                        &t.handler,
-                        ToolHandler::Http(cfg)
-                            if cfg.connection.is_some()
-                                && !is_read_only_http_method(
-                                    cfg.method.as_deref().unwrap_or("GET"),
-                                )
-                    )
+                t.visibility != ToolVisibility::BuiltinWorkflowOnly
+                    && (t.info.require_approval
+                        || t.info.side_effect
+                        || matches!(
+                            &t.handler,
+                            ToolHandler::Http(cfg)
+                                if cfg.connection.is_some()
+                                    && !is_read_only_http_method(
+                                        cfg.method.as_deref().unwrap_or("GET"),
+                                    )
+                        ))
             })
             .map(|t| t.info.name.clone())
             .collect()
@@ -540,7 +614,10 @@ impl ToolRegistry {
 
     pub async fn get_tool_info(&self, name: &str) -> Option<UnifiedToolInfo> {
         let guard = self.tools.read().await;
-        guard.get(name).map(|t| t.info.clone())
+        guard
+            .get(name)
+            .filter(|t| t.visibility != ToolVisibility::BuiltinWorkflowOnly)
+            .map(|t| t.info.clone())
     }
 
     async fn rebuild_registered_from_cached(&self) {
@@ -603,7 +680,29 @@ impl ToolRegistry {
     ) -> Option<UnifiedToolInfo> {
         self.ensure_mcp_tool_registered(name, resolver, redactor)
             .await
+            .filter(|t| t.visibility != ToolVisibility::BuiltinWorkflowOnly)
             .map(|t| t.info)
+    }
+
+    pub(crate) async fn get_tool_info_for_workflow_or_connect(
+        &self,
+        name: &str,
+        is_builtin_workflow: bool,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) -> Result<Option<UnifiedToolInfo>, String> {
+        self.check_tool_visibility_for_workflow(name, is_builtin_workflow)?;
+        let info = self
+            .ensure_mcp_tool_registered(name.trim(), resolver, redactor)
+            .await
+            .map(|t| t.info);
+        if info.is_none() && is_builtin_workflow && is_candidate_primitive(name) {
+            return Err(format!(
+                "unknown_candidate_primitive: unknown candidate primitive `{}`",
+                name.trim()
+            ));
+        }
+        Ok(info)
     }
 
     pub async fn ensure_mcp_servers_for_patterns(
@@ -661,6 +760,7 @@ impl ToolRegistry {
         let guard = self.tools.read().await;
         guard
             .iter()
+            .filter(|(_, reg)| reg.visibility != ToolVisibility::BuiltinWorkflowOnly)
             .filter_map(|(name, reg)| reg.info.output_schema.clone().map(|s| (name.clone(), s)))
             .collect()
     }
@@ -939,6 +1039,30 @@ impl ToolRegistry {
     ) -> ToolDetailedResult {
         self.execute_tool_detailed_with_secret_scope_boxed(
             name,
+            false,
+            args,
+            resolver,
+            redactor,
+            cancel_token,
+            allowed_secret_keys,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_tool_detailed_for_workflow(
+        &self,
+        name: &str,
+        is_builtin_workflow: bool,
+        args: &Value,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        allowed_secret_keys: Option<&BTreeSet<String>>,
+    ) -> ToolDetailedResult {
+        self.execute_tool_detailed_with_secret_scope_boxed(
+            name,
+            is_builtin_workflow,
             args,
             resolver,
             redactor,
@@ -953,6 +1077,7 @@ impl ToolRegistry {
     fn execute_tool_detailed_with_secret_scope_boxed<'a>(
         &'a self,
         name: &'a str,
+        is_builtin_workflow: bool,
         args: &'a Value,
         resolver: &'a SecretResolver,
         redactor: &'a SecretRedactor,
@@ -961,6 +1086,7 @@ impl ToolRegistry {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolDetailedResult> + Send + 'a>> {
         Box::pin(self.execute_tool_detailed_with_secret_scope_inner(
             name,
+            is_builtin_workflow,
             args,
             resolver,
             redactor,
@@ -969,9 +1095,11 @@ impl ToolRegistry {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_tool_detailed_with_secret_scope_inner(
         &self,
         name: &str,
+        is_builtin_workflow: bool,
         args: &Value,
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
@@ -979,12 +1107,34 @@ impl ToolRegistry {
         allowed_secret_keys: Option<&BTreeSet<String>>,
     ) -> ToolDetailedResult {
         let t0 = std::time::Instant::now();
+        if let Err(err) = self.check_tool_visibility_for_workflow(name, is_builtin_workflow) {
+            return ToolDetailedResult {
+                outcome: ToolExecOutcome::ValidationError(err),
+                sources: Vec::new(),
+                logs: Vec::new(),
+                connection_calls: Vec::new(),
+                duration_ms: 0,
+                sql_trace: None,
+            };
+        }
         let registered = self
-            .ensure_mcp_tool_registered(name, resolver, redactor)
+            .ensure_mcp_tool_registered(name.trim(), resolver, redactor)
             .await;
         let Some(tool) = registered else {
+            let msg = if is_builtin_workflow && is_candidate_primitive(name) {
+                format!(
+                    "unknown_candidate_primitive: unknown candidate primitive `{}`",
+                    name.trim()
+                )
+            } else {
+                format!("tool `{name}` is not registered")
+            };
             return ToolDetailedResult {
-                outcome: ToolExecOutcome::Error(format!("tool `{name}` is not registered")),
+                outcome: if is_builtin_workflow && is_candidate_primitive(name) {
+                    ToolExecOutcome::ValidationError(msg)
+                } else {
+                    ToolExecOutcome::Error(msg)
+                },
                 sources: Vec::new(),
                 logs: Vec::new(),
                 connection_calls: Vec::new(),
@@ -1017,6 +1167,9 @@ impl ToolRegistry {
             }
         };
         let args = &resolved_args;
+        if let ToolHandler::Evolution(kind) = tool.handler {
+            return execute_evolution_tool(kind, args).await;
+        }
         let ws = self.workspace_dir.read().await.clone();
         let call_sources = Arc::new(Mutex::new(Vec::new()));
         let call_conns = Arc::new(Mutex::new(Vec::new()));
@@ -1187,6 +1340,7 @@ impl ToolRegistry {
                             };
                             execute_builtin_tool_with_context(bname, &parameters, args, &ctx).await
                         }
+                        ToolHandler::Evolution(_) => unreachable!("handled before scope setup"),
                         ToolHandler::Ts(cfg) => {
                             let ws_allowed_hosts = self.sandbox_allowed_hosts.read().await.clone();
                             let ws_cfg = self.workspace_config.read().await.clone();

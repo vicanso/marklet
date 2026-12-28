@@ -7,6 +7,14 @@ pub const BUILTIN_EVOLVE_WORKFLOW_NAME: &str = "builtin.evolve_workflow";
 /// Name of the engine-embedded Built-in Workflow for read-only `/su` workspace search & Q&A.
 pub const BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME: &str = "builtin.query_workspace";
 
+/// Name of the engine-embedded tool-only Built-in Workflow for operator-gated Revision reverts.
+pub const BUILTIN_REVERT_WORKFLOW_NAME: &str = "builtin.revert_workflow";
+
+/// Returns `true` when `name` refers to any engine-embedded `Built-in Workflow`.
+pub fn is_builtin_workflow_name(name: &str) -> bool {
+    name.trim().starts_with("builtin.")
+}
+
 /// Embedded Markdown definition for `builtin.evolve_workflow`.
 pub const BUILTIN_EVOLVE_WORKFLOW_MD: &str = r#"---
 name: builtin.evolve_workflow
@@ -326,6 +334,55 @@ Instructions:
 {{steps.investigate_and_answer.output}}
 "#;
 
+/// Embedded Markdown definition for `builtin.revert_workflow` (tool-only operator-gated revert).
+pub const BUILTIN_REVERT_WORKFLOW_MD: &str = r#"---
+name: builtin.revert_workflow
+title: Revert Workspace Revision
+description: Built-in tool-only workflow for operator-gated promotion of an isolated revert Candidate.
+max_workflow_steps: 5
+input_schema:
+  type: object
+  required:
+    - candidate_id
+    - target_workflow
+  properties:
+    candidate_id:
+      type: string
+    target_workflow:
+      type: string
+    summary:
+      type: string
+      default: ""
+    diffs:
+      type: array
+      default: []
+    verification:
+      type: ["object", "null"]
+      default: null
+    unexecuted_side_effect_scripts:
+      type: array
+      default: []
+    requirement:
+      type: string
+      default: ""
+    revert_of_revision_id:
+      type: string
+      default: ""
+steps:
+  - id: promote_changes
+    type: tool
+    tool: candidate.promote
+    terminal: true
+    args:
+      candidate_id: "{{input.candidate_id}}"
+      target_workflow: "{{input.target_workflow}}"
+      summary: "{{input.summary}}"
+      diffs: "{{input.diffs}}"
+      verification: "{{input.verification}}"
+      unexecuted_side_effect_scripts: "{{input.unexecuted_side_effect_scripts}}"
+---
+"#;
+
 /// Resolves an engine-embedded Built-in Workflow by name, setting `is_builtin = true`.
 pub fn resolve_builtin_workflow(name: &str) -> Option<ParsedWorkflow> {
     let trimmed = name.trim();
@@ -340,6 +397,11 @@ pub fn resolve_builtin_workflow(name: &str) -> Option<ParsedWorkflow> {
             parsed.is_builtin = true;
             Some(parsed)
         }
+        BUILTIN_REVERT_WORKFLOW_NAME => {
+            let mut parsed = parse_workflow_markdown(BUILTIN_REVERT_WORKFLOW_MD).ok()?;
+            parsed.is_builtin = true;
+            Some(parsed)
+        }
         _ => None,
     }
 }
@@ -349,6 +411,7 @@ pub fn list_builtin_workflows() -> Vec<ParsedWorkflow> {
     [
         BUILTIN_EVOLVE_WORKFLOW_NAME,
         BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME,
+        BUILTIN_REVERT_WORKFLOW_NAME,
     ]
     .into_iter()
     .filter_map(resolve_builtin_workflow)
@@ -362,19 +425,21 @@ mod tests {
 
     #[test]
     fn builtin_evolve_workflow_parses_and_passes_structural_validation() {
-        for (expected_name, desc) in [
-            (BUILTIN_EVOLVE_WORKFLOW_NAME, "builtin.evolve_workflow"),
-            (BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME, "builtin.query_workspace"),
+        for (expected_name, desc, default_model) in [
+            (BUILTIN_EVOLVE_WORKFLOW_NAME, "builtin.evolve_workflow", Some("mock-smart")),
+            (BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME, "builtin.query_workspace", Some("mock-smart")),
+            (BUILTIN_REVERT_WORKFLOW_NAME, "builtin.revert_workflow", None),
         ] {
             let wf = resolve_builtin_workflow(expected_name)
                 .unwrap_or_else(|| panic!("{desc} must resolve"));
             assert!(wf.is_builtin);
             assert_eq!(wf.name, expected_name);
+            assert!(is_builtin_workflow_name(&wf.name));
 
             let diags = validate_workflow_with_options(
                 &wf,
                 &WorkflowValidationOptions {
-                    default_model: Some("mock-smart"),
+                    default_model,
                     ..Default::default()
                 },
             );
@@ -388,7 +453,8 @@ mod tests {
             );
         }
 
-        assert_eq!(list_builtin_workflows().len(), 2);
+        assert_eq!(list_builtin_workflows().len(), 3);
+        assert!(!is_builtin_workflow_name("normal"));
 
         let normal = parse_workflow_markdown("---\nname: normal\nsteps:\n  - id: a\n    type: end\n---\n")
             .expect("parse normal");

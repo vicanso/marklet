@@ -6,27 +6,22 @@ use clap::ValueEnum;
 use futures::StreamExt;
 use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-use marklet_core::config::tools::load_tools_for_workspace;
-use marklet_core::config::workflow::{
-    parse_workflow_markdown, resolve_builtin_workflow, BUILTIN_EVOLVE_WORKFLOW_NAME,
-};
-use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
+use marklet_core::config::workflow::parse_workflow_markdown;
+use marklet_core::engine::approval::ApprovalDecision;
 use marklet_core::engine::events::{ApprovalRequestRecord, RunEvent, RunStatus};
-use marklet_core::engine::runner::{
-    apply_input_defaults, execute_workflow_run_with_options, validate_run_input, ExecuteRunParams,
-    RunExecutionOptions,
-};
+use marklet_core::engine::recovery::effective_lease_ttl_ms;
 use marklet_core::evolution::{
     create_manual_revision, discard_candidate, get_candidate, get_revision, list_revisions,
-    promote_candidate, resolve_evolution_chat_model, stage_candidate, stage_revert_candidate,
-    CandidateDetail, RevertMode, RevisionDetail, RevisionSummary,
+    promote_candidate, stage_revert_candidate, CandidateDetail, RevertMode, RevisionDetail,
+    RevisionSummary,
 };
+use marklet_core::llm::LiveLlmAdapter;
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::starter::{default_marklet_home, ensure_starter_workspace};
 use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
+use marklet_core::supervisor::{LeasePolicy, LocalSupervisorHost, RunSupervisor, SupervisorConfig};
 use marklet_daemon::discover_healthy_daemon;
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -720,88 +715,62 @@ async fn evolve_offline_direct(
     let ws_dir = PathBuf::from(&ws.path);
     let target_workflow = resolve_local_target_workflow(&ws_dir.join("workflows"), workflow)?;
 
-    let resolver = Arc::new(SecretResolver::new(marklet_home.to_path_buf(), Some(&ws_dir)));
-    let redactor = Arc::new(SecretRedactor::new());
-    let tools_file = load_tools_for_workspace(Some(marklet_home), &ws_dir).map_err(|e| e.to_string())?;
-    let models = load_models_for_workspace(marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
-    let default_model =
-        load_default_model_for_workspace(marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
-
-    let resolved_model = resolve_evolution_chat_model(
-        model.as_deref(),
-        default_model.as_deref(),
-        &models,
-        &resolver,
-        Some(&ws_dir),
-        Some(&target_workflow),
-        "`--model`",
-    )?;
-
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
-    registry.attach_store(ws.id.clone(), store.clone()).await;
-    registry
-        .attach_marklet_home(marklet_home.to_path_buf())
-        .await;
-    registry
-        .reload(&ws_dir, &tools_file, &resolver, &redactor)
-        .await;
-    registry.attach_models(models.clone()).await;
-
-    let mut builtin_wf = resolve_builtin_workflow(BUILTIN_EVOLVE_WORKFLOW_NAME)
-        .ok_or_else(|| "built-in workflow `builtin.evolve_workflow` failed to resolve".to_string())?;
-    builtin_wf.model = Some(resolved_model);
+    let sample_input_json = match sample_input {
+        Some(v) => serde_json::to_string(&v).map_err(|e| e.to_string())?,
+        None => String::new(),
+    };
 
     let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
     let session_id = format!(
         "sess_{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     );
-    let summary = requirement
-        .lines()
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(120).collect::<String>())
-        .unwrap_or_else(|| format!("Evolve {target_workflow}"));
+    let executor_id = format!(
+        "cli-direct:{}:{}",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let lease_ttl_ms = effective_lease_ttl_ms();
+    let host = Arc::new(LocalSupervisorHost::new(
+        marklet_home.to_path_buf(),
+        store.clone(),
+        LeasePolicy::Ephemeral {
+            executor_id,
+            lease_ttl_ms,
+        },
+    ));
+    let supervisor = RunSupervisor::new(
+        SupervisorConfig::new(marklet_home.to_path_buf()),
+        store.clone(),
+        host,
+        Arc::new(LiveLlmAdapter),
+    );
 
-    let candidate = stage_candidate(
-        &store,
-        marklet_home,
-        &ws,
-        &target_workflow,
-        &summary,
-        Some(&trace_id),
-    )
-    .await?;
-
-    let sample_input_json = match sample_input {
-        Some(v) => serde_json::to_string(&v).map_err(|e| e.to_string())?,
-        None => String::new(),
-    };
-    let raw_input = json!({
-        "candidate_id": candidate.candidate_id,
-        "target_workflow": target_workflow,
-        "requirement": requirement,
-        "seed_run_id": from_run.unwrap_or_default(),
-        "feedback_id": feedback.unwrap_or_default(),
-        "gap_query": gap_query.unwrap_or_default(),
-        "sample_input_json": sample_input_json,
-    });
-    let input = apply_input_defaults(&builtin_wf, &raw_input);
-    validate_run_input(&builtin_wf, &input)?;
-
-    let (events_tx, mut events_rx) = broadcast::channel(256);
-    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
-    let broker_c = broker.clone();
-    let trace_c = trace_id.clone();
+    let cancel_token = CancellationToken::new();
+    let handle = supervisor
+        .evolve(&ws.id, &target_workflow, requirement)
+        .trace_id(trace_id.clone())
+        .session_id(session_id.clone())
+        .maybe_seed_run_id(from_run)
+        .maybe_feedback_id(feedback)
+        .maybe_gap_query(gap_query)
+        .sample_input_json(sample_input_json)
+        .maybe_model(model)
+        .cancel_token(cancel_token.clone())
+        .spawn()
+        .await
+        .map_err(|e| e.into_string())?;
+    let candidate_id = handle.candidate_id.clone().unwrap_or_default();
 
     if !json_output {
         eprintln!(
-            "[evolve] trace={trace_id} candidate={} target={target_workflow}",
-            candidate.candidate_id
+            "[evolve] trace={trace_id} candidate={candidate_id} target={target_workflow}",
         );
     }
 
+    let mut events_rx = supervisor.subscribe_events();
+    let broker_c = supervisor.approval_broker().clone();
+    let trace_c = trace_id.clone();
     let evt_task = tokio::spawn(async move {
         while let Ok(evt) = events_rx.recv().await {
             match evt {
@@ -900,38 +869,24 @@ async fn evolve_offline_direct(
         }
     });
 
-    let cancel_token = CancellationToken::new();
-    let run = execute_workflow_run_with_options(
-        ExecuteRunParams {
-            trace_id: trace_id.clone(),
-            session_id: session_id.clone(),
-            workspace: ws.clone(),
-            workflow: builtin_wf,
-            input,
-            source: "evolve".to_string(),
-            models,
-            default_model,
-            registry,
-            resolver,
-            redactor,
-            store: store.clone(),
-            approval_broker: broker,
-            events_tx,
-            approval_timeout_ms: marklet_core::config::workflow::DEFAULT_APPROVAL_TIMEOUT_MS,
-            cancel_token: Some(cancel_token),
-            depth: 0,
-            parent_trace_id: None,
-            actor: None,
-            conversation_key: None,
-        },
-        None,
-        None,
-        RunExecutionOptions::default(),
-    )
-    .await?;
+    let ctrl_c_sup = Arc::downgrade(&supervisor);
+    let ctrl_c_trace = trace_id.clone();
+    let ctrl_c_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            cancel_token.cancel();
+            if let Some(sup) = ctrl_c_sup.upgrade() {
+                let _ = sup.cancel_run(&ctrl_c_trace).await;
+            }
+        }
+    });
 
+    let run = handle.wait().await.map_err(|e| e.into_string());
+
+    ctrl_c_task.abort();
     evt_task.abort();
-    let updated_candidate = get_candidate(&store, marklet_home, &ws.id, &candidate.candidate_id)
+    supervisor.shutdown().await;
+    let run = run?;
+    let updated_candidate = get_candidate(&store, marklet_home, &ws.id, &candidate_id)
         .await
         .ok();
 
@@ -941,7 +896,7 @@ async fn evolve_offline_direct(
             serde_json::to_string_pretty(&json!({
                 "trace_id": trace_id,
                 "session_id": session_id,
-                "candidate_id": candidate.candidate_id,
+                "candidate_id": candidate_id,
                 "target_workflow": target_workflow,
                 "run": run,
                 "candidate": updated_candidate,

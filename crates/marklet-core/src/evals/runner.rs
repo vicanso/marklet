@@ -12,9 +12,12 @@ use crate::config::actors::Actor;
 use crate::config::workflow::{DiagnosticSeverity, ParsedWorkflow};
 use crate::engine::approval::ApprovalBroker;
 use crate::engine::events::{RunEvent, RunOrigin, RunRecord, StepExecutionRecord};
-use crate::engine::runner::{execute_workflow_run_in_eval_sandbox, ExecuteRunParams};
+use crate::llm::LiveLlmAdapter;
 use crate::store::turso::{
     EvalCaseDiffStatus, EvalCaseResultRecord, EvalRunRecord, EvalRunWithCases,
+};
+use crate::supervisor::{
+    HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SupervisorConfig, WorkflowTarget,
 };
 
 use super::assertions::evaluate_eval_case_expectations;
@@ -80,42 +83,49 @@ async fn run_single_eval_case(
     };
 
     let (events_tx, _) = broadcast::channel::<RunEvent>(256);
-    let params = ExecuteRunParams {
-        trace_id: format!("trc_{}", uuid::Uuid::new_v4().simple()),
-        session_id: format!("ses_eval_{}", uuid::Uuid::new_v4().simple()),
+    let broker = Arc::new(ApprovalBroker::new(
+        events_tx.clone(),
+        opts.persistent_store.clone(),
+    ));
+    let ws_path = Path::new(&opts.workspace.path);
+    let snapshot = HostWorkspaceSnapshot {
         workspace: opts.workspace.clone(),
-        workflow: wf.clone(),
-        input: case.input.clone(),
-        source: "eval".to_string(),
+        workspace_config: crate::config::workspace::load_workspace_config(ws_path)
+            .unwrap_or_default(),
+        actors_file: crate::config::actors::load_actors_yaml(ws_path).unwrap_or_default(),
         models: opts.models.clone(),
         default_model: opts.default_model.clone(),
         registry: opts.registry.clone(),
         resolver: opts.resolver.clone(),
         redactor: opts.redactor.clone(),
-        store: opts.persistent_store.clone(),
-        approval_broker: Arc::new(ApprovalBroker::new(
-            events_tx.clone(),
-            opts.persistent_store.clone(),
-        )),
-        events_tx,
-        approval_timeout_ms: 5_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor,
-        conversation_key,
     };
+    let mut cfg = SupervisorConfig::new(opts.resolver.marklet_home().to_path_buf())
+        .with_events_and_broker(events_tx, broker);
+    cfg.approval_timeout_ms = 5_000;
+    let sup = RunSupervisor::for_test_snapshot_with(
+        cfg,
+        snapshot,
+        opts.persistent_store.clone(),
+        Arc::new(LiveLlmAdapter),
+        LeasePolicy::Unleased,
+    );
 
-    let run_res = execute_workflow_run_in_eval_sandbox(
-        params,
-        Some(RunOrigin {
+    let run_res = sup
+        .run(&opts.workspace.id, WorkflowTarget::Parsed(wf.clone()))
+        .trace_id(format!("trc_{}", uuid::Uuid::new_v4().simple()))
+        .session_id(format!("ses_eval_{}", uuid::Uuid::new_v4().simple()))
+        .input(case.input.clone())
+        .source("eval")
+        .origin(RunOrigin {
             kind: "eval".to_string(),
             trigger_id: None,
             catch_up: false,
-        }),
-        sandbox.clone(),
-    )
-    .await;
+        })
+        .maybe_actor(actor)
+        .maybe_conversation_key(conversation_key)
+        .approval_timeout_ms(5_000)
+        .in_eval_sandbox(sandbox.clone())
+        .await;
 
     let run: RunRecord = match run_res {
         Ok(r) => r,
@@ -126,7 +136,7 @@ async fn run_single_eval_case(
                 passed: false,
                 trace_id: None,
                 diff_status: EvalCaseDiffStatus::New,
-                failures: vec![err],
+                failures: vec![err.into_string()],
                 assertions: Vec::new(),
                 intercepted_calls: sandbox.intercepted_calls(),
                 judge: None,

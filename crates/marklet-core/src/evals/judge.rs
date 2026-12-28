@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use crate::config::models::{ModelConfig, ModelKind};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::engine::events::{RunRecord, StepExecutionRecord};
-use crate::llm::{build_provider, complete_with_structured_fallback, ChatMessage};
+use crate::llm::{build_active_provider, complete_with_structured_fallback, ChatMessage};
 use crate::registry::connections::SourceRecord;
 
 use super::types::{EvalAssertionOutcome, EvalCase, EvalJudgeExpect, EvalJudgeResult, EvalSandbox};
@@ -97,7 +97,7 @@ pub async fn run_eval_judge(
         ));
     }
 
-    let provider = match build_provider(model_cfg, resolver, redactor) {
+    let provider = match build_active_provider(m_name, model_cfg, resolver, redactor) {
         Ok(p) => p,
         Err(e) => return fail_out(format!("eval_judge_error: {e}")),
     };

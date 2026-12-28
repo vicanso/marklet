@@ -17,7 +17,7 @@ use crate::config::connections::{
 };
 use crate::config::models::{ModelConfig, ModelKind};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
-use crate::llm::build_provider;
+use crate::llm::build_active_provider;
 use crate::registry::ToolExecOutcome;
 
 use super::{emit_source, ConnectionToolOp, SourceRecord};
@@ -157,7 +157,7 @@ pub async fn search_knowledge(
                 conn.name
             )
         })?;
-        let provider = build_provider(cfg, resolver, redactor).map_err(|e| e.to_string())?;
+        let provider = build_active_provider(model_name, cfg, resolver, redactor).map_err(|e| e.to_string())?;
         let vecs = provider
             .embed(&[trimmed_query.to_string()])
             .await
@@ -337,7 +337,7 @@ pub async fn test_knowledge_connection(
                 "model `{model_name}` must have kind `embedding`, not `chat`"
             ));
         }
-        let provider = build_provider(cfg, resolver, redactor).map_err(|e| e.to_string())?;
+        let provider = build_active_provider(model_name, cfg, resolver, redactor).map_err(|e| e.to_string())?;
         provider
             .test_connection()
             .await
