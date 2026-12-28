@@ -1,9 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
@@ -67,6 +70,213 @@ pub struct NetworkProfileTestResult {
     #[serde(default)]
     pub probe_results: Vec<ProbeCheckDetail>,
     pub duration_ms: u64,
+}
+
+pub type BoxProbeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Transport-level outcome of probing one TCP or HTTP(S) target before profile-level
+/// policy checks (`exclude_vpn`, OR/AND composition, or TTL caching) are applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleProbeOutcome {
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub latency_ms: u64,
+    pub detail: String,
+    /// Outbound local source IP selected by the OS routing table / socket when known.
+    pub outbound_ip: Option<IpAddr>,
+}
+
+/// Narrow OS network I/O seam: active interface enumeration and single-target reachability probing.
+///
+/// Adapters perform raw observation only: they must NOT implement CIDR matching, `cidrs` ->
+/// `probes` short-circuiting, multi-probe OR loops, `exclude_vpn` policy, or TTL caching.
+pub trait NetworkProbePort: Send + Sync {
+    /// Lists active non-loopback local network interfaces (`name`, `ip`, `is_vpn`).
+    fn list_interfaces(&self) -> Vec<LocalNetInterface>;
+
+    /// Executes one uncached TCP or HTTP(S) probe against `target` within `timeout`.
+    ///
+    /// When `allowed_non_vpn_interfaces` is `Some(interfaces)`, socket-based adapters pre-check
+    /// the outbound local route source IP before sending HTTP bytes so probe traffic never leaks
+    /// onto an excluded VPN tunnel.
+    fn probe_target<'a>(
+        &'a self,
+        target: &'a str,
+        timeout: Duration,
+        allowed_non_vpn_interfaces: Option<&'a [LocalNetInterface]>,
+    ) -> BoxProbeFuture<'a, SingleProbeOutcome>;
+}
+
+/// Production `NetworkProbePort` adapter backed by OS interface tables, `tokio::net::TcpStream`,
+/// UDP outbound route inspection, and the shared no-proxy `reqwest::Client`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemNetworkProbe;
+
+impl NetworkProbePort for SystemNetworkProbe {
+    fn list_interfaces(&self) -> Vec<LocalNetInterface> {
+        list_active_local_interfaces()
+    }
+
+    fn probe_target<'a>(
+        &'a self,
+        target: &'a str,
+        timeout: Duration,
+        allowed_non_vpn_interfaces: Option<&'a [LocalNetInterface]>,
+    ) -> BoxProbeFuture<'a, SingleProbeOutcome> {
+        Box::pin(run_single_probe_outcome(
+            target,
+            timeout,
+            allowed_non_vpn_interfaces,
+        ))
+    }
+}
+
+#[derive(Default)]
+struct InMemoryProbeState {
+    interfaces: Vec<LocalNetInterface>,
+    outcomes: HashMap<String, SingleProbeOutcome>,
+    calls: Vec<String>,
+}
+
+/// Scriptable in-memory `NetworkProbePort` adapter for deterministic tests without OS network dependencies.
+#[derive(Default)]
+pub struct InMemoryNetworkProbe {
+    state: RwLock<InMemoryProbeState>,
+}
+
+impl InMemoryNetworkProbe {
+    pub fn new(interfaces: Vec<LocalNetInterface>) -> Self {
+        Self {
+            state: RwLock::new(InMemoryProbeState {
+                interfaces,
+                outcomes: HashMap::new(),
+                calls: Vec::new(),
+            }),
+        }
+    }
+
+    pub fn set_interfaces(&self, interfaces: Vec<LocalNetInterface>) {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.interfaces = interfaces;
+    }
+
+    pub fn set_probe_outcome(&self, target: impl Into<String>, outcome: SingleProbeOutcome) {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.outcomes.insert(target.into(), outcome);
+    }
+
+    pub fn set_http_status(&self, target: impl Into<String>, status: u16, outbound_ip: Option<IpAddr>) {
+        let ok = status < 500;
+        let detail = if ok {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP server error {status}")
+        };
+        self.set_probe_outcome(
+            target,
+            SingleProbeOutcome {
+                ok,
+                status_code: Some(status),
+                latency_ms: 2,
+                detail,
+                outbound_ip,
+            },
+        );
+    }
+
+    pub fn set_tcp_ok(&self, target: impl Into<String>, outbound_ip: Option<IpAddr>) {
+        self.set_probe_outcome(
+            target,
+            SingleProbeOutcome {
+                ok: true,
+                status_code: None,
+                latency_ms: 1,
+                detail: "tcp connected".to_string(),
+                outbound_ip,
+            },
+        );
+    }
+
+    pub fn set_probe_error(&self, target: impl Into<String>, detail: impl Into<String>) {
+        self.set_probe_outcome(
+            target,
+            SingleProbeOutcome {
+                ok: false,
+                status_code: None,
+                latency_ms: 1,
+                detail: detail.into(),
+                outbound_ip: None,
+            },
+        );
+    }
+
+    pub fn probe_calls(&self) -> Vec<String> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .calls
+            .clone()
+    }
+
+    pub fn total_probe_calls(&self) -> usize {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .calls
+            .len()
+    }
+
+    pub fn clear_probe_calls(&self) {
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .calls
+            .clear();
+    }
+}
+
+impl NetworkProbePort for InMemoryNetworkProbe {
+    fn list_interfaces(&self) -> Vec<LocalNetInterface> {
+        let mut items = self
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .interfaces
+            .clone();
+        sort_and_dedup_interfaces(&mut items);
+        items
+    }
+
+    fn probe_target<'a>(
+        &'a self,
+        target: &'a str,
+        _timeout: Duration,
+        _allowed_non_vpn_interfaces: Option<&'a [LocalNetInterface]>,
+    ) -> BoxProbeFuture<'a, SingleProbeOutcome> {
+        let outcome = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard.calls.push(target.to_string());
+            guard.outcomes.get(target).cloned().unwrap_or_else(|| SingleProbeOutcome {
+                ok: false,
+                status_code: None,
+                latency_ms: 1,
+                detail: format!("no scripted probe response for `{target}`"),
+                outbound_ip: None,
+            })
+        };
+        Box::pin(async move { outcome })
+    }
+}
+
+fn sort_and_dedup_interfaces(items: &mut Vec<LocalNetInterface>) {
+    items.retain(|iface| is_usable_interface_ip(&iface.ip));
+    items.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.ip.to_string().cmp(&b.ip.to_string()))
+            .then_with(|| a.is_vpn.cmp(&b.is_vpn))
+    });
+    items.dedup();
 }
 
 /// Returns `<marklet_home>/config/networks.yaml`.
@@ -314,14 +524,7 @@ fn is_usable_interface_ip(ip: &IpAddr) -> bool {
 /// Enumerates active non-loopback local interface addresses across Unix and Windows.
 pub fn list_active_local_interfaces() -> Vec<LocalNetInterface> {
     let mut items = collect_platform_interfaces();
-    items.retain(|iface| is_usable_interface_ip(&iface.ip));
-    items.sort_by(|a, b| {
-        a.name
-            .cmp(&b.name)
-            .then_with(|| a.ip.to_string().cmp(&b.ip.to_string()))
-            .then_with(|| a.is_vpn.cmp(&b.is_vpn))
-    });
-    items.dedup();
+    sort_and_dedup_interfaces(&mut items);
     items
 }
 
@@ -638,43 +841,42 @@ fn lookup_outbound_source_ip(remote: SocketAddr) -> std::io::Result<IpAddr> {
     Ok(udp.local_addr()?.ip())
 }
 
-async fn run_single_probe(
+async fn run_single_probe_outcome(
     target: &str,
-    exclude_vpn: bool,
-    interfaces: &[LocalNetInterface],
     timeout: Duration,
-) -> ProbeCheckDetail {
+    allowed_non_vpn_interfaces: Option<&[LocalNetInterface]>,
+) -> SingleProbeOutcome {
     let started = Instant::now();
     let elapsed_ms = |t: Instant| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let Ok(parsed) = Url::parse(target) else {
-        return ProbeCheckDetail {
-            target: target.to_string(),
+        return SingleProbeOutcome {
             ok: false,
             status_code: None,
             latency_ms: elapsed_ms(started),
             detail: "invalid probe URL".to_string(),
+            outbound_ip: None,
         };
     };
 
     match parsed.scheme() {
         "tcp" => {
             let Some(host) = parsed.host_str() else {
-                return ProbeCheckDetail {
-                    target: target.to_string(),
+                return SingleProbeOutcome {
                     ok: false,
                     status_code: None,
                     latency_ms: elapsed_ms(started),
                     detail: "missing host".to_string(),
+                    outbound_ip: None,
                 };
             };
             let Some(port) = parsed.port().filter(|p| *p > 0) else {
-                return ProbeCheckDetail {
-                    target: target.to_string(),
+                return SingleProbeOutcome {
                     ok: false,
                     status_code: None,
                     latency_ms: elapsed_ms(started),
                     detail: "missing port".to_string(),
+                    outbound_ip: None,
                 };
             };
 
@@ -685,121 +887,114 @@ async fn run_single_probe(
             .await;
 
             match connect_res {
-                Err(_) => ProbeCheckDetail {
-                    target: target.to_string(),
+                Err(_) => SingleProbeOutcome {
                     ok: false,
                     status_code: None,
                     latency_ms: elapsed_ms(started),
                     detail: format!("timed out after {}ms", timeout.as_millis()),
+                    outbound_ip: None,
                 },
-                Ok(Err(err)) => ProbeCheckDetail {
-                    target: target.to_string(),
+                Ok(Err(err)) => SingleProbeOutcome {
                     ok: false,
                     status_code: None,
                     latency_ms: elapsed_ms(started),
                     detail: err.to_string(),
+                    outbound_ip: None,
                 },
                 Ok(Ok(stream)) => {
-                    if exclude_vpn {
-                        match stream.local_addr() {
-                            Ok(local) => {
-                                if let Err(reason) =
-                                    check_local_ip_allowed_for_non_vpn(local.ip(), interfaces)
-                                {
-                                    return ProbeCheckDetail {
-                                        target: target.to_string(),
-                                        ok: false,
-                                        status_code: None,
-                                        latency_ms: elapsed_ms(started),
-                                        detail: reason,
-                                    };
-                                }
-                            }
-                            Err(err) => {
-                                return ProbeCheckDetail {
-                                    target: target.to_string(),
+                    let outbound_ip = match stream.local_addr() {
+                        Ok(local) => Some(local.ip()),
+                        Err(err) => {
+                            if allowed_non_vpn_interfaces.is_some() {
+                                return SingleProbeOutcome {
                                     ok: false,
                                     status_code: None,
                                     latency_ms: elapsed_ms(started),
                                     detail: format!("failed to inspect local socket addr: {err}"),
+                                    outbound_ip: None,
                                 };
                             }
+                            None
                         }
-                    }
-                    ProbeCheckDetail {
-                        target: target.to_string(),
+                    };
+                    SingleProbeOutcome {
                         ok: true,
                         status_code: None,
                         latency_ms: elapsed_ms(started),
                         detail: "tcp connected".to_string(),
+                        outbound_ip,
                     }
                 }
             }
         }
         "http" | "https" => {
             let Some(host) = parsed.host_str() else {
-                return ProbeCheckDetail {
-                    target: target.to_string(),
+                return SingleProbeOutcome {
                     ok: false,
                     status_code: None,
                     latency_ms: elapsed_ms(started),
                     detail: "missing host".to_string(),
+                    outbound_ip: None,
                 };
             };
             let Some(port) = parsed.port_or_known_default() else {
-                return ProbeCheckDetail {
-                    target: target.to_string(),
+                return SingleProbeOutcome {
                     ok: false,
                     status_code: None,
                     latency_ms: elapsed_ms(started),
                     detail: "invalid port".to_string(),
+                    outbound_ip: None,
                 };
             };
 
-            if exclude_vpn {
+            let mut resolved_outbound_ip: Option<IpAddr> = None;
+            if let Some(interfaces) = allowed_non_vpn_interfaces {
                 match tokio::time::timeout(timeout, tokio::net::lookup_host((host, port))).await {
                     Err(_) => {
-                        return ProbeCheckDetail {
-                            target: target.to_string(),
+                        return SingleProbeOutcome {
                             ok: false,
                             status_code: None,
                             latency_ms: elapsed_ms(started),
                             detail: format!("DNS lookup timed out after {}ms", timeout.as_millis()),
+                            outbound_ip: None,
                         };
                     }
                     Ok(Err(err)) => {
-                        return ProbeCheckDetail {
-                            target: target.to_string(),
+                        return SingleProbeOutcome {
                             ok: false,
                             status_code: None,
                             latency_ms: elapsed_ms(started),
                             detail: format!("DNS lookup failed: {err}"),
+                            outbound_ip: None,
                         };
                     }
                     Ok(Ok(addrs)) => {
                         let resolved: Vec<SocketAddr> = addrs.collect();
                         if resolved.is_empty() {
-                            return ProbeCheckDetail {
-                                target: target.to_string(),
+                            return SingleProbeOutcome {
                                 ok: false,
                                 status_code: None,
                                 latency_ms: elapsed_ms(started),
                                 detail: "DNS resolved no addresses".to_string(),
+                                outbound_ip: None,
                             };
                         }
                         let mut first_err: Option<String> = None;
+                        let mut first_rejected_ip: Option<IpAddr> = None;
                         let mut any_allowed = false;
                         for addr in resolved {
                             match lookup_outbound_source_ip(addr) {
                                 Ok(src_ip) => {
                                     match check_local_ip_allowed_for_non_vpn(src_ip, interfaces) {
                                         Ok(()) => {
+                                            resolved_outbound_ip = Some(src_ip);
                                             any_allowed = true;
                                             break;
                                         }
                                         Err(e) => {
                                             if first_err.is_none() {
                                                 first_err = Some(e);
+                                                first_rejected_ip = Some(src_ip);
                                             }
                                         }
                                     }
@@ -812,13 +1007,13 @@ async fn run_single_probe(
                             }
                         }
                         if !any_allowed {
-                            return ProbeCheckDetail {
-                                target: target.to_string(),
+                            return SingleProbeOutcome {
                                 ok: false,
                                 status_code: None,
                                 latency_ms: elapsed_ms(started),
                                 detail: first_err
                                     .unwrap_or_else(|| "vpn_excluded_route".to_string()),
+                                outbound_ip: first_rejected_ip,
                             };
                         }
                     }
@@ -831,8 +1026,7 @@ async fn run_single_probe(
                 Ok(resp) => {
                     let code = resp.status().as_u16();
                     let ok = code < 500;
-                    ProbeCheckDetail {
-                        target: target.to_string(),
+                    SingleProbeOutcome {
                         ok,
                         status_code: Some(code),
                         latency_ms: elapsed_ms(started),
@@ -841,38 +1035,41 @@ async fn run_single_probe(
                         } else {
                             format!("HTTP server error {code}")
                         },
+                        outbound_ip: resolved_outbound_ip,
                     }
                 }
-                Err(err) => ProbeCheckDetail {
-                    target: target.to_string(),
+                Err(err) => SingleProbeOutcome {
                     ok: false,
                     status_code: None,
                     latency_ms: elapsed_ms(started),
                     detail: err.to_string(),
+                    outbound_ip: resolved_outbound_ip,
                 },
             }
         }
-        other => ProbeCheckDetail {
-            target: target.to_string(),
+        other => SingleProbeOutcome {
             ok: false,
             status_code: None,
             latency_ms: elapsed_ms(started),
             detail: format!("unsupported scheme `{other}`"),
+            outbound_ip: None,
         },
     }
 }
 
-/// Evaluates whether a network profile matches the provided local interfaces and intranet probes.
+/// Evaluates whether a network profile matches the provided local interfaces and intranet probes
+/// using the injected `NetworkProbePort` seam.
 ///
 /// Rules:
 /// - Within `cidrs`: OR (any active candidate interface inside any configured CIDR matches).
 /// - Within `probes`: OR (any reachable probe matches).
 /// - Between `cidrs` and `probes` when both are non-empty: AND (`cidrs` is checked first in memory;
 ///   when it fails, evaluation returns `cidr_mismatch` immediately without issuing network probes).
-pub async fn evaluate_network_profile(
+pub async fn evaluate_network_profile_with_probe(
     entry: &NetworkProfileEntry,
     interfaces: &[LocalNetInterface],
     timeout: Duration,
+    probe: &dyn NetworkProbePort,
 ) -> NetworkProfileTestResult {
     let started = Instant::now();
     let norm = normalize_network_profile(entry);
@@ -941,10 +1138,26 @@ pub async fn evaluate_network_profile(
 
     let mut probe_results = Vec::with_capacity(norm.probes.len());
     let mut any_probe_ok = false;
+    let non_vpn_hint = norm.exclude_vpn.then_some(interfaces);
     for target in &norm.probes {
-        let detail = run_single_probe(target, norm.exclude_vpn, interfaces, timeout).await;
-        let ok = detail.ok;
-        probe_results.push(detail);
+        let mut outcome = probe.probe_target(target, timeout, non_vpn_hint).await;
+        if norm.exclude_vpn
+            && outcome.ok
+            && let Some(local_ip) = outcome.outbound_ip
+            && let Err(reason) = check_local_ip_allowed_for_non_vpn(local_ip, interfaces)
+        {
+            outcome.ok = false;
+            outcome.status_code = None;
+            outcome.detail = reason;
+        }
+        let ok = outcome.ok;
+        probe_results.push(ProbeCheckDetail {
+            target: target.to_string(),
+            ok: outcome.ok,
+            status_code: outcome.status_code,
+            latency_ms: outcome.latency_ms,
+            detail: outcome.detail,
+        });
         if ok {
             any_probe_ok = true;
             break;
@@ -970,6 +1183,16 @@ pub async fn evaluate_network_profile(
         probe_results,
         duration_ms: elapsed_ms(),
     }
+}
+
+/// Evaluates whether a network profile matches the provided local interfaces and intranet probes
+/// using `SystemNetworkProbe`.
+pub async fn evaluate_network_profile(
+    entry: &NetworkProfileEntry,
+    interfaces: &[LocalNetInterface],
+    timeout: Duration,
+) -> NetworkProfileTestResult {
+    evaluate_network_profile_with_probe(entry, interfaces, timeout, &SystemNetworkProbe).await
 }
 
 #[cfg(test)]

@@ -356,13 +356,14 @@ impl TursoStore {
     }
 
     /// Explicitly lifts Auto-run Suspension, resets failure counters, and clears `schedule_rule_state`
-    /// so the next scheduler tick re-seeds cleanly without firing stale catch-ups.
-    pub async fn resume_workflow_autorun(
+    /// at `now_utc` so the next scheduler tick re-seeds cleanly without firing stale catch-ups.
+    pub async fn resume_workflow_autorun_at(
         &self,
         workspace_id: &str,
         workflow_name: &str,
+        now_utc: DateTime<Utc>,
     ) -> Result<WorkflowAutorunState, String> {
-        let now_utc = Utc::now().to_rfc3339();
+        let updated_at = now_utc.to_rfc3339();
         let next_state = WorkflowAutorunState {
             workspace_id: workspace_id.to_string(),
             workflow_name: workflow_name.to_string(),
@@ -372,7 +373,7 @@ impl TursoStore {
             last_failure_trace_id: None,
             last_failure_error: None,
             last_failure_at: None,
-            updated_at: now_utc,
+            updated_at,
         };
         let conn = self.conn.lock().await;
         conn.execute(
@@ -401,6 +402,17 @@ impl TursoStore {
         Ok(next_state)
     }
 
+    /// Explicitly lifts Auto-run Suspension, resets failure counters, and clears `schedule_rule_state`
+    /// so the next scheduler tick re-seeds cleanly without firing stale catch-ups.
+    pub async fn resume_workflow_autorun(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+    ) -> Result<WorkflowAutorunState, String> {
+        self.resume_workflow_autorun_at(workspace_id, workflow_name, Utc::now())
+            .await
+    }
+
     /// Deletes persisted Auto-run state and skip log rows for `(workspace_id, workflow_name)`
     /// (called on workflow delete or rename).
     pub async fn delete_workflow_autorun_state(
@@ -424,8 +436,9 @@ impl TursoStore {
         Ok(())
     }
 
-    /// Records a skipped inbound trigger (`webhook` or `file_watch`) while under Auto-run Suspension.
-    pub async fn insert_trigger_skip_event(
+    /// Records a skipped inbound trigger (`webhook` or `file_watch`) while under Auto-run Suspension
+    /// using an explicit `now_utc` timestamp.
+    pub async fn insert_trigger_skip_event_at(
         &self,
         workspace_id: &str,
         workflow_name: &str,
@@ -433,8 +446,9 @@ impl TursoStore {
         trigger_id: Option<&str>,
         reason: &str,
         detail: Option<&str>,
+        now_utc: DateTime<Utc>,
     ) -> Result<TriggerSkipEvent, String> {
-        let created_at = Utc::now().to_rfc3339();
+        let created_at = now_utc.to_rfc3339();
         let conn = self.conn.lock().await;
         conn.execute(
             "INSERT INTO trigger_skip_events (
@@ -463,6 +477,28 @@ impl TursoStore {
             detail: detail.map(str::to_string),
             created_at,
         })
+    }
+
+    /// Records a skipped inbound trigger (`webhook` or `file_watch`) while under Auto-run Suspension.
+    pub async fn insert_trigger_skip_event(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+        origin_kind: &str,
+        trigger_id: Option<&str>,
+        reason: &str,
+        detail: Option<&str>,
+    ) -> Result<TriggerSkipEvent, String> {
+        self.insert_trigger_skip_event_at(
+            workspace_id,
+            workflow_name,
+            origin_kind,
+            trigger_id,
+            reason,
+            detail,
+            Utc::now(),
+        )
+        .await
     }
 
     /// Lists recorded trigger skip events for `workspace_id`, newest first, with optional

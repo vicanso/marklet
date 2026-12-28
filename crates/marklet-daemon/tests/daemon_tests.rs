@@ -1424,15 +1424,13 @@ Shorthand body untouched.
         .await
         .unwrap();
 
-    // Record a scheduler skip reason to verify it surfaces on ScheduleStatusItem
-    {
-        let mut skips = state.scheduler_last_skip.write().await;
-        skips.insert(
-            ("starter".to_string(), "wf:polled_support".to_string()),
-            "Token budget exceeded: workflow `polled_support` used 1100 / 1000 tokens in the last 1h"
-                .to_string(),
-        );
-    }
+    // Trigger a scheduled tick across the token-budget threshold via `AutorunEngine::tick_at`
+    let t_skip = chrono::Local::now();
+    state.autorun.tick_at(t_skip).await;
+    state
+        .autorun
+        .tick_at(t_skip + chrono::Duration::seconds(11))
+        .await;
 
     // 3. Verify live token_budget_status on WorkflowSummary, WorkflowDetail, and ScheduleStatusItem
     let (st, list_raw) = state
@@ -4407,16 +4405,20 @@ steps:
     ok_headers.insert("x-marklet-secret", "literal-wh-sec".parse().unwrap());
     ok_headers.insert("content-type", "application/json".parse().unwrap());
     let wh_trc = state
-        .dispatch_webhook_trigger(
+        .autorun
+        .dispatch_trigger(
             "starter",
             "wh_actor_wf",
             "hook1",
-            &ok_headers,
-            Default::default(),
-            br#"{"user":"alice@acme.com","name":"Alice","msg":"hi"}"#,
+            marklet_daemon::TriggerRequest::Webhook(marklet_daemon::WebhookPayload::from_http(
+                &ok_headers,
+                Default::default(),
+                br#"{"user":"alice@acme.com","name":"Alice","msg":"hi"}"#,
+            )),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .trace_id;
     let mut wh_detail = Value::Null;
     for _ in 0..40 {
         let (det_st, det_raw) = state
@@ -4446,16 +4448,22 @@ steps:
         .unwrap()
         .len();
     let bad_res = state
-        .dispatch_webhook_trigger(
+        .autorun
+        .dispatch_trigger(
             "starter",
             "wh_actor_wf",
             "hook1",
-            &ok_headers,
-            Default::default(),
-            br#"{"user":"   ","msg":"hi"}"#,
+            marklet_daemon::TriggerRequest::Webhook(marklet_daemon::WebhookPayload::from_http(
+                &ok_headers,
+                Default::default(),
+                br#"{"user":"   ","msg":"hi"}"#,
+            )),
         )
         .await;
-    assert_eq!(bad_res.as_ref().err().map(|(c, _)| c.as_u16()), Some(422), "{bad_res:?}");
+    assert!(
+        matches!(bad_res, Err(marklet_daemon::AutorunError::InvalidTriggerInput(_))),
+        "{bad_res:?}"
+    );
     let after_runs = state
         .store
         .list_runs(Some("starter"), None, None, 50)
@@ -4660,16 +4668,20 @@ plain
     let mut wh_headers = axum::http::HeaderMap::new();
     wh_headers.insert("x-marklet-secret", "wh-conv-secret".parse().unwrap());
     let wh_trc = state
-        .dispatch_webhook_trigger(
+        .autorun
+        .dispatch_trigger(
             "starter",
             "conv_api_wf",
             "hook_conv",
-            &wh_headers,
-            Default::default(),
-            br#"{"thread":"api-k1","msg":"turn2","gate":"false"}"#,
+            marklet_daemon::TriggerRequest::Webhook(marklet_daemon::WebhookPayload::from_http(
+                &wh_headers,
+                Default::default(),
+                br#"{"thread":"api-k1","msg":"turn2","gate":"false"}"#,
+            )),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .trace_id;
 
     for _ in 0..40 {
         let (_, det_raw) = state
@@ -4709,18 +4721,20 @@ plain
         .unwrap()
         .len();
     let wh_empty_res = state
-        .dispatch_webhook_trigger(
+        .autorun
+        .dispatch_trigger(
             "starter",
             "conv_api_wf",
             "hook_conv",
-            &wh_headers,
-            Default::default(),
-            br#"{"thread":"   ","msg":"bad","gate":"false"}"#,
+            marklet_daemon::TriggerRequest::Webhook(marklet_daemon::WebhookPayload::from_http(
+                &wh_headers,
+                Default::default(),
+                br#"{"thread":"   ","msg":"bad","gate":"false"}"#,
+            )),
         )
         .await;
-    assert_eq!(
-        wh_empty_res.as_ref().err().map(|(c, _)| c.as_u16()),
-        Some(422),
+    assert!(
+        matches!(wh_empty_res, Err(marklet_daemon::AutorunError::InvalidTriggerInput(_))),
         "{wh_empty_res:?}"
     );
     let after_wh_fail = state
@@ -4835,18 +4849,20 @@ plain
     assert!(raw_429.contains("conversation_queue_full"), "{raw_429}");
 
     let wh_429 = state
-        .dispatch_webhook_trigger(
+        .autorun
+        .dispatch_trigger(
             "starter",
             "conv_api_wf",
             "hook_conv",
-            &wh_headers,
-            Default::default(),
-            br#"{"thread":"q-cap","msg":"overflow","gate":"false"}"#,
+            marklet_daemon::TriggerRequest::Webhook(marklet_daemon::WebhookPayload::from_http(
+                &wh_headers,
+                Default::default(),
+                br#"{"thread":"q-cap","msg":"overflow","gate":"false"}"#,
+            )),
         )
         .await;
-    assert_eq!(
-        wh_429.as_ref().err().map(|(c, _)| c.as_u16()),
-        Some(429),
+    assert!(
+        matches!(wh_429, Err(marklet_daemon::AutorunError::ConversationQueueFull(_))),
         "{wh_429:?}"
     );
 
@@ -6536,7 +6552,7 @@ Cron office check.
         .upsert_schedule_rule_last_fire("starter", "office_interval", "r0:every:10s", &overdue_utc)
         .await
         .unwrap();
-    state.run_scheduler_tick_at(fixed_now).await;
+    state.autorun.tick_at(fixed_now).await;
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
     assert!(
@@ -6633,7 +6649,7 @@ Cron office check.
     assert_eq!(s2["matched_network"], "office", "{s2}");
 
     // Scheduler tick after network recovery: overdue `every` catches up immediately; missed `cron` minute does not
-    state.run_scheduler_tick_at(fixed_now).await;
+    state.autorun.tick_at(fixed_now).await;
     let mut caught_up = false;
     for _ in 0..20 {
         if state
@@ -7177,9 +7193,10 @@ async fn wall_clock_schedule_catch_up_and_first_run_seeding() {
     // 1. First-run rule seeding: new `every: 1h` rule seeds cleanly without spurious catch-up across two ticks 5s apart
     put_wf("wf_hourly", "  every: \"1h\"\n  enabled: true".to_string()).await;
     let t0 = local_dt(10, 10, 0, 0);
-    state.run_scheduler_tick_at(t0).await;
+    state.autorun.tick_at(t0).await;
     state
-        .run_scheduler_tick_at(t0 + ChronoDuration::seconds(5))
+        .autorun
+        .tick_at(t0 + ChronoDuration::seconds(5))
         .await;
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
@@ -7210,7 +7227,7 @@ async fn wall_clock_schedule_catch_up_and_first_run_seeding() {
         .await
         .unwrap();
     let t_wake = t0 + ChronoDuration::seconds(10);
-    state.run_scheduler_tick_at(t_wake).await;
+    state.autorun.tick_at(t_wake).await;
     let hourly_runs = wait_for_runs("wf_hourly", 1).await;
     assert_eq!(hourly_runs.len(), 1, "overdue every:1h must fire once");
     assert!(
@@ -7234,7 +7251,8 @@ async fn wall_clock_schedule_catch_up_and_first_run_seeding() {
     assert_eq!(updated_last_fire, t_wake.with_timezone(&Utc).to_rfc3339());
     // Subsequent tick 5s later must not fire again
     state
-        .run_scheduler_tick_at(t_wake + ChronoDuration::seconds(5))
+        .autorun
+        .tick_at(t_wake + ChronoDuration::seconds(5))
         .await;
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     assert_eq!(wait_for_runs("wf_hourly", 1).await.len(), 1);
@@ -7273,7 +7291,7 @@ async fn wall_clock_schedule_catch_up_and_first_run_seeding() {
         .unwrap();
 
     let t_0930 = local_dt(10, 9, 30, 0);
-    state.run_scheduler_tick_at(t_0930).await;
+    state.autorun.tick_at(t_0930).await;
     let catchup_runs = wait_for_runs("wf_cron_catchup", 1).await;
     assert_eq!(
         catchup_runs.len(),
@@ -7295,7 +7313,8 @@ async fn wall_clock_schedule_catch_up_and_first_run_seeding() {
     );
     // Next tick at 09:35 must not re-fire
     state
-        .run_scheduler_tick_at(local_dt(10, 9, 35, 0))
+        .autorun
+        .tick_at(local_dt(10, 9, 35, 0))
         .await;
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     assert_eq!(wait_for_runs("wf_cron_catchup", 1).await.len(), 1);
@@ -7358,7 +7377,7 @@ async fn wall_clock_schedule_catch_up_and_first_run_seeding() {
         .unwrap();
 
     // Outside window (20:00): must NOT fire and must NOT touch schedule_rule_state
-    state.run_scheduler_tick_at(local_dt(10, 20, 0, 0)).await;
+    state.autorun.tick_at(local_dt(10, 20, 0, 0)).await;
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     assert!(state
         .store
@@ -7392,7 +7411,7 @@ async fn wall_clock_schedule_catch_up_and_first_run_seeding() {
     );
 
     // Inside window (10:00) while off-network: must NOT fire and must keep last_fire_at unchanged
-    state.run_scheduler_tick_at(local_dt(10, 10, 0, 0)).await;
+    state.autorun.tick_at(local_dt(10, 10, 0, 0)).await;
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     assert!(state
         .store
@@ -7453,7 +7472,7 @@ async fn wall_clock_schedule_catch_up_and_first_run_seeding() {
         .unwrap();
     assert_eq!(st_net2, 200, "{raw_net2}");
 
-    state.run_scheduler_tick_at(local_dt(10, 10, 5, 0)).await;
+    state.autorun.tick_at(local_dt(10, 10, 5, 0)).await;
     let win_every_runs = wait_for_runs("wf_win_net_every", 1).await;
     let win_cron_runs = wait_for_runs("wf_win_net_cron", 1).await;
     assert_eq!(win_every_runs.len(), 1);
@@ -7485,7 +7504,7 @@ async fn wall_clock_schedule_catch_up_and_first_run_seeding() {
     assert!(toggled_on.parsed.as_ref().unwrap().schedule.as_ref().unwrap().enabled);
     assert!(toggled_on.parsed.as_ref().unwrap().schedule.as_ref().unwrap().catch_up);
     // Tick at 11:00 after re-enabling seeds cleanly instead of firing a stale catch-up
-    state.run_scheduler_tick_at(local_dt(10, 11, 0, 0)).await;
+    state.autorun.tick_at(local_dt(10, 11, 0, 0)).await;
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     assert_eq!(
         wait_for_runs("wf_cron_catchup", 1).await.len(),
@@ -7502,7 +7521,7 @@ async fn wall_clock_schedule_catch_up_and_first_run_seeding() {
         .await
         .unwrap();
     let t_rollback = local_dt(10, 12, 0, 0);
-    state.run_scheduler_tick_at(t_rollback).await;
+    state.autorun.tick_at(t_rollback).await;
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     assert_eq!(
         wait_for_runs("wf_hourly", runs_before_rollback).await.len(),
@@ -7968,7 +7987,7 @@ cases:
         .0
         .len();
     let t_tick = Local.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).earliest().unwrap();
-    state.run_scheduler_tick_at(t_tick).await;
+    state.autorun.tick_at(t_tick).await;
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     let runs_after_tick = state
         .store

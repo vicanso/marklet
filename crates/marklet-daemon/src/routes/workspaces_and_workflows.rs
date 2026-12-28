@@ -213,7 +213,7 @@ pub(super) async fn delete_workspace(
         let mut guard = state.self_panel_write_until.write().await;
         guard.retain(|(ws_id, _), _| ws_id != &id);
     }
-    state.refresh_trigger_watchers().await;
+    state.autorun.refresh_watchers().await;
     state.refresh_knowledge_watchers().await;
     Ok(Json(json!({ "deleted": id })))
 }
@@ -283,9 +283,10 @@ pub(super) async fn toggle_workflow_schedule_route(
         .await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     let schedules = state
+        .autorun
         .list_schedules(Some(&id))
         .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(super::autorun_api_err)?;
     Ok(Json(json!({
         "workflow": workflow,
         "schedules": schedules
@@ -297,16 +298,10 @@ pub(super) async fn resume_workflow_autorun_route(
     Path((id, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let autorun_state = state
-        .resume_workflow_autorun(&id, &name)
+        .autorun
+        .resume_workflow(&id, &name)
         .await
-        .map_err(|e| {
-            let status = if e.contains("not found") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            api_err(status, e)
-        })?;
+        .map_err(super::autorun_api_err)?;
     Ok(Json(json!({
         "ok": true,
         "autorun_state": autorun_state
@@ -328,27 +323,11 @@ pub(super) async fn list_autorun_skips_route(
     Path(id): Path<String>,
     Query(q): Query<AutorunSkipsQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state
-        .ensure_runtime(&id)
-        .await
-        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
     let skips = state
-        .store
-        .list_trigger_skip_events(
-            &id,
-            q.since.as_deref(),
-            q.workflow.as_deref(),
-            q.limit.unwrap_or(50),
-        )
+        .autorun
+        .list_skip_events(&id, q.since.as_deref(), q.workflow.as_deref(), q.limit.unwrap_or(50))
         .await
-        .map_err(|e| {
-            let status = if e.starts_with("invalid `since`") {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            api_err(status, e)
-        })?;
+        .map_err(super::autorun_api_err)?;
     Ok(Json(json!({ "skips": skips })))
 }
 

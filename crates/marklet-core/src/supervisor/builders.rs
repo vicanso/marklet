@@ -3,6 +3,7 @@ use std::future::IntoFuture;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -121,6 +122,7 @@ pub struct RunLaunchBuilder {
     rerun_seed: Option<DebugRerunSeed>,
     recovery: Option<RecoveryLaunchContext>,
     already_inserted: bool,
+    preflight_at: Option<DateTime<Utc>>,
     cancel_token: Option<CancellationToken>,
     isolation: RunIsolation,
 }
@@ -148,6 +150,7 @@ impl RunLaunchBuilder {
             rerun_seed: None,
             recovery: None,
             already_inserted: false,
+            preflight_at: None,
             cancel_token: None,
             isolation: RunIsolation::Live,
         }
@@ -240,6 +243,16 @@ impl RunLaunchBuilder {
 
     pub fn already_inserted(mut self, already_inserted: bool) -> Self {
         self.already_inserted = already_inserted;
+        self
+    }
+
+    pub fn preflight_at(mut self, now_utc: DateTime<Utc>) -> Self {
+        self.preflight_at = Some(now_utc);
+        self
+    }
+
+    pub fn maybe_preflight_at(mut self, now_utc: Option<DateTime<Utc>>) -> Self {
+        self.preflight_at = now_utc;
         self
     }
 
@@ -343,6 +356,7 @@ impl RunLaunchBuilder {
                 params,
                 origin: self.origin,
                 preflight_check,
+                preflight_at: self.preflight_at,
                 rerun_seed: self.rerun_seed,
                 recovery: self.recovery,
                 already_inserted: self.already_inserted,
@@ -704,6 +718,7 @@ impl EvolveLaunchBuilder {
                 params,
                 origin: Some(origin),
                 preflight_check: false,
+                preflight_at: None,
                 rerun_seed: None,
                 recovery: None,
                 already_inserted: false,
@@ -945,6 +960,7 @@ impl RevertLaunchBuilder {
                 params,
                 origin: Some(origin),
                 preflight_check: false,
+                preflight_at: None,
                 rerun_seed: None,
                 recovery: None,
                 already_inserted: false,
@@ -1153,6 +1169,7 @@ impl QueryLaunchBuilder {
                 params,
                 origin: Some(origin),
                 preflight_check: false,
+                preflight_at: None,
                 rerun_seed: None,
                 recovery: None,
                 already_inserted: false,

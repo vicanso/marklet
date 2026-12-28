@@ -237,9 +237,10 @@ pub(super) async fn get_overview_problems_route(
     Query(q): Query<OverviewProblemsQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let res = state
-        .get_overview_problems(q.workspace_id.as_deref())
+        .autorun
+        .overview_problems(q.workspace_id.as_deref())
         .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(super::autorun_api_err)?;
     Ok(Json(json!({
         "problems": res.problems,
         "healthy_autoruns": res.healthy_autoruns,
@@ -282,9 +283,10 @@ pub(super) async fn list_schedules_route(
     Query(q): Query<SchedulesQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let schedules = state
+        .autorun
         .list_schedules(q.workspace_id.as_deref())
         .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(super::autorun_api_err)?;
     Ok(Json(json!({ "schedules": schedules })))
 }
 
@@ -446,30 +448,21 @@ pub(super) async fn webhook_trigger_route(
                 "webhook payload exceeds 1 MiB limit",
             )
         })?;
-    let trace_id = state
-        .dispatch_webhook_trigger(
+    let run = state
+        .autorun
+        .dispatch_trigger(
             &workspace_id,
             &workflow,
             &trigger_id,
-            &parts.headers,
-            query,
-            &body_bytes,
+            crate::TriggerRequest::Webhook(crate::WebhookPayload::from_http(
+                &parts.headers,
+                query,
+                &body_bytes,
+            )),
         )
         .await
-        .map_err(|(status, msg)| {
-            if status == StatusCode::CONFLICT && msg.starts_with("autorun_suspended:") {
-                (
-                    status,
-                    Json(json!({
-                        "error": msg,
-                        "code": "autorun_suspended"
-                    })),
-                )
-            } else {
-                api_err(status, msg)
-            }
-        })?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "trace_id": trace_id }))))
+        .map_err(super::autorun_api_err)?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "trace_id": run.trace_id }))))
 }
 
 pub(super) async fn start_run(

@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use marklet_core::config::workflow::{
     is_builtin_workflow_name, resolve_builtin_workflow, DiagnosticSeverity, ParsedWorkflow,
 };
-use marklet_core::engine::events::{RunRecord, RunStatus};
+use marklet_core::engine::events::RunRecord;
 use marklet_core::supervisor::{
     resolve_workspace_workflow_from_dir, HostWorkspaceSnapshot, LeasePolicy, SupervisorError,
     SupervisorHost, WorkflowPrepareMode,
@@ -153,28 +153,8 @@ impl SupervisorHost for DaemonSupervisorHost {
         run: &'a RunRecord,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let Some(state) = self.state.upgrade() else {
-                return;
-            };
-            if run.origin.kind == "manual" && run.status == RunStatus::Completed {
-                let key = (
-                    run.workspace_id.clone(),
-                    format!("wf:{}", run.workflow_name),
-                );
-                if state
-                    .store
-                    .list_schedule_rule_states(Some(&run.workspace_id))
-                    .await
-                    .map(|m| {
-                        !m.keys().any(|(w, wf, _)| {
-                            w == &run.workspace_id && wf == &run.workflow_name
-                        })
-                    })
-                    .unwrap_or(false)
-                {
-                    state.scheduler_last_fire.write().await.remove(&key);
-                    state.scheduler_last_skip.write().await.remove(&key);
-                }
+            if let Some(state) = self.state.upgrade() {
+                state.autorun.on_run_finished(run).await;
             }
         })
     }

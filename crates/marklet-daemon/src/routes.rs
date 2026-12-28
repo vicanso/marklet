@@ -434,3 +434,23 @@ pub fn router(state: Arc<DaemonState>) -> Router {
 pub(self) fn api_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": msg.into() })))
 }
+
+pub(self) fn autorun_api_err(err: crate::AutorunError) -> (StatusCode, Json<Value>) {
+    match err {
+        crate::AutorunError::NotFound(m) => api_err(StatusCode::NOT_FOUND, m),
+        crate::AutorunError::Unauthorized(m) => api_err(StatusCode::UNAUTHORIZED, m),
+        crate::AutorunError::Suspended(m) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": m,
+                "code": "autorun_suspended"
+            })),
+        ),
+        crate::AutorunError::InvalidTriggerInput(m) => {
+            api_err(StatusCode::UNPROCESSABLE_ENTITY, m)
+        }
+        crate::AutorunError::ConversationQueueFull(m) => api_err(StatusCode::TOO_MANY_REQUESTS, m),
+        crate::AutorunError::InvalidConfig(m) => api_err(StatusCode::BAD_REQUEST, m),
+        crate::AutorunError::Internal(m) => api_err(StatusCode::INTERNAL_SERVER_ERROR, m),
+    }
+}

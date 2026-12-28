@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use marklet_core::config::schedule::{schedule_rule_key, ScheduleKind};
+use marklet_core::config::schedule::ScheduleKind;
 use marklet_core::config::snapshot::CheckedWorkflowEntry;
 use marklet_core::config::workflow::{
     infer_input_fields_with_workspace, parse_workflow_markdown, ParsedWorkflow, TokenBudgetStatus,
 };
 use marklet_core::config::workspace::{resolve_effective_token_budget, WorkspaceConfig};
-use marklet_core::engine::events::{RunEvent, WorkflowAutorunState};
-use marklet_core::engine::runner::evaluate_workflow_token_budget;
+use marklet_core::engine::events::RunEvent;
+use marklet_core::engine::runner::evaluate_workflow_token_budget_at;
 use marklet_core::testing::{
     discover_workspace_test_files, run_workspace_tests as run_core_workspace_tests,
     save_run_as_test_case, RunTestsSummary, RunWorkspaceTestsOptions, SaveTestCaseResult,
@@ -26,13 +26,14 @@ impl DaemonState {
         parsed: &ParsedWorkflow,
     ) -> Option<TokenBudgetStatus> {
         let (budget, inherited) = resolve_effective_token_budget(parsed, ws_config)?;
-        let mut status = evaluate_workflow_token_budget(
+        let mut status = evaluate_workflow_token_budget_at(
             &self.store,
             workspace_id,
             &parsed.name,
             budget,
             None,
             0,
+            self.autorun.clock().now_utc(),
         )
         .await
         .ok()?;
@@ -47,7 +48,7 @@ impl DaemonState {
         if !wf_dir.exists() {
             return Ok(Vec::new());
         }
-        let configured_networks = self.load_configured_network_names();
+        let configured_networks = self.autorun.configured_network_names();
         let snap = rt
             .validation_snapshot_with(&self.workflow_cache, &self.marklet_home, configured_networks, None)
             .await;
@@ -161,7 +162,7 @@ impl DaemonState {
         file_name: &str,
         raw: &str,
     ) -> WorkflowDetail {
-        let configured_networks = self.load_configured_network_names();
+        let configured_networks = self.autorun.configured_network_names();
         let snap = rt
             .validation_snapshot_with(&self.workflow_cache, &self.marklet_home, configured_networks, None)
             .await;
@@ -246,55 +247,17 @@ impl DaemonState {
         let detail = self
             .validate_workflow_markdown(&rt, workflow_name, &file_name, raw_markdown)
             .await;
-        if let Some(ref parsed) = detail.parsed {
-            if let Some((ref old_name, _)) = old_parsed_meta {
-                if old_name != &parsed.name {
-                    let _ = self
-                        .store
-                        .delete_schedule_rule_states(workspace_id, old_name)
-                        .await;
-                    let _ = self
-                        .store
-                        .delete_workflow_autorun_state(workspace_id, old_name)
-                        .await;
-                }
-            }
-            match &parsed.schedule {
-                Some(sched) if sched.enabled => {
-                    if !was_schedule_enabled {
-                        let _ = self
-                            .store
-                            .delete_schedule_rule_states(workspace_id, &parsed.name)
-                            .await;
-                    } else {
-                        let active_keys: Vec<String> = sched
-                            .rules
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, r)| schedule_rule_key(idx, r))
-                            .collect();
-                        let _ = self
-                            .store
-                            .prune_stale_schedule_rule_states(
-                                workspace_id,
-                                &parsed.name,
-                                &active_keys,
-                            )
-                            .await;
-                    }
-                }
-                _ => {
-                    let _ = self
-                        .store
-                        .delete_schedule_rule_states(workspace_id, &parsed.name)
-                        .await;
-                }
-            }
-        }
+        self.autorun
+            .on_workflow_mutation(crate::WorkflowMutation::Saved {
+                workspace_id,
+                old_name: old_parsed_meta.as_ref().map(|(n, _)| n.as_str()),
+                was_schedule_enabled,
+                new_workflow: detail.parsed.as_ref(),
+            })
+            .await;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),
         });
-        self.refresh_trigger_watchers().await;
         Ok(detail)
     }
 
@@ -319,35 +282,21 @@ impl DaemonState {
             .and_then(|raw| parse_workflow_markdown(&raw).ok())
             .map(|p| p.name);
         std::fs::remove_file(&canon_path).map_err(|e| e.to_string())?;
-        let _ = self
-            .store
-            .delete_schedule_rule_states(workspace_id, workflow_name)
-            .await;
-        let _ = self
-            .store
-            .delete_workflow_autorun_state(workspace_id, workflow_name)
-            .await;
-        if let Some(ref pname) = deleted_parsed_name {
-            if pname != workflow_name {
-                let _ = self
-                    .store
-                    .delete_schedule_rule_states(workspace_id, pname)
-                    .await;
-                let _ = self
-                    .store
-                    .delete_workflow_autorun_state(workspace_id, pname)
-                    .await;
-            }
-        }
         if let Some(stem) = canon_path.file_stem().and_then(|s| s.to_str()) {
             let test_path = canon_dir.join(format!("{stem}.test.yaml"));
             let _ = std::fs::remove_file(&test_path);
         }
         self.workflow_cache.invalidate(&wf_dir);
+        self.autorun
+            .on_workflow_mutation(crate::WorkflowMutation::Deleted {
+                workspace_id,
+                requested_name: workflow_name,
+                parsed_name: deleted_parsed_name.as_deref(),
+            })
+            .await;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),
         });
-        self.refresh_trigger_watchers().await;
         Ok(workflow_name.to_string())
     }
 
@@ -377,9 +326,11 @@ impl DaemonState {
         let updated = patch_workflow_schedule_enabled(&raw, &parsed, enabled)?;
         std::fs::write(&path, &updated).map_err(|e| e.to_string())?;
         self.workflow_cache.invalidate(&wf_dir);
-        let _ = self
-            .store
-            .delete_schedule_rule_states(workspace_id, &parsed.name)
+        self.autorun
+            .on_workflow_mutation(crate::WorkflowMutation::ScheduleToggled {
+                workspace_id,
+                workflow_name: &parsed.name,
+            })
             .await;
         let detail = self
             .validate_workflow_markdown(&rt, workflow_name, &file_name, &updated)
@@ -390,57 +341,6 @@ impl DaemonState {
         Ok(detail)
     }
 
-    /// Lifts Auto-run Suspension for a workflow, resets failure counters and Schedule Rule clocks,
-    /// and emits `RunEvent::AutorunStateChanged` without modifying any workspace Markdown file.
-    pub async fn resume_workflow_autorun(
-        &self,
-        workspace_id: &str,
-        workflow_name: &str,
-    ) -> Result<WorkflowAutorunState, String> {
-        let rt = self.ensure_runtime(workspace_id).await?;
-        let wf_dir = Path::new(&rt.workspace.path).join("workflows");
-        let canonical_name = match resolve_workflow_path(&wf_dir, workflow_name) {
-            Ok(path) => std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|raw| parse_workflow_markdown(&raw).ok())
-                .map(|p| p.name)
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| workflow_name.to_string()),
-            Err(_) => {
-                if self
-                    .store
-                    .get_workflow_autorun_state(workspace_id, workflow_name)
-                    .await?
-                    .is_some()
-                {
-                    workflow_name.to_string()
-                } else {
-                    return Err(format!("workflow `{workflow_name}` not found"));
-                }
-            }
-        };
-
-        let state = self
-            .store
-            .resume_workflow_autorun(workspace_id, &canonical_name)
-            .await?;
-        let key = (workspace_id.to_string(), format!("wf:{canonical_name}"));
-        {
-            let mut fire_guard = self.scheduler_last_fire.write().await;
-            fire_guard.remove(&key);
-        }
-        {
-            let mut skip_guard = self.scheduler_last_skip.write().await;
-            skip_guard.remove(&key);
-        }
-        let _ = self.events_tx.send(RunEvent::AutorunStateChanged {
-            workspace_id: workspace_id.to_string(),
-            workflow_name: canonical_name,
-            state: state.clone(),
-        });
-        Ok(state)
-    }
-
     /// Lists sealed `.test.yaml` suites and static validation diagnostics for `workspace_id`.
     pub async fn list_workspace_tests(
         &self,
@@ -448,7 +348,7 @@ impl DaemonState {
     ) -> Result<(Vec<WorkflowTestSuiteSummary>, Vec<TestFileDiagnostic>), String> {
         let rt = self.ensure_runtime(workspace_id).await?;
         let ws_path = Path::new(&rt.workspace.path);
-        let configured_networks = self.load_configured_network_names();
+        let configured_networks = self.autorun.configured_network_names();
         let snap = rt
             .validation_snapshot_with(&self.workflow_cache, &self.marklet_home, configured_networks, None)
             .await;

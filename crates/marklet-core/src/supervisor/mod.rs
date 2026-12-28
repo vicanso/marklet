@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
@@ -22,7 +22,7 @@ use crate::engine::conversation::QueuedRunTicket;
 use crate::engine::events::{ApprovalStatus, RunEvent, RunOrigin, RunRecord, RunStatus};
 use crate::engine::recovery::{compute_workflow_definition_hash, effective_lease_renew_interval_ms};
 use crate::engine::runner::{
-    apply_input_defaults, check_workflow_token_budget, execute_workflow_run_with_options,
+    apply_input_defaults, check_workflow_token_budget_at, execute_workflow_run_with_options,
     validate_run_input, DebugRerunSeed, ExecuteRunParams, RecoveryLaunchContext,
     RunExecutionOptions,
 };
@@ -100,6 +100,7 @@ pub(crate) struct SpawnRequest {
     pub params: ExecuteRunParams,
     pub origin: Option<RunOrigin>,
     pub preflight_check: bool,
+    pub preflight_at: Option<DateTime<Utc>>,
     pub rerun_seed: Option<DebugRerunSeed>,
     pub recovery: Option<RecoveryLaunchContext>,
     pub already_inserted: bool,
@@ -744,13 +745,14 @@ pub(crate) async fn execute_prepared_spawn(
             &req.snapshot.workspace_config,
         )
     {
-        check_workflow_token_budget(
+        check_workflow_token_budget_at(
             sup.store().as_ref(),
             &req.snapshot.workspace.id,
             &req.params.workflow.name,
             budget,
             None,
             0,
+            req.preflight_at.unwrap_or_else(Utc::now),
         )
         .await
         .map_err(SupervisorError::BadRequest)?;

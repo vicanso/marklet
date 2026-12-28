@@ -164,7 +164,7 @@ pub(crate) async fn collect_workspace_catalog_data(
     workspace_ids: &[String],
 ) -> Result<Vec<WorkspaceCatalogData>, GatewayError> {
     let mut result = Vec::new();
-    let configured_networks = state.load_configured_network_names();
+    let configured_networks = state.autorun.configured_network_names();
 
     for ws_id in workspace_ids {
         let rt = state

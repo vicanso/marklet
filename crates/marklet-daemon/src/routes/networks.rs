@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::{DaemonState, Json, NetworksOverview};
 
-use super::api_err;
+use super::autorun_api_err;
 
 #[derive(Deserialize)]
 pub(super) struct SaveNetworksYamlBody {
@@ -42,9 +42,10 @@ pub(super) async fn get_networks_route(
     State(state): State<Arc<DaemonState>>,
 ) -> Result<Json<NetworksOverview>, (StatusCode, Json<Value>)> {
     let overview = state
-        .get_networks_overview()
+        .autorun
+        .networks_overview()
         .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        .map_err(autorun_api_err)?;
     Ok(Json(overview))
 }
 
@@ -53,9 +54,10 @@ pub(super) async fn save_networks_yaml_route(
     Json(body): Json<SaveNetworksYamlBody>,
 ) -> Result<Json<NetworksOverview>, (StatusCode, Json<Value>)> {
     let overview = state
+        .autorun
         .save_networks_yaml(&body.raw_yaml)
         .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        .map_err(autorun_api_err)?;
     Ok(Json(overview))
 }
 
@@ -64,6 +66,7 @@ pub(super) async fn upsert_network_profile_route(
     Json(body): Json<UpsertNetworkProfileBody>,
 ) -> Result<Json<NetworksOverview>, (StatusCode, Json<Value>)> {
     let overview = state
+        .autorun
         .upsert_network_profile(
             body.previous_name.as_deref(),
             &body.name,
@@ -75,7 +78,7 @@ pub(super) async fn upsert_network_profile_route(
             },
         )
         .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        .map_err(autorun_api_err)?;
     Ok(Json(overview))
 }
 
@@ -84,9 +87,10 @@ pub(super) async fn delete_network_profile_route(
     Path(name): Path<String>,
 ) -> Result<Json<NetworksOverview>, (StatusCode, Json<Value>)> {
     let overview = state
+        .autorun
         .delete_network_profile(&name)
         .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        .map_err(autorun_api_err)?;
     Ok(Json(overview))
 }
 
@@ -95,8 +99,9 @@ pub(super) async fn test_network_profile_route(
     Json(body): Json<TestNetworkProfileBody>,
 ) -> Result<Json<NetworkProfileTestResult>, (StatusCode, Json<Value>)> {
     let result = state
+        .autorun
         .test_network_profile(body.name.as_deref(), body.profile)
         .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        .map_err(autorun_api_err)?;
     Ok(Json(result))
 }

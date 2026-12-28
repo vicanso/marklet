@@ -624,18 +624,18 @@ pub fn validate_run_input(workflow: &ParsedWorkflow, input: &Value) -> Result<()
     }
 }
 
-/// Evaluates live rolling-window and per-run token budget status for a workflow.
-pub async fn evaluate_workflow_token_budget(
+/// Evaluates live rolling-window and per-run token budget status at `now_utc`.
+pub async fn evaluate_workflow_token_budget_at(
     store: &TursoStore,
     workspace_id: &str,
     workflow_name: &str,
     budget: &NormalizedTokenBudget,
     current_trace_id: Option<&str>,
     current_run_tokens: u64,
+    now_utc: chrono::DateTime<Utc>,
 ) -> Result<TokenBudgetStatus, String> {
-    let now = Utc::now();
     let window_dur = chrono::Duration::seconds(budget.window_secs as i64);
-    let since = (now - window_dur).to_rfc3339();
+    let since = (now_utc - window_dur).to_rfc3339();
     let (prior, oldest_started_at) = store
         .workflow_window_token_usage(workspace_id, workflow_name, &since, current_trace_id)
         .await?;
@@ -658,7 +658,7 @@ pub async fn evaluate_workflow_token_budget(
             .map(|dt| (dt.with_timezone(&Utc) + window_dur).to_rfc3339())
             .or_else(|| {
                 if current_run_tokens > 0 {
-                    Some((now + window_dur).to_rfc3339())
+                    Some((now_utc + window_dur).to_rfc3339())
                 } else {
                     None
                 }
@@ -682,14 +682,36 @@ pub async fn evaluate_workflow_token_budget(
     })
 }
 
-/// Checks whether a workflow is within its configured rolling-window and per-run token budgets.
-pub async fn check_workflow_token_budget(
+/// Evaluates live rolling-window and per-run token budget status for a workflow.
+pub async fn evaluate_workflow_token_budget(
     store: &TursoStore,
     workspace_id: &str,
     workflow_name: &str,
     budget: &NormalizedTokenBudget,
     current_trace_id: Option<&str>,
     current_run_tokens: u64,
+) -> Result<TokenBudgetStatus, String> {
+    evaluate_workflow_token_budget_at(
+        store,
+        workspace_id,
+        workflow_name,
+        budget,
+        current_trace_id,
+        current_run_tokens,
+        Utc::now(),
+    )
+    .await
+}
+
+/// Checks whether a workflow is within its configured rolling-window and per-run token budgets at `now_utc`.
+pub async fn check_workflow_token_budget_at(
+    store: &TursoStore,
+    workspace_id: &str,
+    workflow_name: &str,
+    budget: &NormalizedTokenBudget,
+    current_trace_id: Option<&str>,
+    current_run_tokens: u64,
+    now_utc: chrono::DateTime<Utc>,
 ) -> Result<(), String> {
     if !budget.enabled {
         return Ok(());
@@ -702,13 +724,14 @@ pub async fn check_workflow_token_budget(
         }
     }
     if budget.max_tokens.is_some() {
-        let status = evaluate_workflow_token_budget(
+        let status = evaluate_workflow_token_budget_at(
             store,
             workspace_id,
             workflow_name,
             budget,
             current_trace_id,
             current_run_tokens,
+            now_utc,
         )
         .await?;
         if let Some(win_cap) = status.max_tokens {
@@ -721,4 +744,25 @@ pub async fn check_workflow_token_budget(
         }
     }
     Ok(())
+}
+
+/// Checks whether a workflow is within its configured rolling-window and per-run token budgets.
+pub async fn check_workflow_token_budget(
+    store: &TursoStore,
+    workspace_id: &str,
+    workflow_name: &str,
+    budget: &NormalizedTokenBudget,
+    current_trace_id: Option<&str>,
+    current_run_tokens: u64,
+) -> Result<(), String> {
+    check_workflow_token_budget_at(
+        store,
+        workspace_id,
+        workflow_name,
+        budget,
+        current_trace_id,
+        current_run_tokens,
+        Utc::now(),
+    )
+    .await
 }

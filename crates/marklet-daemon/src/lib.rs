@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+pub mod autorun;
 pub mod gateway;
 pub mod relay;
 pub mod routes;
@@ -11,14 +12,12 @@ mod knowledge_ops;
 mod state_connections;
 mod state_evals;
 mod state_evolution;
-mod state_networks;
 mod state_panels;
 mod state_recovery;
 mod state_registry;
 mod state_runs_and_services;
 mod state_workflows;
 mod supervisor_host;
-mod triggers_and_scheduler;
 mod types;
 mod workspace_runtime;
 
@@ -39,20 +38,29 @@ use tokio::sync::{broadcast, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+pub use autorun::{
+    evaluate_schedule_rule_due, AutorunClock, AutorunEngine, AutorunError, AutorunLoops,
+    FileWatchPayload, ManualClock, NetworkSkipClockAction, ScheduleRuleTickDecision,
+    ScheduleTickEntry, ScheduleTickOutcome, SystemClock, TickReport, TriggerRequest,
+    WebhookPayload, WorkflowMutation,
+};
 pub use crate::services::ServiceManager;
 pub use gateway::{router as gateway_router, start_gateway_server};
 pub use json::Json;
+pub use marklet_core::config::networks::{
+    InMemoryNetworkProbe, NetworkProbePort, SingleProbeOutcome, SystemNetworkProbe,
+};
 pub use relay::{
     build_sanitized_catalog, relay_router, start_relay_connector, start_relay_server,
     RelayCallerToken, RelayConfig, RelayConnectorConfig, RelayState, MAX_RELAY_BODY_BYTES,
 };
 
 pub use state_panels::{DaemonPanelEntry, PanelSourceResponse};
-pub use triggers_and_scheduler::{evaluate_schedule_rule_due, ScheduleRuleTickDecision};
 pub use types::{
     default_daemon_port, DaemonConfig, DaemonDiscovery, EvolveWorkflowRequest,
-    EvolveWorkflowResponse, ManagedServicesOverview, ModelUsageStats, ModelsOverview,
-    NetworkProfileOverviewItem, NetworksOverview, RunConversationInput, ScheduleItemKind,
+    EvolveWorkflowResponse, HealthyAutorunItem, ManagedServicesOverview, ModelUsageStats,
+    ModelsOverview, NetworkProfileOverviewItem, NetworksOverview, OverviewProblemsResponse,
+    ProblemWorkflowItem, ProblemWorkflowKind, RunConversationInput, ScheduleItemKind,
     ScheduleNetworkStatus, ScheduleStatusItem, ScheduleSummary, StartRunHttpRequest,
     StartRunRequest, StatsOverview, StorageCleanupResult, StorageStatsOverview, ToolsOverview,
     WorkflowDetail, WorkflowSummary, DEFAULT_DAEMON_PORT, DEFAULT_DEV_DAEMON_PORT,
@@ -68,10 +76,9 @@ pub struct DaemonState {
     pub events_tx: broadcast::Sender<RunEvent>,
     pub approval_broker: Arc<ApprovalBroker>,
     pub supervisor: Arc<marklet_core::supervisor::RunSupervisor>,
+    pub autorun: Arc<autorun::AutorunEngine>,
     pub services: Arc<ServiceManager>,
     pub runtimes: Arc<RwLock<HashMap<String, Arc<WorkspaceRuntime>>>>,
-    pub scheduler_last_fire: RwLock<HashMap<(String, String), String>>,
-    pub scheduler_last_skip: RwLock<HashMap<(String, String), String>>,
     pub started_at: Instant,
     pub approval_timeout_ms: u64,
     pub listen_url: RwLock<Option<String>>,
@@ -84,27 +91,18 @@ pub struct DaemonState {
     pub(crate) self_config_write_until: RwLock<HashMap<String, Instant>>,
     pub(crate) self_panel_write_until: RwLock<HashMap<(String, String), Instant>>,
     pub(crate) prefs_lock: tokio::sync::Mutex<()>,
-    pub(crate) networks_lock: tokio::sync::Mutex<()>,
-    pub(crate) network_eval_cache: RwLock<state_networks::NetworkEvalCache>,
     pub(crate) storage_cleanup_lock: tokio::sync::Mutex<()>,
     pub(crate) shutdown_done: Arc<AtomicBool>,
     pub(crate) self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     pub(crate) _watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(crate) watcher_reg_tx:
         RwLock<Option<tokio::sync::mpsc::UnboundedSender<(PathBuf, tokio::sync::oneshot::Sender<()>)>>>,
-    pub(crate) _trigger_watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
-    pub(crate) trigger_watcher_tx:
-        tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
-    pub(crate) trigger_watcher_rx:
-        std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>>>,
-    pub(crate) trigger_watcher_started: AtomicBool,
     pub(crate) _knowledge_watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(crate) knowledge_watcher_tx:
         tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
     pub(crate) knowledge_watcher_rx:
         std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>>>,
     pub(crate) knowledge_watcher_started: AtomicBool,
-    pub(crate) _scheduler_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(crate) _lease_adopt_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub relay_stop: RwLock<Option<CancellationToken>>,
     pub identity: Arc<IdentityAuthority>,

@@ -33,6 +33,7 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
 
+use crate::autorun::{AutorunClock, AutorunEngine, AutorunLoops, SystemClock};
 use crate::services::ServiceManager;
 use crate::types::{DaemonConfig, DaemonDiscovery};
 use crate::DaemonState;
@@ -251,6 +252,27 @@ const EVENT_BROADCAST_CAPACITY: usize = 128;
 impl DaemonState {
     /// Opens SQLite state, seeds the starter workspace, loads runtimes, and starts background watchers.
     pub async fn initialize(config: DaemonConfig) -> Result<Arc<Self>, String> {
+        let loops = AutorunLoops {
+            scheduler: std::env::var("MARKLET_DISABLE_SCHEDULER").ok().as_deref() != Some("1"),
+            file_watcher: true,
+        };
+        Self::initialize_with_autorun(
+            config,
+            Arc::new(marklet_core::config::networks::SystemNetworkProbe),
+            Arc::new(SystemClock),
+            loops,
+        )
+        .await
+    }
+
+    /// Initializes `DaemonState` with explicit `NetworkProbePort`, `AutorunClock`, and background
+    /// loop controls for deterministic testing without OS sockets, sleeps, or wall-clock drift.
+    pub async fn initialize_with_autorun(
+        config: DaemonConfig,
+        probe: Arc<dyn marklet_core::config::networks::NetworkProbePort>,
+        clock: Arc<dyn AutorunClock>,
+        loops: AutorunLoops,
+    ) -> Result<Arc<Self>, String> {
         marklet_core::ensure_tls_provider();
         drop(tokio::task::spawn_blocking(
             marklet_core::shell_env::effective_path,
@@ -266,8 +288,8 @@ impl DaemonState {
         let (events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let approval_broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
         let services = Arc::new(ServiceManager::new(events_tx.clone()));
+        let workflow_cache = WorkflowDirCache::new();
 
-        let (trigger_watcher_tx, trigger_watcher_rx) = tokio::sync::mpsc::unbounded_channel();
         let (knowledge_watcher_tx, knowledge_watcher_rx) = tokio::sync::mpsc::unbounded_channel();
         let transport: Arc<dyn A2aTransport> = Arc::new(ReqwestA2aTransport::new());
         let identity =
@@ -292,6 +314,16 @@ impl DaemonState {
                 host,
                 Arc::new(marklet_core::llm::LiveLlmAdapter),
             );
+            let autorun = AutorunEngine::new(
+                config.marklet_home.clone(),
+                store.clone(),
+                supervisor.clone(),
+                workflow_cache.clone(),
+                events_tx.clone(),
+                weak.clone(),
+                probe,
+                clock,
+            );
             Self {
                 marklet_home: config.marklet_home.clone(),
                 executor_id,
@@ -300,10 +332,9 @@ impl DaemonState {
                 events_tx,
                 approval_broker,
                 supervisor,
+                autorun,
                 services,
                 runtimes: Arc::new(RwLock::new(HashMap::new())),
-                scheduler_last_fire: RwLock::new(HashMap::new()),
-                scheduler_last_skip: RwLock::new(HashMap::new()),
                 started_at: Instant::now(),
                 approval_timeout_ms: config.approval_timeout_ms,
                 listen_url: RwLock::new(None),
@@ -312,26 +343,19 @@ impl DaemonState {
                 mcp_refresh_interval: Arc::new(RwLock::new(default_mcp_refresh_interval_override())),
                 in_process_router: std::sync::Mutex::new(None),
                 gateway_in_process_router: std::sync::Mutex::new(None),
-                workflow_cache: WorkflowDirCache::new(),
+                workflow_cache,
                 self_config_write_until: RwLock::new(HashMap::new()),
                 self_panel_write_until: RwLock::new(HashMap::new()),
                 prefs_lock: tokio::sync::Mutex::new(()),
-                networks_lock: tokio::sync::Mutex::new(()),
-                network_eval_cache: RwLock::new(crate::state_networks::NetworkEvalCache::default()),
                 storage_cleanup_lock: tokio::sync::Mutex::new(()),
                 shutdown_done: Arc::new(AtomicBool::new(false)),
                 self_weak: std::sync::OnceLock::new(),
                 _watcher_stop: RwLock::new(None),
                 watcher_reg_tx: RwLock::new(None),
-                _trigger_watcher_stop: RwLock::new(None),
-                trigger_watcher_tx,
-                trigger_watcher_rx: std::sync::Mutex::new(Some(trigger_watcher_rx)),
-                trigger_watcher_started: AtomicBool::new(false),
                 _knowledge_watcher_stop: RwLock::new(None),
                 knowledge_watcher_tx,
                 knowledge_watcher_rx: std::sync::Mutex::new(Some(knowledge_watcher_rx)),
                 knowledge_watcher_started: AtomicBool::new(false),
-                _scheduler_stop: RwLock::new(None),
                 _lease_adopt_stop: RwLock::new(None),
                 relay_stop: RwLock::new(None),
                 identity,
@@ -356,27 +380,40 @@ impl DaemonState {
                 }
             });
         futures::future::join_all(init_futs).await;
-        state.refresh_trigger_watchers().await;
 
         state.start_file_watcher().await;
-        state.start_trigger_watcher().await;
         state.start_knowledge_watcher().await;
         state.start_panel_event_forwarder().await;
         state.start_identity_event_forwarder().await;
         state.adopt_expired_runs().await;
         state.start_lease_adoption_sweep().await;
-        if std::env::var("MARKLET_DISABLE_SCHEDULER").ok().as_deref() != Some("1") {
-            state.start_scheduler().await;
-            let state_cleanup = Arc::downgrade(&state);
+        state.autorun.start(loops).await;
+        if loops.scheduler {
+            let state_cleanup_weak = Arc::downgrade(&state);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                let Some(state_cleanup) = state_cleanup.upgrade() else {
-                    return;
-                };
-                if state_cleanup.shutdown_done.load(Ordering::SeqCst) {
-                    return;
+                {
+                    let Some(state_cleanup) = state_cleanup_weak.upgrade() else {
+                        return;
+                    };
+                    if state_cleanup.shutdown_done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let _ = state_cleanup.run_storage_cleanup(false).await;
                 }
-                let _ = state_cleanup.run_storage_cleanup(false).await;
+
+                let mut cleanup_ticker = tokio::time::interval(Duration::from_secs(600));
+                cleanup_ticker.tick().await;
+                loop {
+                    cleanup_ticker.tick().await;
+                    let Some(state_cleanup) = state_cleanup_weak.upgrade() else {
+                        break;
+                    };
+                    if state_cleanup.shutdown_done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = state_cleanup.run_storage_cleanup(false).await;
+                }
             });
         }
         Ok(state)
@@ -413,12 +450,7 @@ impl DaemonState {
             }
         }
         self.supervisor.shutdown().await;
-        {
-            let mut sched_stop = self._scheduler_stop.write().await;
-            if let Some(tx) = sched_stop.take() {
-                let _ = tx.send(());
-            }
-        }
+        self.autorun.shutdown().await;
         {
             let mut watch_stop = self._watcher_stop.write().await;
             if let Some(tx) = watch_stop.take() {
@@ -427,13 +459,6 @@ impl DaemonState {
         }
         {
             *self.watcher_reg_tx.write().await = None;
-        }
-        self.trigger_watcher_started.store(false, Ordering::SeqCst);
-        {
-            let mut trig_stop = self._trigger_watcher_stop.write().await;
-            if let Some(tx) = trig_stop.take() {
-                let _ = tx.send(());
-            }
         }
         self.knowledge_watcher_started.store(false, Ordering::SeqCst);
         {
@@ -919,7 +944,7 @@ impl DaemonState {
                 .iter()
                 .any(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
         {
-            self.refresh_trigger_watchers().await;
+            self.autorun.refresh_watchers().await;
         }
     }
 
@@ -1260,7 +1285,7 @@ impl DaemonState {
             self.refresh_knowledge_watchers().await;
         }
         if changed_secret_key.is_none() {
-            self.refresh_trigger_watchers().await;
+            self.autorun.refresh_watchers().await;
         }
         Ok(rt)
     }
