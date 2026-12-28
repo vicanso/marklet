@@ -1,6 +1,6 @@
 import { computed, linkedSignal, reduceMotion, Text, untracked, View } from "nsh";
 import { L } from "../../../lib/i18n";
-import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../../lib/workflowSerializer";
+import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../../lib/workflowDocument";
 import type {
   CitationMode,
   ModelConfig,
@@ -110,7 +110,7 @@ export function VariableChipStrip(props: VariableChipStripProps) {
   );
 }
 
-import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inlineDiagnostics";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "../../../lib/workflowDocument";
 import { InlineFieldDiagnosticCallout } from "./InlineFieldDiagnosticCallout";
 
 export interface LlmBasicSectionProps {

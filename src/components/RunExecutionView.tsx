@@ -681,7 +681,6 @@ export function RunExecutionView(props: RunExecutionViewProps) {
                 >
                   <WorkflowFlowCanvas
                     doc={doc()}
-                    parsed={resolvedParsed()}
                     workflows={store.workflows.items()}
                     readOnly
                     liveRunDetail={d()}

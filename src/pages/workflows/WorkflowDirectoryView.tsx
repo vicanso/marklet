@@ -7,7 +7,7 @@ import { TokenBudgetBadge } from "../../components/TokenBudgetView";
 import { L } from "../../lib/i18n";
 import { getUiDensity } from "../../lib/preferences";
 import { formatScheduleExpression } from "../../lib/workflowI18n";
-import { applyTemplateIdentity } from "../../lib/workflowTemplates";
+import { editWorkflow } from "../../lib/workflowDocument";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { WorkflowSummary } from "../../store/types";
 import type { WorkflowDirectoryFilter } from "../../store/uiTypes";
@@ -147,7 +147,8 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
   const handleDuplicateWorkflow = async (wf: WorkflowSummary) => {
     try {
       await store.workflows.open(wf.name);
-      const sourceRaw = store.workflows.selectedWorkflow()?.raw_markdown;
+      const det = store.workflows.selectedWorkflow();
+      const sourceRaw = det?.raw_markdown;
       if (!sourceRaw) return;
       const taken = new Set(store.workflows.items().map((w) => w.name));
       let copyName = `${wf.name}_copy`;
@@ -160,7 +161,10 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
       const copyTitle = sourceTitle
         ? L(`${sourceTitle} (Copy)`, `${sourceTitle} 副本`)
         : undefined;
-      const nextMd = applyTemplateIdentity(sourceRaw, copyName, copyTitle);
+      const nextMd = editWorkflow(
+        { kind: "draft", rawMarkdown: sourceRaw, parsed: det?.parsed ?? null },
+        { kind: "set_identity", name: copyName, title: copyTitle },
+      ).markdown;
       await store.workflows.create(copyName, nextMd);
     } catch (err) {
       pushToast({

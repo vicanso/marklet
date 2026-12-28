@@ -7,16 +7,8 @@ import {
   removeCustomTemplate,
 } from "../../lib/preferences";
 import { modelReadinessSuffix, schedulePresetLabel } from "../../lib/workflowI18n";
-import {
-  deriveWorkflowSlug,
-  isChatModel,
-  isModelReady,
-} from "../../lib/workflowSerializer";
-import {
-  pickPreferredStarterTool,
-  WORKFLOW_GOALS,
-  type WorkflowGoalId,
-} from "../../lib/workflowTemplates";
+import { isChatModel, isModelReady } from "../../lib/modelReadiness";
+import { deriveWorkflowSlug, pickPreferredStarterTool } from "../../lib/workflowDocument";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import {
   ActionSurface,
@@ -34,6 +26,7 @@ import {
   focusRing,
   Icon,
   IconButton,
+  type IconName,
   Input,
   mono,
   PageBar,
@@ -50,6 +43,91 @@ import {
   ToggleChipGroup,
 } from "../../ui";
 import { DataQaWizardSection } from "./DataQaWizardSection";
+
+export type WorkflowGoalId =
+  | "answer"
+  | "data"
+  | "investigate"
+  | "schedule"
+  | "trigger"
+  | "blank"
+  | "templates";
+
+export interface WorkflowGoalDescriptor {
+  id: WorkflowGoalId;
+  testID: string;
+  icon: IconName;
+  titleEn: string;
+  titleZh: string;
+  summaryEn: string;
+  summaryZh: string;
+}
+
+export const WORKFLOW_GOALS: readonly WorkflowGoalDescriptor[] = [
+  {
+    id: "answer",
+    testID: "wf-goal-answer",
+    icon: "sparkles",
+    titleEn: "Answer a question",
+    titleZh: "回答问题",
+    summaryEn: "Single-step AI response from a user question.",
+    summaryZh: "单步 AI 处理，直接理解并回答用户提问。",
+  },
+  {
+    id: "data",
+    testID: "wf-goal-data",
+    icon: "search",
+    titleEn: "Query data then answer",
+    titleZh: "查数据再回答",
+    summaryEn: "Look up databases, knowledge bases, or tools first, then synthesize an answer.",
+    summaryZh: "先查询业务数据库、知识库或调用工具，再结合结果生成答复。",
+  },
+  {
+    id: "investigate",
+    testID: "wf-goal-investigate",
+    icon: "refresh",
+    titleEn: "Investigate in rounds until conclusive",
+    titleZh: "多轮排查直到有结论",
+    summaryEn: "Gather findings step by step, check sufficiency, and stop once conclusive or at the round cap.",
+    summaryZh: "分轮收集线索并判断是否已有足够依据，不足时继续补充，达到上限后自动总结。",
+  },
+  {
+    id: "schedule",
+    testID: "wf-goal-schedule",
+    icon: "calendar-clock",
+    titleEn: "Run a script on a schedule",
+    titleZh: "定时执行脚本",
+    summaryEn: "Run a shell script, TypeScript, or existing tool automatically on a recurring cadence.",
+    summaryZh: "按固定间隔或 Cron 计划自动执行脚本或已有工具。",
+  },
+  {
+    id: "trigger",
+    testID: "wf-goal-trigger",
+    icon: "zap",
+    titleEn: "React to external events",
+    titleZh: "响应外部事件",
+    summaryEn: "Start automatically when an inbound Webhook arrives or local files change.",
+    summaryZh: "在收到外部 Webhook 请求或本地文件变动时自动触发运行。",
+  },
+  {
+    id: "blank",
+    testID: "wf-goal-blank",
+    icon: "document",
+    titleEn: "Start blank",
+    titleZh: "从空白开始",
+    summaryEn: "Clean minimal workflow ready to add your own steps.",
+    summaryZh: "创建极简空白工作流，进入画布后自由添加步骤。",
+  },
+  {
+    id: "templates",
+    testID: "wf-goal-templates",
+    icon: "bookmark",
+    titleEn: "My templates",
+    titleZh: "我的模板",
+    summaryEn: "Reuse or manage workflow structures you saved earlier.",
+    summaryZh: "选择或管理此前保存的自定义工作流模板。",
+  },
+];
 
 export type DataGoalMode = "data_qa_assistant" | "tool_pipeline";
 export type ScheduleTargetMode = "bash" | "ts" | "tool";

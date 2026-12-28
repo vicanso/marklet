@@ -12,19 +12,14 @@ import {
   getDefaultEditorMode,
   upsertQuickRunPreset,
 } from "../lib/preferences";
+import { isChatModel, pickDefaultReadyModel } from "../lib/modelReadiness";
 import {
+  createWorkflow,
   deriveWorkflowSlug,
-  isChatModel,
-  pickDefaultReadyModel,
-} from "../lib/workflowSerializer";
-import {
-  applyTemplateIdentity,
-  buildWorkflowTemplate,
+  editWorkflow,
   pickPreferredStarterTool,
-  upsertModelInFrontmatter,
-  type WorkflowGoalId,
   type WorkflowTemplateId,
-} from "../lib/workflowTemplates";
+} from "../lib/workflowDocument";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import type { WorkflowDetail } from "../store/types";
 import { APP_ACTIONS, pushToast } from "../ui";
@@ -33,6 +28,7 @@ import {
   NewWorkflowChooserView,
   type ScheduleTargetMode,
   type TriggerPresetMode,
+  type WorkflowGoalId,
 } from "./workflows/NewWorkflowChooserView";
 import { WorkflowDialogs } from "./workflows/WorkflowDialogs";
 import { WorkflowDirectoryView } from "./workflows/WorkflowDirectoryView";
@@ -577,10 +573,18 @@ export function WorkflowsPage() {
           });
           return;
         }
-        content = applyTemplateIdentity(customTpl.markdown, slug, title);
-        if (effectiveModel) {
-          content = upsertModelInFrontmatter(content, effectiveModel);
-        }
+        const validated = await store.workflows
+          .validateDraft(customTpl.markdown, slug)
+          .catch(() => null);
+        content = editWorkflow(
+          { kind: "draft", rawMarkdown: customTpl.markdown, parsed: validated?.parsed ?? null },
+          {
+            kind: "set_identity",
+            name: slug,
+            title,
+            ...(effectiveModel ? { model: effectiveModel } : {}),
+          },
+        ).markdown;
       } else if (goal === "schedule") {
         const schedExpr = chooserScheduleExpr().trim() || "every 5m";
         const target = chooserScheduleTarget();
@@ -629,7 +633,8 @@ export function WorkflowsPage() {
           stepToolName = pickedTool;
         }
 
-        content = buildWorkflowTemplate({
+        content = createWorkflow({
+          kind: "template",
           name: slug,
           title,
           template: "scheduled_script",
@@ -637,7 +642,7 @@ export function WorkflowsPage() {
             expression: schedExpr,
             toolName: stepToolName,
           },
-        });
+        }).markdown;
       } else {
         let template: WorkflowTemplateId = "simple";
         if (goal === "answer") {
@@ -665,7 +670,8 @@ export function WorkflowsPage() {
           .map((p) => p.trim())
           .filter(Boolean);
 
-        content = buildWorkflowTemplate({
+        content = createWorkflow({
+          kind: "template",
           name: slug,
           title,
           template,
@@ -680,7 +686,7 @@ export function WorkflowsPage() {
             preset: chooserTriggerPreset(),
             paths: rawPaths.length > 0 ? rawPaths : ["inbox/*.md"],
           },
-        });
+        }).markdown;
       }
 
       await store.workflows.create(slug, content);

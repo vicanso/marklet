@@ -11,8 +11,9 @@ use crate::config::models::{
 use crate::config::tools::{load_tools_for_workspace, unapproved_host_side_effect_names};
 use crate::registry::connections::derive_connection_tools;
 
+use super::diag_sink::WorkflowDiagSink;
 use super::types::{
-    DiagnosticSeverity, ParsedWorkflow, WorkflowDiagnostic, BRANCH_EMPTY_CASE,
+    DiagnosticQuickFix, ParsedWorkflow, WorkflowDiagnostic, BRANCH_EMPTY_CASE,
     BRANCH_NON_EMPTY_CASE,
 };
 use super::validate_actors::{validate_allowed_actors, validate_triggers};
@@ -40,23 +41,6 @@ pub struct WorkflowValidationOptions<'a> {
     pub configured_networks: Option<&'a HashSet<String>>,
 }
 
-pub(super) fn diag(
-    line: u32,
-    severity: DiagnosticSeverity,
-    code: &str,
-    message: impl Into<String>,
-) -> WorkflowDiagnostic {
-    WorkflowDiagnostic {
-        line,
-        column: 0,
-        end_line: line,
-        end_column: 80,
-        severity,
-        code: code.to_string(),
-        message: message.into(),
-    }
-}
-
 pub(super) fn is_offline_configured_mcp_server(
     server_prefix: &str,
     registered_tools: &HashSet<String>,
@@ -70,22 +54,6 @@ pub(super) fn is_offline_configured_mcp_server(
     }
     let dotted = format!("{server_prefix}.");
     !registered_tools.iter().any(|reg| reg.starts_with(&dotted))
-}
-
-pub(super) fn mcp_unavailable_diag(
-    line: u32,
-    step_id: &str,
-    server_prefix: &str,
-    tool_ref: &str,
-) -> WorkflowDiagnostic {
-    diag(
-        line,
-        DiagnosticSeverity::Warning,
-        "MCP_SERVER_UNAVAILABLE",
-        format!(
-            "Step `{step_id}` references MCP server `{server_prefix}` (`{tool_ref}`), which currently has no loaded tools (check MCP server status or reconnect)"
-        ),
-    )
 }
 
 pub(super) fn is_unfetched_configured_a2a_peer(
@@ -107,22 +75,6 @@ pub(super) fn is_unfetched_configured_a2a_peer(
                 Some("send_task" | "get_task" | "cancel_task")
             )
     })
-}
-
-pub(super) fn a2a_unknown_skill_diag(
-    line: u32,
-    step_id: &str,
-    peer_prefix: &str,
-    tool_ref: &str,
-) -> WorkflowDiagnostic {
-    diag(
-        line,
-        DiagnosticSeverity::Warning,
-        "UNKNOWN_A2A_PEER_TOOL",
-        format!(
-            "Step `{step_id}` references A2A peer `{peer_prefix}` skill (`{tool_ref}`), which has no cached skills yet (refresh peer or check connectivity)"
-        ),
-    )
 }
 
 /// Shared Case Map matcher (`branch`, `workflow`, `tool`) preserving `__empty__` / `__non_empty__` / `default` priority.
@@ -203,23 +155,6 @@ pub fn validate_workflow_with_context(
             configured_networks: None,
         },
     )
-}
-
-fn find_frontmatter_schedule_line(wf: &ParsedWorkflow) -> u32 {
-    for (idx, line) in wf.raw_markdown.lines().enumerate().skip(1) {
-        if idx as u32 >= wf.frontmatter_end_line {
-            break;
-        }
-        if !line.starts_with(' ')
-            && !line.starts_with('\t')
-            && line
-                .strip_prefix("schedule:")
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-        {
-            return idx as u32;
-        }
-    }
-    2.min(wf.frontmatter_end_line.saturating_sub(1))
 }
 
 pub fn validate_workflow_with_options(
@@ -306,137 +241,122 @@ pub fn validate_workflow_with_options(
 
     let default_model = opts.default_model.map(str::trim).filter(|s| !s.is_empty());
     let wf_model = wf.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let mut diags = Vec::new();
+    let mut sink = WorkflowDiagSink::new(wf);
 
     if wf.name.trim().is_empty() {
-        diags.push(diag(
-            1,
-            DiagnosticSeverity::Error,
-            "EMPTY_NAME",
-            "Workflow `name` cannot be empty",
-        ));
+        sink.workflow_err("name", "EMPTY_NAME", "Workflow `name` cannot be empty")
+            .at_line(1);
     }
 
     if wf.max_depth == 0 {
-        diags.push(diag(
-            2,
-            DiagnosticSeverity::Error,
+        sink.workflow_err(
+            "max_depth",
             "INVALID_MAX_DEPTH",
             "Workflow `max_depth` must be at least 1",
-        ));
+        );
     }
 
     if let Some(err) = &wf.timeout_error {
-        diags.push(diag(
-            2,
-            DiagnosticSeverity::Error,
+        sink.workflow_err(
+            "timeout",
             "INVALID_TIMEOUT",
             format!("Invalid workflow `timeout`: {err}"),
-        ));
+        );
     }
 
     if let Some(err) = &wf.schedule_error {
-        diags.push(diag(
-            find_frontmatter_schedule_line(wf),
-            DiagnosticSeverity::Error,
+        sink.start_err(
+            "schedule",
             "INVALID_SCHEDULE",
             format!("Invalid workflow `schedule`: {err}"),
-        ));
+        );
     }
 
     if let (Some(sched), Some(configured)) = (&wf.schedule, opts.configured_networks) {
-        let sched_line = find_frontmatter_schedule_line(wf);
         for net_name in &sched.network {
             if !configured.contains(net_name) {
-                diags.push(diag(
-                    sched_line,
-                    DiagnosticSeverity::Warning,
+                sink.start_warn(
+                    "schedule",
                     "UNKNOWN_SCHEDULE_NETWORK",
                     format!(
                         "Schedule requires network `{net_name}`, which is not configured in global config/networks.yaml (will remain blocked until configured)"
                     ),
-                ));
+                );
             }
         }
     }
 
     if let Some(err) = &wf.token_budget_error {
-        diags.push(diag(
-            2,
-            DiagnosticSeverity::Error,
+        sink.workflow_err(
+            "token_budget",
             "INVALID_TOKEN_BUDGET",
             format!("Invalid workflow `token_budget`: {err}"),
-        ));
+        );
     }
 
     if let Some(err) = &wf.conversation_error {
-        diags.push(diag(
-            2,
-            DiagnosticSeverity::Error,
+        sink.workflow_err(
+            "conversation",
             "INVALID_CONVERSATION",
             format!("Workflow `{}` has invalid `conversation` configuration: {err}", wf.name),
-        ));
+        );
     }
 
     if let (Some(dm), Some(models)) = (default_model, opts.registered_models) {
         if !models.contains(dm) {
-            diags.push(diag(
-                2,
-                DiagnosticSeverity::Error,
+            sink.workflow_err(
+                "model",
                 "UNKNOWN_DEFAULT_MODEL",
                 format!("Workspace default model `{dm}` is not registered in models.yaml"),
-            ));
+            )
+            .with_fix(DiagnosticQuickFix::OpenModelSettings);
         }
     }
     if let Some(cfgs) = effective_model_configs {
         if let Some(msg) = validate_default_model_is_chat(default_model, cfgs) {
-            diags.push(diag(
-                2,
-                DiagnosticSeverity::Error,
-                "INVALID_DEFAULT_MODEL_KIND",
-                msg,
-            ));
+            sink.workflow_err("model", "INVALID_DEFAULT_MODEL_KIND", msg)
+                .with_fix(DiagnosticQuickFix::OpenModelSettings);
         }
     }
 
     if let (Some(wm), Some(models)) = (wf_model, opts.registered_models) {
         if !models.contains(wm) {
-            diags.push(diag(
-                2,
-                DiagnosticSeverity::Error,
+            sink.workflow_err(
+                "model",
                 "UNKNOWN_MODEL",
                 format!("Default model `{wm}` is not registered in models.yaml"),
-            ));
+            )
+            .with_fix(DiagnosticQuickFix::OpenModelSettings);
         }
     }
     if let (Some(wm), Some(cfgs)) = (wf_model, effective_model_configs) {
         if cfgs.get(wm).is_some_and(|m| m.kind == ModelKind::Embedding) {
-            diags.push(diag(
-                2,
-                DiagnosticSeverity::Error,
+            sink.workflow_err(
+                "model",
                 "INVALID_STEP_MODEL_KIND",
                 format!("Workflow/step model `{wm}` must have `kind: chat`, not `embedding`"),
-            ));
+            )
+            .with_fix(DiagnosticQuickFix::OpenModelSettings);
         }
     }
 
     if !wf.is_single_prompt && !wf.frontmatter_images.is_empty() {
-        diags.push(diag(
-            2,
-            DiagnosticSeverity::Error,
+        let images_line = sink.frontmatter_line("images");
+        sink.workflow_err(
+            "general",
             "FRONTMATTER_IMAGES_WITH_STEPS",
             "Top-level `images` is only allowed on single-prompt workflows without `steps`; move `images` onto the target `type: llm` step",
-        ));
+        )
+        .at_line(images_line);
     }
 
     if let Some(schema) = &wf.input_schema {
         if let Err(err) = crate::config::schema_cache::cached_validator(schema) {
-            diags.push(diag(
-                3,
-                DiagnosticSeverity::Error,
+            sink.start_err(
+                "input_schema",
                 "INVALID_INPUT_SCHEMA",
                 format!("Invalid workflow `input_schema`: {err}"),
-            ));
+            );
         }
     }
 
@@ -445,38 +365,37 @@ pub fn validate_workflow_with_options(
         match crate::config::schema_cache::cached_validator(schema) {
             Ok(_) => wf_output_schema_valid = true,
             Err(err) => {
-                diags.push(diag(
-                    3,
-                    DiagnosticSeverity::Error,
+                sink.output_err(
+                    "output_schema",
                     "INVALID_OUTPUT_SCHEMA",
                     format!("Invalid workflow `output_schema`: {err}"),
-                ));
+                );
             }
         }
     }
 
-    validate_allowed_actors(wf, &resolved_opts, &mut diags);
-    validate_triggers(wf, &mut diags);
+    validate_allowed_actors(wf, &resolved_opts, &mut sink);
+    validate_triggers(wf, &mut sink);
     validate_published_workflow(
         wf,
         &resolved_opts,
         effective_approval_tools,
         effective_unapproved_host_tools,
-        &mut diags,
+        &mut sink,
     );
 
     if wf.steps.is_empty() {
-        diags.push(diag(
-            wf.frontmatter_end_line.saturating_sub(1),
-            DiagnosticSeverity::Error,
+        sink.workflow_err(
+            "steps",
             "EMPTY_STEPS",
             "Workflow must declare at least one step in `steps`",
-        ));
-        return diags;
+        )
+        .at_line(wf.frontmatter_end_line.saturating_sub(1));
+        return sink.finish();
     }
 
     let (step_index, branch_targets) =
-        validate_steps_matrix_and_targets(wf, &resolved_opts, wf_model, default_model, &mut diags);
+        validate_steps_matrix_and_targets(wf, &resolved_opts, wf_model, default_model, &mut sink);
 
     validate_workflow_graph(
         wf,
@@ -484,9 +403,9 @@ pub fn validate_workflow_with_options(
         wf_output_schema_valid,
         &step_index,
         &branch_targets,
-        &mut diags,
+        &mut sink,
     );
 
-    diags
+    sink.finish()
 }
 

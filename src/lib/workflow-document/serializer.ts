@@ -3,56 +3,20 @@ import type {
   StepDefinition,
   TriggerConfig,
   WorkflowTokenBudget,
-} from "../store/types";
-import {
-  formatYamlScalar,
-  serializeStringMapYaml,
-  serializeYamlKeyValue,
-} from "./serializer/yamlFormat";
+} from "../../store/types";
 import {
   isIntervalExpression,
   isMultiRuleSchedule,
   normalizeScheduleNetworkList,
   scheduleApiToModel,
   type WorkflowScheduleModel,
-} from "./serializer/scheduleModel";
-import type { EditableWorkflowDoc } from "./serializer/schemaAndVars";
-
-export {
-  formatYamlKey,
+} from "./schedule";
+import type { WorkflowDocument } from "./schemaAndVars";
+import {
   formatYamlScalar,
-  serializeYamlBlock,
-  serializeYamlKeyValue,
   serializeStringMapYaml,
-} from "./serializer/yamlFormat";
-export {
-  type ScheduleRuleModel,
-  type WorkflowScheduleModel,
-  type ScheduleApiSpec,
-  isIntervalExpression,
-  isMultiRuleSchedule,
-  normalizeScheduleNetworkList,
-  scheduleApiToModel,
-  scheduleModelToApiSpec,
-} from "./serializer/scheduleModel";
-export {
-  type InputFieldSchemaRow,
-  type EditableWorkflowDoc,
-  inputSchemaToRows,
-  rowsToInputSchema,
-  scanInputVariables,
-  extractOutputSchemaFields,
-  collectStateKeys,
-  summarizeBranchTargets,
-  extractModelSecretKey,
-  isChatModel,
-  isModelReady,
-  pickDefaultReadyModel,
-  validateStepId,
-  generateStepId,
-  renameStepIdAndReferences,
-  deriveWorkflowSlug,
-} from "./serializer/schemaAndVars";
+  serializeYamlKeyValue,
+} from "./yamlFormat";
 
 /** Fallback parser for `## <step_id>` sections from raw Markdown body. */
 export function extractPromptsFromMarkdown(rawMarkdown: string): Record<string, string> {
@@ -88,11 +52,11 @@ export function extractPromptsFromMarkdown(rawMarkdown: string): Record<string, 
   return prompts;
 }
 
-/** Convert daemon `ParsedWorkflow` (+ optional raw markdown fallback) into an editable structured doc. */
-export function parsedToEditableDoc(
+/** Convert daemon `ParsedWorkflow` (+ optional raw markdown fallback) into a `WorkflowDocument`. */
+export function fromParsedWorkflow(
   parsed: ParsedWorkflow,
   rawMarkdown?: string,
-): EditableWorkflowDoc {
+): WorkflowDocument {
   const prompts: Record<string, string> = {};
   if (parsed.prompts && typeof parsed.prompts === "object") {
     for (const [stepId, section] of Object.entries(parsed.prompts)) {
@@ -495,8 +459,8 @@ function serializeStepYaml(step: StepDefinition): string[] {
   return lines;
 }
 
-/** Losslessly serialize an `EditableWorkflowDoc` into canonical Marklet Workflow Markdown. */
-export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
+/** Losslessly serialize a `WorkflowDocument` into canonical Marklet Workflow Markdown. */
+export function toWorkflowMarkdown(doc: WorkflowDocument): string {
   const fm: string[] = ["---"];
 
   fm.push(`name: ${formatYamlScalar(doc.name.trim() || "untitled_workflow")}`);
@@ -661,7 +625,7 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
     return `${fm.join("\n")}\n\n${rawBody}\n`;
   }
 
-  // Emit `## <step_id>` prompt sections in step order for all LLM steps,
+  // Emit `## <step_id>` prompt sections in step order for all prompt-capable steps,
   // plus preserve any remaining non-empty prompt sections to keep serialization lossless.
   const bodyBlocks: string[] = [];
   const emitted = new Set<string>();
@@ -688,7 +652,7 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
 }
 
 /** Materialize a single-prompt Workflow into standard multi-step `steps: [main]` + `## main` form. */
-export function convertToMultiStep(doc: EditableWorkflowDoc): EditableWorkflowDoc {
+export function convertToMultiStepDoc(doc: WorkflowDocument): WorkflowDocument {
   const promptBody = doc.prompts.main ?? Object.values(doc.prompts)[0] ?? "";
   return {
     ...doc,
@@ -702,4 +666,50 @@ export function convertToMultiStep(doc: EditableWorkflowDoc): EditableWorkflowDo
       main: promptBody,
     },
   };
+}
+
+function upsertFrontmatterScalar(
+  rawMarkdown: string,
+  key: string,
+  value: string,
+  insertAfterKey?: string,
+): string {
+  const lines = rawMarkdown.replace(/\r\n/g, "\n").split("\n");
+  if (lines[0]?.trim() !== "---") return rawMarkdown;
+  const endIdx = lines.findIndex((l, idx) => idx > 0 && l.trim() === "---");
+  if (endIdx === -1) return rawMarkdown;
+
+  const keyRe = new RegExp(`^${key}\\s*:`);
+  const existingIdx = lines.findIndex((l, idx) => idx > 0 && idx < endIdx && keyRe.test(l));
+  const nextLine = `${key}: ${formatYamlScalar(value)}`;
+  if (existingIdx !== -1) {
+    lines[existingIdx] = nextLine;
+  } else {
+    let insertAt = 1;
+    if (insertAfterKey) {
+      const afterRe = new RegExp(`^${insertAfterKey}\\s*:`);
+      const afterIdx = lines.findIndex((l, idx) => idx > 0 && idx < endIdx && afterRe.test(l));
+      insertAt = afterIdx !== -1 ? afterIdx + 1 : Math.min(2, endIdx);
+    }
+    lines.splice(insertAt, 0, nextLine);
+  }
+  return lines.join("\n");
+}
+
+/** Minimal fallback when `ParsedWorkflow` is null/unparseable: scalar `name`/`title`/`model` frontmatter override. */
+export function applyScalarDraftIdentity(
+  rawMarkdown: string,
+  overrides: { name?: string; title?: string; model?: string },
+): string {
+  let out = rawMarkdown;
+  if (overrides.name?.trim()) {
+    out = upsertFrontmatterScalar(out, "name", overrides.name.trim());
+  }
+  if (overrides.title?.trim()) {
+    out = upsertFrontmatterScalar(out, "title", overrides.title.trim(), "name");
+  }
+  if (overrides.model?.trim()) {
+    out = upsertFrontmatterScalar(out, "model", overrides.model.trim(), "name");
+  }
+  return out;
 }

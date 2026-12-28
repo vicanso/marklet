@@ -1,7 +1,7 @@
 import { computed, linkedSignal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { stepTypeLabel } from "../../lib/workflowI18n";
-import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../lib/workflowSerializer";
+import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../lib/workflowDocument";
 import type {
   ModelConfig,
   SecretInfo,
@@ -26,7 +26,7 @@ import {
   type FieldDiagnosticSummary,
   hasFieldErrors,
   mergeAllFieldDiagnostics,
-} from "./inspector/inlineDiagnostics";
+} from "../../lib/workflowDocument";
 import { InlineFieldDiagnosticCallout } from "./inspector/InlineFieldDiagnosticCallout";
 import { LlmAdvancedSection, LlmBasicSection } from "./inspector/LlmStepSection";
 import { StepModifiersSection } from "./inspector/StepModifiersSection";

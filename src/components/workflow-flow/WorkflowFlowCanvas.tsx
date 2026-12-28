@@ -16,9 +16,27 @@ import {
   runStatusLabel,
 } from "../../lib/statusFormat";
 import { formatDuration, formatLocalClock } from "../../lib/time";
-import { stepTypeLabel } from "../../lib/workflowI18n";
+import {
+  buildStructuredFlowTree,
+  canDropStepIntoContext,
+  canMoveStepInContext,
+  collectSubtreeStepIds,
+  editWorkflow,
+  type FlowBranchArmOutcome,
+  type FlowInsertContext,
+  type FlowTreeBranchArm,
+  type FlowTreeErrorArm,
+  type FlowTreeItem,
+  type FlowTreeLoopNode,
+  type FlowTreeParallelNode,
+  type FlowTreeStepNode,
+  indexWorkflowDiagnostics,
+  resolveStepDisplayLabelById,
+  stepDisplayLabel,
+  type StructuredFlowTree,
+  type WorkflowDiagnosticIndex,
+} from "../../lib/workflowDocument";
 import type {
-  ParsedWorkflow,
   RunRecord,
   RunRecoveryEvent,
   StepDefinition,
@@ -47,34 +65,12 @@ import {
   springTiming,
   tints,
 } from "../../ui";
-import { buildStepSummary, resolveWorkflowDiagnostics } from "../workflow-builder/helpers";
+import { buildStepSummary } from "../workflow-builder/helpers";
 import {
   computeFlowGeometry,
   computeLiveFlowOverlay,
-  stepDisplayLabel,
 } from "./flowGeometry";
 import { LoopBudgetBanner } from "./FlowRail";
-import {
-  buildStructuredFlowTree,
-  canDropStepIntoContext,
-  canMoveStepInContext,
-  collectSubtreeStepIds,
-  deleteStepInContext,
-  type FlowBranchArmOutcome,
-  type FlowInsertContext,
-  type FlowTreeBranchArm,
-  type FlowTreeErrorArm,
-  type FlowTreeItem,
-  type FlowTreeLoopNode,
-  type FlowTreeParallelNode,
-  type FlowTreeStepNode,
-  insertStepsInContext,
-  moveStepInContext,
-  moveStepToContext,
-  reorderStepFlat,
-  resolveStepDisplayLabelById,
-  type StructuredFlowTree,
-} from "./flowTree";
 import { OutputNode, SinglePromptCard, StartNode } from "./StartEndNodes";
 import { FlowInsertionSlot, StepInsertPicker } from "./StepInsertPicker";
 import {
@@ -85,25 +81,7 @@ import {
   type WorkflowStepDragPayload,
 } from "./types";
 
-function orderUniqueStepDiagnostics(
-  diags: readonly WorkflowDiagnostic[],
-): WorkflowDiagnostic[] {
-  if (diags.length === 0) return [];
-  const sorted = [
-    ...diags.filter((d) => d.severity === "error"),
-    ...diags.filter((d) => d.severity !== "error"),
-  ];
-  const seen = new Set<string>();
-  const unique: WorkflowDiagnostic[] = [];
-  for (const d of sorted) {
-    const key = `${d.severity}:${d.message}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      unique.push(d);
-    }
-  }
-  return unique;
-}
+import { stepTypeLabel } from "../../lib/workflowI18n";
 
 function stepTypeIcon(type: StepDefinition["type"]): IconName {
   switch (type) {
@@ -154,33 +132,6 @@ function formatCaseKeyLabel(rawKey: string): string {
 
 function formatCaseKeysJoined(keys: readonly string[]): string {
   return keys.map(formatCaseKeyLabel).join(" / ");
-}
-
-/** Fallback diagnostic resolution when `parsed` is omitted or momentarily behind `doc`. */
-function collectStepDiagnosticsMap(
-  diagnostics: WorkflowDiagnostic[],
-  parsed: ParsedWorkflow | null | undefined,
-  steps: readonly StepDefinition[],
-): Map<string, WorkflowDiagnostic[]> {
-  const map = new Map<string, WorkflowDiagnostic[]>();
-  const resolved = resolveWorkflowDiagnostics(diagnostics, parsed);
-  const stepIdSet = new Set(steps.map((s) => s.id));
-  const msgStepRe = /\b[Ss]tep\s+`([^`]+)`/;
-
-  for (const item of resolved) {
-    let targetId = item.stepId;
-    if (!targetId) {
-      const m = msgStepRe.exec(item.diag.message);
-      if (m?.[1] && stepIdSet.has(m[1])) {
-        targetId = m[1];
-      }
-    }
-    if (!targetId) continue;
-    const list = map.get(targetId) ?? [];
-    list.push(item.diag);
-    map.set(targetId, list);
-  }
-  return map;
 }
 
 /** Built-in fallback detail view when a read-only step is expanded without `renderExpandedStepDetail`. */
@@ -323,27 +274,30 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
     return prevOverlay;
   });
 
+  let prevDiagProp: WorkflowDiagnosticIndex | null | undefined;
   let prevDiagsInput: WorkflowDiagnostic[] | undefined;
-  let prevDiagsParsed: ParsedWorkflow | null | undefined;
   let prevDiagsSteps: StepDefinition[] | undefined;
-  let prevDiagsMap: ReturnType<typeof collectStepDiagnosticsMap> | undefined;
-  const stepDiagsMap = computed(() => {
+  let prevDiagIndex: WorkflowDiagnosticIndex | undefined;
+  const diagIndex = computed<WorkflowDiagnosticIndex>(() => {
+    if (props.diagIndex) {
+      prevDiagProp = props.diagIndex;
+      return props.diagIndex;
+    }
     const diags = props.diagnostics ?? EMPTY_WORKFLOW_DIAGNOSTICS;
-    const parsed = props.parsed;
     const steps = props.doc.steps;
     if (
-      prevDiagsMap !== undefined &&
+      prevDiagProp === undefined &&
+      prevDiagIndex !== undefined &&
       prevDiagsInput === diags &&
-      prevDiagsParsed === parsed &&
       prevDiagsSteps === steps
     ) {
-      return prevDiagsMap;
+      return prevDiagIndex;
     }
+    prevDiagProp = null;
     prevDiagsInput = diags;
-    prevDiagsParsed = parsed;
     prevDiagsSteps = steps;
-    prevDiagsMap = collectStepDiagnosticsMap(diags, parsed, steps);
-    return prevDiagsMap;
+    prevDiagIndex = indexWorkflowDiagnostics(diags, props.doc);
+    return prevDiagIndex;
   });
 
   const indentPx = () => (props.compact ? 14 : 18);
@@ -460,8 +414,12 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
 
   const handleContextInsert = (ctx: FlowInsertContext, created: CreatedStepsPayload) => {
     if (props.onApplyDocMutation) {
-      const res = insertStepsInContext(props.doc, ctx, created);
-      props.onApplyDocMutation(res.nextDoc, res.selectId);
+      const res = editWorkflow(props.doc, { kind: "insert_step", created, at: ctx });
+      if (res.ok) {
+        const nextId =
+          res.selectTarget?.kind === "step" ? res.selectTarget.stepId : created.selectId;
+        props.onApplyDocMutation(res.doc, nextId);
+      }
     } else {
       props.onInsertAt?.(ctx.insertIndex, created);
     }
@@ -482,15 +440,25 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
   const handleDropToContext = (payload: WorkflowStepDragPayload, ctx: FlowInsertContext) => {
     if (props.readOnly) return;
     if (props.onApplyDocMutation) {
-      const res = moveStepToContext(props.doc, payload.stepId, ctx);
-      if (res) {
-        props.onApplyDocMutation(res.nextDoc, res.selectId);
+      const res = editWorkflow(props.doc, {
+        kind: "move_step",
+        stepId: payload.stepId,
+        to: { kind: "context", context: ctx },
+      });
+      if (res.ok) {
+        const nextId =
+          res.selectTarget?.kind === "step" ? res.selectTarget.stepId : payload.stepId;
+        props.onApplyDocMutation(res.doc, nextId);
       }
       return;
     }
     if (ctx.kind === "spine" && props.onReorder) {
-      const next = reorderStepFlat(props.doc.steps, payload.stepId, ctx.insertIndex);
-      if (!next) return;
+      const res = editWorkflow(props.doc, {
+        kind: "move_step",
+        stepId: payload.stepId,
+        to: { kind: "flat", insertIndex: ctx.insertIndex },
+      });
+      if (!res.ok) return;
       const toIdx = ctx.insertIndex > payload.sourceIndex ? ctx.insertIndex - 1 : ctx.insertIndex;
       props.onReorder(payload.sourceIndex, toIdx);
     }
@@ -811,10 +779,10 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
         nextSpineStepId: nextId ?? null,
       };
     };
-    const diags = () => stepDiagsMap().get(st().id) ?? [];
-    const errCount = () => diags().filter((d) => d.severity === "error").length;
-    const warnCount = () => diags().filter((d) => d.severity === "warning").length;
-    const orderedDiags = () => orderUniqueStepDiagnostics(diags());
+    const stepRollup = () => diagIndex().forStep(st().id);
+    const errCount = () => stepRollup().errorCount;
+    const warnCount = () => stepRollup().warningCount;
+    const orderedDiags = () => stepRollup().ordered;
     const visibleCanvasDiags = () => orderedDiags().slice(0, isSelected() ? 3 : 1);
     const hiddenCanvasDiagCount = () =>
       Math.max(0, orderedDiags().length - visibleCanvasDiags().length);
@@ -1448,8 +1416,12 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                 disabled={!canMoveUp()}
                 onPress={() => {
                   if (props.onApplyDocMutation) {
-                    const nextDoc = moveStepInContext(props.doc, st().id, -1);
-                    if (nextDoc) props.onApplyDocMutation(nextDoc, null);
+                    const res = editWorkflow(props.doc, {
+                      kind: "move_step",
+                      stepId: st().id,
+                      to: { kind: "sibling", delta: -1 },
+                    });
+                    if (res.ok) props.onApplyDocMutation(res.doc, null);
                   } else {
                     props.onReorder?.(idx(), idx() - 1);
                   }
@@ -1463,8 +1435,12 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                 disabled={!canMoveDown()}
                 onPress={() => {
                   if (props.onApplyDocMutation) {
-                    const nextDoc = moveStepInContext(props.doc, st().id, 1);
-                    if (nextDoc) props.onApplyDocMutation(nextDoc, null);
+                    const res = editWorkflow(props.doc, {
+                      kind: "move_step",
+                      stepId: st().id,
+                      to: { kind: "sibling", delta: 1 },
+                    });
+                    if (res.ok) props.onApplyDocMutation(res.doc, null);
                   } else {
                     props.onReorder?.(idx(), idx() + 1);
                   }
@@ -1485,11 +1461,14 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                 disabled={props.doc.steps.length <= 1}
                 onPress={() => {
                   if (props.onApplyDocMutation) {
-                    const res = deleteStepInContext(props.doc, st().id);
-                    if (res) {
+                    const res = editWorkflow(props.doc, {
+                      kind: "delete_step",
+                      stepId: st().id,
+                    });
+                    if (res.ok) {
                       props.onApplyDocMutation(
-                        res.nextDoc,
-                        isSelected() ? res.fallbackId : null,
+                        res.doc,
+                        isSelected() ? (res.fallbackId ?? null) : null,
                       );
                     }
                   } else {

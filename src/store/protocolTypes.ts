@@ -512,6 +512,19 @@ export interface ParsedWorkflow {
   step_lines?: Record<string, number>;
 }
 
+export type DiagnosticWireTarget =
+  | { kind: "source" }
+  | { kind: "workflow" }
+  | { kind: "start" }
+  | { kind: "output" }
+  | { kind: "step"; step_id: string };
+
+export type DiagnosticQuickFixWire =
+  | { kind: "set_terminal"; step_id: string }
+  | { kind: "remove_disallowed_fields"; step_id?: string | null }
+  | { kind: "open_model_settings" }
+  | { kind: "reconnect_mcp"; server_name: string };
+
 export interface WorkflowDiagnostic {
   line: number;
   column: number;
@@ -520,6 +533,9 @@ export interface WorkflowDiagnostic {
   severity: DiagnosticSeverity;
   code: string;
   message: string;
+  target?: DiagnosticWireTarget;
+  field?: string | null;
+  fix?: DiagnosticQuickFixWire | null;
 }
 
 export interface WorkflowAutorunState {

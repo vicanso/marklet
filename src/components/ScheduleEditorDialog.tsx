@@ -1,7 +1,7 @@
 import { batch, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { formatKeyValueLines, parseKeyValueLines, suggestToolNameFromCommand } from "../lib/shellSplit";
-import { type EditableWorkflowDoc, serializeWorkflowMarkdown } from "../lib/workflowSerializer";
+import { createWorkflow, type EditableWorkflowDoc } from "../lib/workflowDocument";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import type {
   TsRuntime,
@@ -305,7 +305,7 @@ export function ScheduleEditorDialog(props: {
         ],
         prompts: {},
       };
-      const markdown = serializeWorkflowMarkdown(wfDoc);
+      const { markdown } = createWorkflow({ kind: "document", doc: wfDoc });
       await store.workflows.create(trimmedId, markdown);
       await store.catalog.refreshSchedules();
       props.onOpenChange(false);

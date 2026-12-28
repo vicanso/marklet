@@ -1,7 +1,7 @@
 import { Clipboard, computed, linkedSignal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { formatScheduleBadgeLabel } from "../../lib/workflowI18n";
-import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
+import type { EditableWorkflowDoc } from "../../lib/workflowDocument";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { TriggerConfig } from "../../store/types";
 import {
@@ -23,7 +23,7 @@ import {
   ToggleChipGroup,
 } from "../../ui";
 import { ScheduleEditor } from "../ScheduleEditor";
-import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inspector/inlineDiagnostics";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "../../lib/workflowDocument";
 import { InlineFieldDiagnosticCallout } from "./inspector/InlineFieldDiagnosticCallout";
 
 export interface WorkflowTriggersSectionProps {

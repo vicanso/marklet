@@ -1,6 +1,6 @@
 import { computed, linkedSignal, Text, untracked, View } from "nsh";
 import { L } from "../../../lib/i18n";
-import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../../lib/workflowSerializer";
+import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../../lib/workflowDocument";
 import type { StepDefinition } from "../../../store/types";
 import {
   ActionSurface,
@@ -32,7 +32,7 @@ import {
   rowsToCases,
 } from "../helpers";
 import { VariableChipStrip } from "./LlmStepSection";
-import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inlineDiagnostics";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "../../../lib/workflowDocument";
 import { InlineFieldDiagnosticCallout } from "./InlineFieldDiagnosticCallout";
 
 export interface ControlStepsSectionProps {

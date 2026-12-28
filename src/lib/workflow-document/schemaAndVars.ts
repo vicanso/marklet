@@ -1,11 +1,10 @@
 import type {
-  ModelConfig,
-  SecretInfo,
+  ConversationPolicy,
   StepDefinition,
   TriggerConfig,
   WorkflowTokenBudget,
 } from "../../store/types";
-import type { WorkflowScheduleModel } from "./scheduleModel";
+import type { WorkflowScheduleModel } from "./schedule";
 
 export interface InputFieldSchemaRow {
   name: string;
@@ -17,7 +16,7 @@ export interface InputFieldSchemaRow {
   enumValues: string[];
 }
 
-export interface EditableWorkflowDoc {
+export interface WorkflowDocument {
   name: string;
   title?: string;
   description: string;
@@ -33,12 +32,14 @@ export interface EditableWorkflowDoc {
   token_budget: WorkflowTokenBudget | null;
   triggers?: TriggerConfig[];
   allowed_actors?: string[];
-  conversation?: import("../../store/types").ConversationPolicy | null;
+  conversation?: ConversationPolicy | null;
   input_schema: Record<string, unknown> | null;
   output_schema?: Record<string, unknown> | null;
   steps: StepDefinition[];
   prompts: Record<string, string>;
 }
+
+export type EditableWorkflowDoc = WorkflowDocument;
 
 /** Convert JSON Schema `input_schema` into flat editable rows for the Visual Input Schema editor. */
 export function inputSchemaToRows(schema: unknown): InputFieldSchemaRow[] {
@@ -83,7 +84,7 @@ export function inputSchemaToRows(schema: unknown): InputFieldSchemaRow[] {
 
 /** Convert Visual Input Schema rows back into a valid JSON Schema object (or null if empty). */
 export function rowsToInputSchema(
-  rows: InputFieldSchemaRow[],
+  rows: readonly InputFieldSchemaRow[],
 ): Record<string, unknown> | null {
   const properties: Record<string, unknown> = {};
   const required: string[] = [];
@@ -134,7 +135,7 @@ export function rowsToInputSchema(
 }
 
 /** Scan all `{{input.<field>}}` references across prompts, tool args, and branch expressions. */
-export function scanInputVariables(doc: EditableWorkflowDoc): string[] {
+export function scanInputVariables(doc: WorkflowDocument): string[] {
   const re = /\{\{\s*input\.([a-zA-Z0-9_]+)/g;
   const found = new Set<string>();
   const scanStr = (text: string) => {
@@ -182,7 +183,7 @@ export function extractOutputSchemaFields(schema: unknown): string[] {
 }
 
 /** Collect all unique keys written by `set_state` across workflow steps (upstream-first order). */
-export function collectStateKeys(steps: StepDefinition[], focusIndex?: number): string[] {
+export function collectStateKeys(steps: readonly StepDefinition[], focusIndex?: number): string[] {
   const keys: string[] = [];
   const seen = new Set<string>();
   const addFrom = (step: StepDefinition) => {
@@ -224,52 +225,6 @@ export function summarizeBranchTargets(cases: Record<string, string> | undefined
   return `${targets.slice(0, 3).join(", ")} +${targets.length - 3}`;
 }
 
-/** Extract secret env variable key referenced by a model's `api_key` (e.g. `${DEEPSEEK_API_KEY}`). */
-export function extractModelSecretKey(apiKey?: string | null): string | null {
-  if (!apiKey) return null;
-  const trimmed = apiKey.trim();
-  const dollarMatch = /^\$\{([A-Za-z0-9_]+)\}$/.exec(trimmed);
-  if (dollarMatch) return dollarMatch[1];
-  const envMatch = /^env:([A-Za-z0-9_]+)$/i.exec(trimmed);
-  if (envMatch) return envMatch[1];
-  return null;
-}
-
-/** Whether a configured model supports chat/LLM completion (excludes `kind: "embedding"`). */
-export function isChatModel(model: ModelConfig): boolean {
-  return (model.kind ?? "chat") !== "embedding";
-}
-
-/** Check whether a model is ready to execute (mock, keyless local endpoint, or configured secret). */
-export function isModelReady(model: ModelConfig, secrets: SecretInfo[]): boolean {
-  if (model.provider === "mock") return true;
-  if (!model.api_key || !model.api_key.trim()) return true;
-  const envKey = extractModelSecretKey(model.api_key);
-  if (!envKey) return true;
-  const info = secrets.find((s) => s.key === envKey);
-  return Boolean(info?.is_set);
-}
-
-/**
- * Pick the best default chat model for new workflows:
- * 1) First ready non-mock chat model (configured API key or keyless local endpoint)
- * 2) `mock-smart` if registered
- * 3) Any ready chat model
- * 4) First registered chat model or `"mock-smart"`
- */
-export function pickDefaultReadyModel(models: ModelConfig[], secrets: SecretInfo[]): string {
-  const chatModels = models.filter(isChatModel);
-  const readyReal = chatModels.find(
-    (m) => m.provider !== "mock" && isModelReady(m, secrets),
-  );
-  if (readyReal) return readyReal.name;
-  const mockSmart = chatModels.find((m) => m.name === "mock-smart");
-  if (mockSmart) return mockSmart.name;
-  const anyReady = chatModels.find((m) => isModelReady(m, secrets));
-  if (anyReady) return anyReady.name;
-  return chatModels[0]?.name ?? "mock-smart";
-}
-
 const STEP_ID_RE = /^[A-Za-z0-9_.-]+$/;
 const RESERVED_STEP_IDS = new Set(["prev", "__end__"]);
 
@@ -303,6 +258,15 @@ export function generateStepId(
   let idx = 1;
   while (taken.has(`${type}_${idx}`)) idx += 1;
   return `${type}_${idx}`;
+}
+
+export function createUniqueStepId(base: string, existingIds: readonly string[]): string {
+  const clean = base.replace(/[^a-zA-Z0-9_.-]+/g, "_").replace(/^_+|_+$/g, "") || "step";
+  const taken = new Set(existingIds);
+  if (!taken.has(clean)) return clean;
+  let i = 2;
+  while (taken.has(`${clean}_${i}`)) i += 1;
+  return `${clean}_${i}`;
 }
 
 function escapeRegExp(str: string): string {
@@ -350,10 +314,10 @@ function rewriteTemplateValue(value: unknown, oldId: string, newId: string): unk
  * `{{context.<oldId>...}}` / `{{loop.visits.<oldId>}}` template expressions.
  */
 export function renameStepIdAndReferences(
-  doc: EditableWorkflowDoc,
+  doc: WorkflowDocument,
   oldId: string,
   newId: string,
-): EditableWorkflowDoc {
+): WorkflowDocument {
   const validationError = validateStepId(
     newId,
     doc.steps.map((s) => s.id),
@@ -445,6 +409,74 @@ export function renameStepIdAndReferences(
     ...doc,
     steps: nextSteps,
     prompts: nextPrompts,
+  };
+}
+
+/**
+ * Strip all disallowed fields for each `StepType` matching `marklet-core`'s validation matrix,
+ * plus remove `## <step_id>` prompt sections on non-prompt steps.
+ */
+export function sanitizeDisallowedStepFields(
+  doc: WorkflowDocument,
+  targetStepId?: string,
+): WorkflowDocument {
+  const disallowedPromptIds = new Set(
+    doc.steps
+      .filter(
+        (s) =>
+          (!targetStepId || s.id === targetStepId) &&
+          s.type !== "llm" &&
+          s.type !== "end" &&
+          s.type !== "input",
+      )
+      .map((s) => s.id),
+  );
+  const cleanedPrompts: Record<string, string> = {};
+  for (const [k, v] of Object.entries(doc.prompts)) {
+    if (!disallowedPromptIds.has(k)) {
+      cleanedPrompts[k] = v;
+    }
+  }
+  const cleanedSteps = doc.steps.map((s): StepDefinition => {
+    if (targetStepId && s.id !== targetStepId) return s;
+    const isControl = s.type === "branch" || s.type === "end";
+    return {
+      ...s,
+      tool: s.type === "tool" ? s.tool : undefined,
+      workflow: s.type === "workflow" ? s.workflow : undefined,
+      actor: s.type === "workflow" ? s.actor : undefined,
+      conversation: s.type === "workflow" ? s.conversation : undefined,
+      args: s.type === "tool" || s.type === "workflow" ? s.args : undefined,
+      on: s.type === "tool" || s.type === "workflow" || s.type === "branch" ? s.on : undefined,
+      cases: s.type === "tool" || s.type === "workflow" || s.type === "branch" ? s.cases : undefined,
+      rules: s.type === "branch" ? s.rules : undefined,
+      default: s.type === "branch" ? s.default : undefined,
+      model: s.type === "llm" ? s.model : undefined,
+      temperature: s.type === "llm" ? s.temperature : undefined,
+      tools: s.type === "llm" ? s.tools : undefined,
+      workflows: s.type === "llm" ? s.workflows : undefined,
+      images: s.type === "llm" ? s.images : undefined,
+      output_schema: s.type === "llm" ? s.output_schema : undefined,
+      citations: s.type === "llm" ? s.citations : undefined,
+      form_schema: s.type === "input" ? s.form_schema : undefined,
+      foreach: isControl || s.type === "input" ? undefined : s.foreach,
+      item_var: isControl || s.type === "input" ? undefined : s.item_var,
+      concurrency: isControl || s.type === "input" ? undefined : s.concurrency,
+      checkpoint_key: isControl || s.type === "input" ? undefined : s.checkpoint_key,
+      retry: isControl || s.type === "input" ? undefined : s.retry,
+      parallel: isControl || s.type === "input" ? undefined : s.parallel,
+      timeout: isControl ? undefined : s.timeout,
+      on_error: isControl ? undefined : s.on_error,
+      append_context: isControl ? undefined : s.append_context,
+      next: isControl ? undefined : s.next,
+      terminal: isControl ? undefined : s.terminal,
+      transform: isControl ? undefined : s.transform,
+    };
+  });
+  return {
+    ...doc,
+    steps: cleanedSteps,
+    prompts: cleanedPrompts,
   };
 }
 

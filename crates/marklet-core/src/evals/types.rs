@@ -202,15 +202,7 @@ pub struct EvalFileDiagnostic {
 
 impl EvalFileDiagnostic {
     pub fn into_workflow_diagnostic(&self) -> WorkflowDiagnostic {
-        WorkflowDiagnostic {
-            line: 1,
-            column: 0,
-            end_line: 1,
-            end_column: 80,
-            severity: self.severity,
-            code: self.code.clone(),
-            message: self.message.clone(),
-        }
+        WorkflowDiagnostic::source((1, 0, 1, 80), self.severity, &self.code, &self.message)
     }
 }
 

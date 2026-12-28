@@ -12,7 +12,7 @@ import {
   type EditableWorkflowDoc,
   inputSchemaToRows,
   scanInputVariables,
-} from "../../lib/workflowSerializer";
+} from "../../lib/workflowDocument";
 import type { RunDetail } from "../../store/types";
 import {
   alpha,

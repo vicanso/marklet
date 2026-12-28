@@ -1,27 +1,63 @@
 import { L } from "../../../lib/i18n";
+import { isChatModel, isModelReady } from "../../../lib/modelReadiness";
 import { modelReadinessSuffix } from "../../../lib/workflowI18n";
 import {
+  applyBranchThen,
   collectStateKeys,
+  computeSharedBranchTailCounts,
   deriveWorkflowSlug,
   type EditableWorkflowDoc,
   extractOutputSchemaFields,
   generateStepId,
   type InputFieldSchemaRow,
-  isChatModel,
-  isModelReady,
-  renameStepIdAndReferences,
+  resolveBranchCaseTail,
   scanInputVariables,
   validateStepId,
-} from "../../../lib/workflowSerializer";
-import { createUniqueStepId } from "../../../lib/workflowTemplates";
-import { deleteStepInContext } from "../../workflow-flow/flowTree";
+} from "../../../lib/workflowDocument";
 
 export {
+  applyBranchThen,
+  computeSharedBranchTailCounts,
   deriveWorkflowSlug,
   generateStepId,
-  renameStepIdAndReferences,
+  resolveBranchCaseTail,
   validateStepId,
 };
+
+export interface CaseRow {
+  rowId: number;
+  key: string;
+  target: string;
+}
+
+let nextCaseRowId = 1;
+
+export function createCaseRowId(): number {
+  return nextCaseRowId++;
+}
+
+export function casesToRows(cases: Record<string, string> | undefined): CaseRow[] {
+  const entries = Object.entries(cases ?? {});
+  const ordered = [
+    ...entries.filter(([k]) => k !== "default"),
+    ...entries.filter(([k]) => k === "default"),
+  ];
+  return ordered.map(([key, target]) => ({
+    rowId: createCaseRowId(),
+    key,
+    target,
+  }));
+}
+
+export function rowsToCases(rows: CaseRow[], allowEmptyKey = false): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const row of rows) {
+    const k = row.key.trim();
+    if (!k && (!allowEmptyKey || !row.target.trim())) continue;
+    out[k] = row.target;
+  }
+  return out;
+}
 import type {
   ModelConfig,
   SecretInfo,
@@ -403,262 +439,6 @@ export function buildStepSummary(step: StepDefinition, doc: EditableWorkflowDoc)
   }
   if (step.output_schema) parts.push("JSON");
   return parts.join(" · ");
-}
-
-function requiredToolArgNames(tool?: UnifiedToolInfo | null): string[] {
-  const params = tool?.parameters as { required?: unknown } | undefined;
-  if (Array.isArray(params?.required)) {
-    return params.required.filter((x): x is string => typeof x === "string");
-  }
-  return [];
-}
-
-/**
- * Create a valid step definition (plus companion prompt/branch targets if needed)
- * using type-prefixed IDs (`llm_1`, `tool_1`, `workflow_1`, `branch_1`, `input_1`, `end_1`).
- */
-export function createStepDefinition(
-  kind: StepDefinition["type"],
-  existingSteps: readonly StepDefinition[],
-  opts?: {
-    tools?: UnifiedToolInfo[];
-    workflowNames?: readonly string[];
-    anchorStepIndex?: number;
-    toolName?: string;
-    title?: string;
-  },
-): {
-  steps: StepDefinition[];
-  prompts: Record<string, string>;
-  selectId: string;
-} {
-  const existingIds = existingSteps.map((s) => s.id);
-  const startScan =
-    opts?.anchorStepIndex !== undefined &&
-    opts.anchorStepIndex >= 0 &&
-    opts.anchorStepIndex < existingSteps.length
-      ? opts.anchorStepIndex
-      : existingSteps.length - 1;
-  let prevStep: StepDefinition | undefined;
-  for (let i = startScan; i >= 0; i -= 1) {
-    const candidate = existingSteps[i];
-    if (candidate && candidate.type !== "branch" && candidate.type !== "end") {
-      prevStep = candidate;
-      break;
-    }
-  }
-  const titleProp = opts?.title?.trim() ? { title: opts.title.trim() } : {};
-
-  if (kind === "workflow") {
-    const id = generateStepId("workflow", existingIds);
-    const defaultTarget = opts?.workflowNames?.[0] ?? "sub_workflow";
-    const args: Record<string, unknown> = prevStep
-      ? { upstream: `{{steps.${prevStep.id}.output}}`, question: "{{input.question?}}" }
-      : { question: "{{input.question?}}" };
-    return {
-      steps: [{ id, ...titleProp, type: "workflow", workflow: defaultTarget, args }],
-      prompts: {},
-      selectId: id,
-    };
-  }
-
-  if (kind === "llm") {
-    const id = generateStepId("llm", existingIds);
-    const prompt = prevStep
-      ? `请结合上一步结果生成回复：\n- 上一步输出：{{steps.${prevStep.id}.output}}`
-      : "请结合用户输入提供简洁清晰的回复：\n- 用户问题：{{input.question?}}";
-    return {
-      steps: [{ id, ...titleProp, type: "llm", terminal: existingSteps.length === 0 }],
-      prompts: { [id]: prompt },
-      selectId: id,
-    };
-  }
-
-  if (kind === "tool") {
-    const tools = opts?.tools ?? [];
-    const isBuiltin = (src: UnifiedToolInfo["source"]) => src === "builtin";
-    const isConnection = (src: UnifiedToolInfo["source"]) =>
-      typeof src === "object" && src !== null && "connection" in src;
-    const chosenTool = opts?.toolName
-      ? tools.find((t) => t.name === opts.toolName)
-      : (tools.find((t) => !isBuiltin(t.source) && !isConnection(t.source)) ??
-          tools.find((t) => !isBuiltin(t.source)) ??
-          tools[0]);
-    const id = generateStepId("tool", existingIds);
-    const args: Record<string, unknown> = {};
-    for (const reqKey of requiredToolArgNames(chosenTool)) {
-      args[reqKey] = `{{input.${reqKey}}}`;
-    }
-    return {
-      steps: [
-        {
-          id,
-          ...titleProp,
-          type: "tool",
-          tool: opts?.toolName ?? chosenTool?.name ?? "",
-          args,
-        },
-      ],
-      prompts: {},
-      selectId: id,
-    };
-  }
-
-  if (kind === "input") {
-    const id = generateStepId("input", existingIds);
-    return {
-      steps: [
-        {
-          id,
-          ...titleProp,
-          type: "input",
-          form_schema: {
-            type: "object",
-            properties: {
-              confirm: { type: "string", title: "Decision" },
-            },
-            required: ["confirm"],
-          },
-        },
-      ],
-      prompts: { [id]: "Please provide input before continuing." },
-      selectId: id,
-    };
-  }
-
-  if (kind === "end") {
-    const id = generateStepId("end", existingIds);
-    return {
-      steps: [{ id, ...titleProp, type: "end" }],
-      prompts: { [id]: "当前无需继续处理，流程结束。" },
-      selectId: id,
-    };
-  }
-
-  const branchId = generateStepId("branch", existingIds);
-  const taken = [...existingIds, branchId];
-  const targetA = generateStepId("llm", taken);
-  taken.push(targetA);
-  const existingTerminal = existingSteps.find((s) => s.terminal);
-  const onExpr = prevStep ? `{{steps.${prevStep.id}.output}}` : "{{input.route}}";
-
-  if (existingTerminal) {
-    return {
-      steps: [
-        {
-          id: branchId,
-          ...titleProp,
-          type: "branch",
-          on: onExpr,
-          cases: {
-            option_a: targetA,
-            default: existingTerminal.id,
-          },
-        },
-        {
-          id: targetA,
-          type: "llm",
-          terminal: true,
-        },
-      ],
-      prompts: {
-        [targetA]: prevStep
-          ? `处理匹配 option_a 的分支：\n- 上游输出：{{steps.${prevStep.id}.output}}`
-          : "处理匹配 option_a 的分支：\n- 用户输入：{{input.question?}}",
-      },
-      selectId: branchId,
-    };
-  }
-
-  const targetDefault = generateStepId("llm", taken);
-  return {
-    steps: [
-      {
-        id: branchId,
-        ...titleProp,
-        type: "branch",
-        on: onExpr,
-        cases: {
-          option_a: targetA,
-          default: targetDefault,
-        },
-      },
-      {
-        id: targetA,
-        type: "llm",
-        terminal: true,
-      },
-      {
-        id: targetDefault,
-        type: "llm",
-        terminal: true,
-      },
-    ],
-    prompts: {
-      [targetA]: prevStep
-        ? `处理匹配 option_a 的分支：\n- 上游输出：{{steps.${prevStep.id}.output}}`
-        : "处理匹配 option_a 的分支：\n- 用户输入：{{input.question?}}",
-      [targetDefault]: prevStep
-        ? `处理默认分支：\n- 上游输出：{{steps.${prevStep.id}.output}}`
-        : "处理默认分支：\n- 用户输入：{{input.question?}}",
-    },
-    selectId: branchId,
-  };
-}
-
-export function renameStepInDoc(
-  doc: EditableWorkflowDoc,
-  oldId: string,
-  nextId: string,
-): EditableWorkflowDoc {
-  return renameStepIdAndReferences(doc, oldId, nextId);
-}
-
-export function moveStepInDoc(
-  doc: EditableWorkflowDoc,
-  index: number,
-  delta: -1 | 1,
-): EditableWorkflowDoc | null {
-  const target = index + delta;
-  if (target < 0 || target >= doc.steps.length) return null;
-  const nextSteps = [...doc.steps];
-  const [moved] = nextSteps.splice(index, 1);
-  nextSteps.splice(target, 0, moved);
-  return { ...doc, steps: nextSteps };
-}
-
-export function duplicateStepInDoc(
-  doc: EditableWorkflowDoc,
-  index: number,
-): { nextDoc: EditableWorkflowDoc; newId: string } | null {
-  const source = doc.steps[index];
-  if (!source) return null;
-  const newId = createUniqueStepId(
-    `${source.id}_copy`,
-    doc.steps.map((s) => s.id),
-  );
-  const cloned: StepDefinition = JSON.parse(JSON.stringify(source)) as StepDefinition;
-  cloned.id = newId;
-  const nextSteps = [...doc.steps];
-  nextSteps.splice(index + 1, 0, cloned);
-  const nextPrompts = { ...doc.prompts };
-  if (
-    source.type === "llm" ||
-    source.type === "end" ||
-    (source.type === "input" && source.id in doc.prompts)
-  ) {
-    nextPrompts[newId] = doc.prompts[source.id] ?? "";
-  }
-  return { nextDoc: { ...doc, steps: nextSteps, prompts: nextPrompts }, newId };
-}
-
-export function deleteStepFromDoc(
-  doc: EditableWorkflowDoc,
-  index: number,
-): { nextDoc: EditableWorkflowDoc; removedId: string; fallbackId: string | null } | null {
-  const removed = doc.steps[index];
-  if (!removed) return null;
-  return deleteStepInContext(doc, removed.id);
 }
 
 /** Count non-default fields belonging to the Workflow Settings `AdvancedSection`. */

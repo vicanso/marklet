@@ -1,14 +1,6 @@
 import { computed, Scroll, signal, Text, View } from "nsh";
 import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { TokenBudgetBadge } from "../../components/TokenBudgetView";
-import {
-  cleanDisallowedFieldsInDoc,
-  type DiagnosticNodeTarget,
-  type DiagnosticQuickFix,
-  hasNonVisualizableDiagnostics,
-  resolveDiagnosticInfo,
-  type ResolvedDiagnosticInfo,
-} from "../../components/workflow-builder/inspector/inlineDiagnostics";
 import type { ConfigureTarget } from "../../components/workflow-builder/inspector/WorkflowConfigurePanel";
 import { WorkflowTestsWorkbench } from "../../components/workflow-builder/inspector/WorkflowTestsWorkbench";
 import { WorkflowVisualBuilder } from "../../components/WorkflowVisualBuilder";
@@ -21,14 +13,14 @@ import {
 } from "../../lib/desktopFiles";
 import { L } from "../../lib/i18n";
 import { getEditorFontSize } from "../../lib/preferences";
-import { parsedToEditableDoc, serializeWorkflowMarkdown } from "../../lib/workflowSerializer";
 import {
-  buildBranchSnippet,
-  buildLlmStepSnippet,
-  buildLoopEvaluateSnippet,
-  buildToolStepLines,
-  insertStepIntoWorkflowMarkdown,
-} from "../../lib/workflowTemplates";
+  type DiagnosticQuickFix,
+  editWorkflow,
+  type IndexedDiagnostic,
+  indexWorkflowDiagnostics,
+  type StepInsertSpec,
+  type WorkflowCommand,
+} from "../../lib/workflowDocument";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { RunDetail, StepDefinition } from "../../store/types";
 import {
@@ -118,28 +110,13 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
   const allDiagnostics = () => store.workflows.selectedWorkflow()?.diagnostics ?? [];
   const parsedWorkflow = () => store.workflows.selectedWorkflow()?.parsed ?? null;
 
-  const resolvedDiagnostics = computed<ResolvedDiagnosticInfo[]>(() =>
-    allDiagnostics().map((d) => resolveDiagnosticInfo(d, parsedWorkflow())),
+  const diagIndex = computed(() =>
+    indexWorkflowDiagnostics(allDiagnostics(), parsedWorkflow()),
   );
-
-  const editorDiagnostics = computed<EditorDiagnostic[]>(() =>
-    allDiagnostics().map((d) => ({
-      range: {
-        start: { line: d.line, column: d.column },
-        end: { line: d.end_line, column: Math.max(d.end_column, d.column + 1) },
-      },
-      severity: d.severity,
-      message: `[${d.code}] ${d.message}`,
-      code: d.code,
-    })),
-  );
-
-  const errorCount = computed(() =>
-    allDiagnostics().filter((d) => d.severity === "error").length,
-  );
-  const nonVisualizable = computed(() =>
-    hasNonVisualizableDiagnostics(allDiagnostics(), parsedWorkflow()),
-  );
+  const resolvedDiagnostics = () => diagIndex().all;
+  const editorDiagnostics = () => diagIndex().editorMarkers;
+  const errorCount = () => diagIndex().errorCount;
+  const nonVisualizable = () => diagIndex().hasSourceOnly;
 
   const currentWfCanonicalName = () =>
     store.workflows.selectedWorkflow()?.parsed?.name || store.workflows.selectedWorkflowName() || "";
@@ -201,11 +178,11 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
     return suite?.cases.length ?? 0;
   });
 
-  const locateDiagnosticTarget = (info: ResolvedDiagnosticInfo) => {
+  const locateDiagnosticTarget = (info: IndexedDiagnostic) => {
     problemsOpen.set(false);
     props.onChangeTopTab("flow");
 
-    if (info.nonVisualizable || info.target.kind === "source") {
+    if (info.nonVisualizable || info.target.kind === "source" || !info.configureTarget) {
       props.onChangeViewMode("editor");
       return;
     }
@@ -214,10 +191,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
       props.onChangeViewMode("visual");
     }
 
-    const nextTarget: ConfigureTarget =
-      info.target.kind === "step"
-        ? { kind: "step", stepId: info.target.stepId }
-        : { kind: info.target.kind };
+    const nextTarget: ConfigureTarget = info.configureTarget;
 
     props.onSelectTarget(nextTarget);
     props.onChangePanelMode("configure");
@@ -225,6 +199,35 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
       target: nextTarget,
       seq: (focusTargetRequest()?.seq ?? 0) + 1,
     });
+  };
+
+  const applyDraftCommand = async (cmd: WorkflowCommand) => {
+    const currentDraft = store.workflows.draft();
+    let res = editWorkflow(
+      { kind: "draft", rawMarkdown: currentDraft, parsed: parsedWorkflow() },
+      cmd,
+    );
+    if (!res.ok) {
+      const validated = await store.workflows
+        .validateDraft(currentDraft, store.workflows.selectedWorkflowName() ?? undefined)
+        .catch(() => null);
+      res = editWorkflow(
+        { kind: "draft", rawMarkdown: currentDraft, parsed: validated?.parsed ?? null },
+        cmd,
+      );
+    }
+    if (!res.ok) {
+      pushToast({
+        title: L(
+          "Fix YAML syntax errors before applying structured edits",
+          "请先修复 YAML 语法错误后再执行结构化编辑",
+        ),
+        description: res.error,
+        tone: "warning",
+      });
+      return;
+    }
+    props.onApplySnippet(res.markdown);
   };
 
   const handleReconnectMcp = async (serverName: string) => {
@@ -261,10 +264,17 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
       return;
     }
     if (fix.kind === "remove_disallowed_fields") {
-      const parsed = parsedWorkflow();
-      if (!parsed) return;
-      const doc = parsedToEditableDoc(parsed, store.workflows.draft());
-      props.onApplySnippet(serializeWorkflowMarkdown(cleanDisallowedFieldsInDoc(doc, fix.targetStepId)));
+      void applyDraftCommand({
+        kind: "apply_quick_fix",
+        fix: { kind: "remove_disallowed_fields", targetStepId: fix.targetStepId },
+      });
+      return;
+    }
+    if (fix.kind === "set_terminal") {
+      void applyDraftCommand({
+        kind: "apply_quick_fix",
+        fix: { kind: "set_terminal", targetStepId: fix.targetStepId },
+      });
     }
   };
 
@@ -278,8 +288,13 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
     return { step: parsed.steps[idx], stepIndex: idx };
   };
 
-  const problemTargetId = (t: DiagnosticNodeTarget): string =>
-    t.kind === "step" ? t.stepId : t.kind;
+  const applyInsertSpec = (spec: StepInsertSpec) => {
+    void applyDraftCommand({
+      kind: "insert_step",
+      spec,
+      catalog: { tools: store.catalog.tools() },
+    });
+  };
 
   const openWorkflowConfigureFromDebug = () => {
     props.onClearDebugStepInspect();
@@ -429,7 +444,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                         const isErr = () => item().diag.severity === "error";
                         return (
                           <ActionSurface
-                            testID={`wf-problem-item-${problemTargetId(item().target)}`}
+                            testID={`wf-problem-item-${item().problemTargetId}`}
                             accessibilityLabel={item().diag.message}
                             hoverStyle={{ backgroundColor: alpha(colors.text, 0.05) }}
                             onPress={() => locateDiagnosticTarget(item())}
@@ -546,50 +561,17 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                 <MenuRow
                   icon="bot"
                   label={L("Insert LLM step", "插入 LLM 推理步骤")}
-                  onSelect={() => {
-                    const snip = buildLlmStepSnippet(
-                      (store.workflows.selectedWorkflow()?.parsed?.steps ?? []).map((s) => s.id),
-                    );
-                    props.onApplySnippet(
-                      insertStepIntoWorkflowMarkdown(
-                        store.workflows.draft(),
-                        snip.stepLines,
-                        snip.promptSection,
-                      ),
-                    );
-                  }}
+                  onSelect={() => applyInsertSpec({ kind: "llm" })}
                 />
                 <MenuRow
                   icon="branch"
                   label={L("Insert branch step", "插入条件分支 (branch)")}
-                  onSelect={() => {
-                    const snip = buildBranchSnippet(
-                      (store.workflows.selectedWorkflow()?.parsed?.steps ?? []).map((s) => s.id),
-                    );
-                    props.onApplySnippet(
-                      insertStepIntoWorkflowMarkdown(
-                        store.workflows.draft(),
-                        snip.stepLines,
-                        snip.promptSection,
-                      ),
-                    );
-                  }}
+                  onSelect={() => applyInsertSpec({ kind: "branch" })}
                 />
                 <MenuRow
                   icon="refresh"
                   label={L("Insert loop evaluate (+context)", "插入循环评估 (+上下文)")}
-                  onSelect={() => {
-                    const snip = buildLoopEvaluateSnippet(
-                      (store.workflows.selectedWorkflow()?.parsed?.steps ?? []).map((s) => s.id),
-                    );
-                    props.onApplySnippet(
-                      insertStepIntoWorkflowMarkdown(
-                        store.workflows.draft(),
-                        snip.stepLines,
-                        snip.promptSection,
-                      ),
-                    );
-                  }}
+                  onSelect={() => applyInsertSpec({ kind: "loop_evaluate" })}
                 />
                 <If when={store.catalog.tools().length > 0}>
                   <MenuSep />
@@ -602,17 +584,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                             ? `${tool().display_name} (${tool().name})`
                             : tool().name
                         }
-                        onSelect={() =>
-                          props.onApplySnippet(
-                            insertStepIntoWorkflowMarkdown(
-                              store.workflows.draft(),
-                              buildToolStepLines(
-                                tool(),
-                                (store.workflows.selectedWorkflow()?.parsed?.steps ?? []).map((s) => s.id),
-                              ),
-                            ),
-                          )
-                        }
+                        onSelect={() => applyInsertSpec({ kind: "tool", toolName: tool().name })}
                       />
                     )}
                   </Each>

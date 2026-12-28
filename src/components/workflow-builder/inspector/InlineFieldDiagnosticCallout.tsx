@@ -1,6 +1,6 @@
 import { Text, View } from "nsh";
 import { alpha, Button, colors, Icon, tints } from "../../../ui";
-import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inlineDiagnostics";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "../../../lib/workflowDocument";
 
 export interface InlineFieldDiagnosticCalloutProps {
   summary?: FieldDiagnosticSummary;

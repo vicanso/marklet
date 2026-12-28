@@ -1,6 +1,6 @@
 import { reduceMotion, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import type { InputFieldSchemaRow } from "../../lib/workflowSerializer";
+import type { InputFieldSchemaRow } from "../../lib/workflowDocument";
 import {
   alpha,
   Badge,
@@ -21,7 +21,7 @@ import {
   Switch,
 } from "../../ui";
 import { INPUT_TYPE_OPTIONS } from "./helpers";
-import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inspector/inlineDiagnostics";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "../../lib/workflowDocument";
 import { InlineFieldDiagnosticCallout } from "./inspector/InlineFieldDiagnosticCallout";
 
 export interface WorkflowInputSchemaCardProps {

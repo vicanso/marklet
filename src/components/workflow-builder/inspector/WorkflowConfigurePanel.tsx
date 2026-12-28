@@ -1,10 +1,15 @@
 import { Scroll, Text, View } from "nsh";
 import { L } from "../../../lib/i18n";
+import {
+  type DiagnosticQuickFix,
+  type EditableWorkflowDoc,
+  indexWorkflowDiagnostics,
+  type InputFieldSchemaRow,
+  type WorkflowDiagnosticIndex,
+} from "../../../lib/workflowDocument";
 import { stepTypeLabel } from "../../../lib/workflowI18n";
-import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../../lib/workflowSerializer";
 import type {
   ModelConfig,
-  ParsedWorkflow,
   SecretInfo,
   StepDefinition,
   TokenBudgetStatus,
@@ -20,11 +25,6 @@ import { WorkflowInputSchemaCard } from "../WorkflowInputSchemaCard";
 import { WorkflowSettingsCard } from "../WorkflowSettingsCard";
 import { WorkflowStepInspector } from "../WorkflowStepInspector";
 import { WorkflowTriggersSection } from "../WorkflowTriggersSection";
-import {
-  collectNodeFieldDiagnostics,
-  collectStepFieldDiagnostics,
-  type DiagnosticQuickFix,
-} from "./inlineDiagnostics";
 import { InlineFieldDiagnosticCallout } from "./InlineFieldDiagnosticCallout";
 
 export type ConfigureTarget =
@@ -36,7 +36,7 @@ export type ConfigureTarget =
 export interface WorkflowConfigurePanelProps {
   target: ConfigureTarget;
   doc: EditableWorkflowDoc;
-  parsed?: ParsedWorkflow | null;
+  diagIndex?: WorkflowDiagnosticIndex | null;
   diagnostics?: WorkflowDiagnostic[];
   hydrateVersion: number;
   focusSeq?: number;
@@ -80,13 +80,14 @@ export function WorkflowConfigurePanel(props: WorkflowConfigurePanelProps) {
     return props.target.kind;
   };
 
-  const startDiags = () => collectNodeFieldDiagnostics(props.diagnostics, "start", props.parsed);
-  const outputDiags = () => collectNodeFieldDiagnostics(props.diagnostics, "output", props.parsed);
-  const workflowDiags = () =>
-    collectNodeFieldDiagnostics(props.diagnostics, "workflow", props.parsed);
+  const resolvedDiagIndex = () =>
+    props.diagIndex ?? indexWorkflowDiagnostics(props.diagnostics, props.doc);
+  const startDiags = () => resolvedDiagIndex().fieldsFor({ kind: "start" });
+  const outputDiags = () => resolvedDiagIndex().fieldsFor({ kind: "output" });
+  const workflowDiags = () => resolvedDiagIndex().fieldsFor({ kind: "workflow" });
   const stepDiags = () => {
     const st = matchedStep();
-    return st ? collectStepFieldDiagnostics(props.diagnostics, st.id, props.parsed) : {};
+    return st ? resolvedDiagIndex().fieldsFor({ kind: "step", stepId: st.id }) : {};
   };
 
   return (

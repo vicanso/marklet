@@ -1,6 +1,6 @@
 import { signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
+import type { EditableWorkflowDoc } from "../../lib/workflowDocument";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { ConnectionConfig } from "../../store/types";
 import {

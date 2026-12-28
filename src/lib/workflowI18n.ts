@@ -2,7 +2,7 @@ import type { TokenBudgetStatus } from "../store/types";
 import { currentLang, L } from "./i18n";
 import { formatScheduleExpression, formatScheduleRuleLabel } from "./scheduleFormat";
 import { formatUpcoming } from "./time";
-import { isMultiRuleSchedule, type WorkflowScheduleModel } from "./workflowSerializer";
+import { isMultiRuleSchedule, type WorkflowScheduleModel } from "./workflowDocument";
 
 export { formatScheduleExpression, formatScheduleRuleLabel };
 

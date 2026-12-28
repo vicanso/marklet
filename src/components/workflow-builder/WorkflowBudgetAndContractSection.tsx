@@ -1,6 +1,6 @@
 import { computed, linkedSignal, Text, untracked, View } from "nsh";
 import { L } from "../../lib/i18n";
-import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
+import type { EditableWorkflowDoc } from "../../lib/workflowDocument";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { TokenBudgetStatus, WorkflowTokenBudget } from "../../store/types";
 import {
@@ -24,7 +24,7 @@ import {
   formatTokenBudgetLabel,
   TOKEN_WINDOW_PRESETS,
 } from "./helpers";
-import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inspector/inlineDiagnostics";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "../../lib/workflowDocument";
 import { InlineFieldDiagnosticCallout } from "./inspector/InlineFieldDiagnosticCallout";
 
 export interface WorkflowOutputSchemaSectionProps {

@@ -1,7 +1,7 @@
 import { platform, reduceMotion, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
+import { createSteps, type EditableWorkflowDoc } from "../../lib/workflowDocument";
 import { stepTypeLabel } from "../../lib/workflowI18n";
-import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
 import type { StepDefinition, UnifiedToolInfo, WorkflowSummary } from "../../store/types";
 import {
   ActionSurface,
@@ -26,12 +26,10 @@ import {
 } from "../../ui";
 import {
   connectionNameOfTool,
-  createStepDefinition,
   isBuiltinTool,
   isCustomWorkspaceTool,
   mcpServerOfTool,
 } from "../workflow-builder/helpers";
-import { createLoopEvaluatePattern } from "./flowGeometry";
 import {
   type CreatedStepsPayload,
   isWorkflowStepDragPayload,
@@ -131,31 +129,41 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
   };
 
   const pickKind = (kind: StepDefinition["type"]) => {
-    const created = createStepDefinition(kind, props.doc.steps, {
-      tools: props.tools,
-      workflowNames: workflowNames(),
-      anchorStepIndex: anchorStepIndex(),
-    });
+    const created = createSteps(
+      props.doc.steps,
+      { kind, anchorStepIndex: anchorStepIndex() },
+      { tools: props.tools, workflowNames: workflowNames() },
+    );
     commitCreated(created);
   };
 
   const pickSpecificTool = (tool: UnifiedToolInfo) => {
-    const created = createStepDefinition("tool", props.doc.steps, {
-      tools: props.tools,
-      workflowNames: workflowNames(),
-      anchorStepIndex: anchorStepIndex(),
-      toolName: tool.name,
-      title: tool.display_name?.trim() || undefined,
-    });
+    const created = createSteps(
+      props.doc.steps,
+      {
+        kind: "tool",
+        toolName: tool.name,
+        title: tool.display_name?.trim() || undefined,
+        anchorStepIndex: anchorStepIndex(),
+      },
+      { tools: props.tools, workflowNames: workflowNames() },
+    );
     commitCreated(created);
   };
 
   const pickLoopEvaluate = () => {
-    const created = createLoopEvaluatePattern(props.doc.steps, props.insertIndex, {
-      evalTitle: L("Evaluate progress", "评估当前进展"),
-      branchTitle: L("Check if conclusive", "判断是否已有结论"),
-      summaryTitle: L("Summarize conclusion", "汇总最终结论"),
-    });
+    const created = createSteps(
+      props.doc.steps,
+      {
+        kind: "loop_evaluate",
+        insertIndex: props.insertIndex,
+        labels: {
+          evalTitle: L("Evaluate progress", "评估当前进展"),
+          branchTitle: L("Check if conclusive", "判断是否已有结论"),
+          summaryTitle: L("Summarize conclusion", "汇总最终结论"),
+        },
+      },
+    );
     commitCreated(created);
   };
 

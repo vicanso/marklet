@@ -70,7 +70,7 @@ export function isMultiRuleSchedule(model: WorkflowScheduleModel | null | undefi
   return false;
 }
 
-/** Hydrate a string or structured schedule (`WorkflowSchedule` / `ScheduledJobConfig.schedule`) into `WorkflowScheduleModel`. */
+/** Hydrate a string or structured schedule (`WorkflowSchedule`) into `WorkflowScheduleModel`. */
 export function scheduleApiToModel(raw: unknown, enabledFallback = true): WorkflowScheduleModel {
   if (typeof raw === "string") {
     const expr = raw.trim() || "every 5m";
@@ -175,7 +175,7 @@ export function scheduleApiToModel(raw: unknown, enabledFallback = true): Workfl
 
 /**
  * Convert `WorkflowScheduleModel` into canonical `WorkflowScheduleInput` JSON
- * accepted by `POST /api/v1/schedules/preview` and `ScheduledJobConfig.schedule`.
+ * accepted by `POST /api/v1/schedules/preview`.
  */
 export function scheduleModelToApiSpec(
   model: WorkflowScheduleModel,

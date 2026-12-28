@@ -127,7 +127,7 @@ function WildcardToolGroupCard(props: {
   );
 }
 
-import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inlineDiagnostics";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "../../../lib/workflowDocument";
 import { InlineFieldDiagnosticCallout } from "./InlineFieldDiagnosticCallout";
 
 export function LlmAllowedToolsPicker(props: {

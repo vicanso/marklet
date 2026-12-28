@@ -6,7 +6,7 @@ import {
 import { MarkletNative } from "marklet-native";
 import { isSideEffectTool, supportsSideEffectToggle } from "./src/pages/tools/toolRegistryUtils";
 import { countWorkflowAdvancedConfig } from "./src/components/workflow-builder/helpers";
-import { collectNodeFieldDiagnostics, collectStepFieldDiagnostics } from "./src/components/workflow-builder/inspector/inlineDiagnostics";
+import { createWorkflow, indexWorkflowDiagnostics } from "./src/lib/workflowDocument";
 import {
   getRecentRunsLimit,
   getShowTestRunnerByDefault,
@@ -22,7 +22,6 @@ import {
   spring,
 } from "./src/ui";
 import { resolveTsCompletions } from "./src/ui/tsCompletions";
-import { parsedToEditableDoc, serializeWorkflowMarkdown } from "./src/lib/workflowSerializer";
 import type {
   ApprovalRequestRecord,
   CandidateDetail,
@@ -7139,35 +7138,37 @@ test("ADR-0018/0019 Published Workflow contract, serializer round-trip, UI toggl
     raw_markdown: "",
     frontmatter_end_line: 10,
   };
-  const baseDoc = parsedToEditableDoc(parsedPub);
+  const { doc: baseDoc, markdown: pubMd } = createWorkflow({ kind: "parsed", parsed: parsedPub });
   expect(baseDoc.published).toBe(true);
   expect(countWorkflowAdvancedConfig(baseDoc)).toBeGreaterThanOrEqual(2);
-  const pubMd = serializeWorkflowMarkdown(baseDoc);
   expect(pubMd).toContain("published: true");
 
-  const privateDoc = parsedToEditableDoc({
-    name: "priv_demo",
-    description: "Internal",
-    model: "",
-    published: false,
-    max_depth: 3,
-    max_context_chars: undefined,
-    max_tool_steps: 5,
-    max_workflow_steps: 50,
-    timeout: null,
-    allowed_actors: [],
-    triggers: [],
-    token_budget: null,
-    conversation: null,
-    schedule: null,
-    input_schema: null,
-    output_schema: null,
-    steps: [{ id: "done", type: "end" }],
-    raw_markdown: "",
-    frontmatter_end_line: 6,
+  const { doc: privateDoc, markdown: privateMd } = createWorkflow({
+    kind: "parsed",
+    parsed: {
+      name: "priv_demo",
+      description: "Internal",
+      model: "",
+      published: false,
+      max_depth: 3,
+      max_context_chars: undefined,
+      max_tool_steps: 5,
+      max_workflow_steps: 50,
+      timeout: null,
+      allowed_actors: [],
+      triggers: [],
+      token_budget: null,
+      conversation: null,
+      schedule: null,
+      input_schema: null,
+      output_schema: null,
+      steps: [{ id: "done", type: "end" }],
+      raw_markdown: "",
+      frontmatter_end_line: 6,
+    },
   });
   expect(privateDoc.published).toBeUndefined();
-  expect(serializeWorkflowMarkdown(privateDoc)).not.toContain("published:");
+  expect(privateMd).not.toContain("published:");
 
   // 2. Diagnostic mapping for Published contract & unapproved host side-effect
   const pubDiags = [
@@ -7179,6 +7180,8 @@ test("ADR-0018/0019 Published Workflow contract, serializer round-trip, UI toggl
       severity: "error" as const,
       code: "PUBLISHED_WORKFLOW_MISSING_CONTRACT",
       message: "Published workflow `pub_contract_demo` must declare output_schema",
+      target: { kind: "workflow" as const },
+      field: "published",
     },
     {
       line: 2,
@@ -7188,6 +7191,8 @@ test("ADR-0018/0019 Published Workflow contract, serializer round-trip, UI toggl
       severity: "error" as const,
       code: "PUBLISHED_WORKFLOW_MISSING_ACTORS",
       message: "Published workflow `pub_contract_demo` must declare non-empty `allowed_actors`",
+      target: { kind: "workflow" as const },
+      field: "published",
     },
     {
       line: 12,
@@ -7197,14 +7202,17 @@ test("ADR-0018/0019 Published Workflow contract, serializer round-trip, UI toggl
       severity: "warning" as const,
       code: "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT",
       message: "Published workflow `pub_contract_demo` step `code` can reach unapproved side-effecting host tool `unattended_coder`",
+      target: { kind: "step" as const, step_id: "code" },
+      field: "tool",
     },
   ];
   const parsedWithCodeStep: import("./src/store/types").ParsedWorkflow = {
     ...parsedPub,
     steps: [{ id: "code", type: "tool", tool: "unattended_coder" }],
   };
-  const wfFields = collectNodeFieldDiagnostics(pubDiags, "workflow", parsedWithCodeStep);
-  const codeFields = collectStepFieldDiagnostics(pubDiags, "code", parsedWithCodeStep);
+  const pubIndex = indexWorkflowDiagnostics(pubDiags, parsedWithCodeStep);
+  const wfFields = pubIndex.fieldsFor({ kind: "workflow" });
+  const codeFields = pubIndex.fieldsFor({ kind: "step", stepId: "code" });
   expect(wfFields.published?.severity).toBe("error");
   expect(wfFields.published?.messages.length).toBe(2);
   expect(codeFields.tool?.severity).toBe("warning");
@@ -7218,6 +7226,72 @@ test("ADR-0018/0019 Published Workflow contract, serializer round-trip, UI toggl
   const wfName = "adr18_pub_ui_wf";
   try {
     await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+
+    // Contract check: every built-in template in workflowDocument parses & validates with 0 errors in marklet-core
+    for (const tpl of [
+      "simple",
+      "tool_pipeline",
+      "investigate",
+      "decision_loop",
+      "composable_loop_router",
+      "data_qa_assistant",
+      "scheduled_script",
+      "event_trigger",
+      "blank",
+    ] as const) {
+      const { markdown } = createWorkflow({
+        kind: "template",
+        name: `tpl_valid_${tpl}`,
+        title: `Template ${tpl}`,
+        template: tpl,
+        defaultModel: "mock-smart",
+        firstTool: {
+          name: "query_order_db",
+          source: "builtin",
+          description: "Query order",
+          require_approval: false,
+          side_effect: false,
+          timeout_ms: 5000,
+          max_output_chars: 4000,
+          parameters: {
+            type: "object",
+            properties: { order_id: { type: "string" } },
+            required: ["order_id"],
+          },
+        },
+        dataQa: { sqlSelections: [], knowledgeConnections: [], actorGroups: [] },
+        schedule: { expression: "every 5m", toolName: "query_order_db" },
+        trigger: { preset: "webhook" },
+      });
+      const valRes = JSON.parse(
+        await MarkletNative.request(
+          "POST",
+          "/api/v1/workspaces/starter/workflows/validate",
+          JSON.stringify({ content: markdown, name: `tpl_valid_${tpl}` }),
+        ),
+      ) as {
+        workflow: {
+          parsed: unknown | null;
+          diagnostics?: Array<{
+            severity: string;
+            code: string;
+            message: string;
+            target?: { kind: string };
+            field?: string | null;
+          }>;
+        };
+      };
+      expect(valRes.workflow.parsed).not.toBeNull();
+      const errs = (valRes.workflow.diagnostics ?? []).filter((d) => d.severity === "error");
+      if (tpl === "blank") {
+        expect(errs.map((e) => e.code)).toEqual(["EMPTY_STEPS"]);
+        expect(errs[0]?.target).toEqual({ kind: "workflow" });
+        expect(errs[0]?.field).toBe("steps");
+      } else {
+        expect(errs).toEqual([]);
+      }
+    }
+
     await app.press("id:nav-workflows");
     await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
     await app.press("id:new-workflow-btn");

@@ -4,36 +4,31 @@ use crate::config::actors::{parse_allowed_actor_entry, AllowedActorPattern};
 use crate::config::connections::ConnectionKind;
 use crate::config::template::has_partial_syntax;
 
-use super::types::{
-    compile_trigger_glob, DiagnosticSeverity, ParsedWorkflow, StepType, WorkflowDiagnostic,
-};
-use super::validate_core::{diag, WorkflowValidationOptions};
+use super::diag_sink::WorkflowDiagSink;
+use super::types::{compile_trigger_glob, ParsedWorkflow, StepType};
+use super::validate_core::WorkflowValidationOptions;
 
 pub(super) fn validate_allowed_actors(
     wf: &ParsedWorkflow,
     opts: &WorkflowValidationOptions<'_>,
-    diags: &mut Vec<WorkflowDiagnostic>,
+    sink: &mut WorkflowDiagSink<'_>,
 ) {
     for raw_entry in &wf.allowed_actors {
         match parse_allowed_actor_entry(raw_entry) {
-            Err(reason) => diags.push(diag(
-                2,
-                DiagnosticSeverity::Error,
-                "INVALID_ALLOWED_ACTORS",
-                reason,
-            )),
+            Err(reason) => {
+                sink.start_err("allowed_actors", "INVALID_ALLOWED_ACTORS", reason);
+            }
             Ok(AllowedActorPattern::Group(group_name)) => {
                 if let Some(actors) = opts.actors
                     && !actors.groups.contains_key(group_name)
                 {
-                    diags.push(diag(
-                        2,
-                        DiagnosticSeverity::Error,
+                    sink.start_err(
+                        "allowed_actors",
                         "UNKNOWN_ACTOR_GROUP",
                         format!(
                             "allowed_actors references undefined group '{group_name}' (not defined in config/actors.yaml)"
                         ),
-                    ));
+                    );
                 }
             }
             Ok(_) => {}
@@ -41,12 +36,11 @@ pub(super) fn validate_allowed_actors(
     }
 
     if wf.allowed_actors.is_empty() && workflow_references_adhoc_query(wf, opts) {
-        diags.push(diag(
-            2,
-            DiagnosticSeverity::Error,
+        sink.start_err(
+            "allowed_actors",
             "ADHOC_SQL_REQUIRES_ALLOWED_ACTORS",
             "Workflow references ad-hoc SQL `<conn>.query` and must declare non-empty `allowed_actors`",
-        ));
+        );
     }
 }
 
@@ -113,14 +107,15 @@ fn workflow_references_adhoc_query(wf: &ParsedWorkflow, opts: &WorkflowValidatio
     false
 }
 
-pub(super) fn validate_triggers(wf: &ParsedWorkflow, diags: &mut Vec<WorkflowDiagnostic>) {
+pub(super) fn validate_triggers(wf: &ParsedWorkflow, sink: &mut WorkflowDiagSink<'_>) {
     if wf.schedule_has_conversation {
-        diags.push(diag(
-            2,
-            DiagnosticSeverity::Error,
+        let sched_line = sink.frontmatter_line("schedule");
+        sink.start_err(
+            "triggers",
             "CONVERSATION_KEY_ON_UNSUPPORTED_TRIGGER",
             "`conversation` key mapping is only supported on `webhook` triggers and `workflow` steps",
-        ));
+        )
+        .at_line(sched_line);
     }
     if wf.triggers.is_empty() {
         return;
@@ -129,22 +124,20 @@ pub(super) fn validate_triggers(wf: &ParsedWorkflow, diags: &mut Vec<WorkflowDia
     for trig in &wf.triggers {
         let tid = trig.effective_id().to_string();
         if !seen_trigger_ids.insert(tid.clone()) {
-            diags.push(diag(
-                3,
-                DiagnosticSeverity::Error,
+            sink.start_err(
+                "triggers",
                 "DUPLICATE_TRIGGER_ID",
                 format!("Duplicate trigger id `{tid}`"),
-            ));
+            );
         }
         for v in trig.input.values() {
             let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
             if has_partial_syntax(&s) {
-                diags.push(diag(
-                    3,
-                    DiagnosticSeverity::Error,
+                sink.start_err(
+                    "triggers",
                     "PARTIAL_NOT_ALLOWED_HERE",
                     "Prompt partial syntax `{{> ...}}` is only allowed in prompt sections",
-                ));
+                );
             }
         }
         match trig.trigger_type.trim() {
@@ -155,21 +148,19 @@ pub(super) fn validate_triggers(wf: &ParsedWorkflow, diags: &mut Vec<WorkflowDia
                     .map(str::trim)
                     .is_none_or(|s| s.is_empty())
                 {
-                    diags.push(diag(
-                        3,
-                        DiagnosticSeverity::Error,
+                    sink.start_err(
+                        "triggers",
                         "MISSING_WEBHOOK_SECRET",
                         format!("Webhook trigger `{tid}` must specify a `secret`"),
-                    ));
+                    );
                 }
                 if let Some(actor_map) = &trig.actor {
                     if actor_map.id.trim().is_empty() {
-                        diags.push(diag(
-                            3,
-                            DiagnosticSeverity::Error,
+                        sink.start_err(
+                            "triggers",
                             "INVALID_ACTOR_MAPPING",
                             format!("Webhook trigger `{tid}` `actor.id` must be non-empty"),
-                        ));
+                        );
                     }
                     if has_partial_syntax(&actor_map.id)
                         || actor_map
@@ -177,116 +168,105 @@ pub(super) fn validate_triggers(wf: &ParsedWorkflow, diags: &mut Vec<WorkflowDia
                             .as_deref()
                             .is_some_and(has_partial_syntax)
                     {
-                        diags.push(diag(
-                            3,
-                            DiagnosticSeverity::Error,
+                        sink.start_err(
+                            "triggers",
                             "PARTIAL_NOT_ALLOWED_HERE",
                             "Prompt partial syntax `{{> ...}}` is only allowed in prompt sections",
-                        ));
+                        );
                     }
                 }
                 if let Some(conv_cfg) = &trig.conversation {
                     if has_partial_syntax(&conv_cfg.key) {
-                        diags.push(diag(
-                            3,
-                            DiagnosticSeverity::Error,
+                        sink.start_err(
+                            "triggers",
                             "PARTIAL_NOT_ALLOWED_HERE",
                             "Prompt partial syntax `{{> ...}}` is only allowed in prompt sections",
-                        ));
+                        );
                     }
                     if conv_cfg.key.trim().is_empty() {
-                        diags.push(diag(
-                            3,
-                            DiagnosticSeverity::Error,
+                        sink.start_err(
+                            "triggers",
                             "INVALID_CONVERSATION",
                             format!(
                                 "Workflow `{}` has invalid `conversation` configuration: webhook trigger `{tid}` `conversation.key` must be non-empty",
                                 wf.name
                             ),
-                        ));
+                        );
                     }
                     if wf.conversation.is_none() && wf.conversation_error.is_none() {
-                        diags.push(diag(
-                            3,
-                            DiagnosticSeverity::Error,
+                        sink.start_err(
+                            "triggers",
                             "CONVERSATION_NOT_DECLARED",
                             format!(
                                 "Conversation key on `webhook:{tid}` targets workflow `{}`, which does not declare a `conversation` policy",
                                 wf.name
                             ),
-                        ));
+                        );
                     }
                 }
             }
             "file_watch" => {
                 if trig.conversation.is_some() {
-                    diags.push(diag(
-                        3,
-                        DiagnosticSeverity::Error,
+                    sink.start_err(
+                        "triggers",
                         "CONVERSATION_KEY_ON_UNSUPPORTED_TRIGGER",
                         "`conversation` key mapping is only supported on `webhook` triggers and `workflow` steps",
-                    ));
+                    );
                 }
                 if trig.actor.is_some() {
-                    diags.push(diag(
-                        3,
-                        DiagnosticSeverity::Error,
+                    sink.start_err(
+                        "triggers",
                         "INVALID_ACTOR_MAPPING",
                         format!("File watch trigger `{tid}` cannot specify `actor`"),
-                    ));
+                    );
                 }
                 for ev in &trig.events {
                     let norm = ev.trim().to_ascii_lowercase();
                     if !matches!(norm.as_str(), "create" | "modify" | "delete") {
-                        diags.push(diag(
-                            3,
-                            DiagnosticSeverity::Error,
+                        sink.start_err(
+                            "triggers",
                             "INVALID_TRIGGER",
                             format!(
                                 "Trigger `{tid}` is invalid: unsupported event `{ev}` (expected create, modify, delete)"
                             ),
-                        ));
+                        );
                     }
                 }
                 if let Err(reason) = trig.debounce_ms() {
-                    diags.push(diag(
-                        3,
-                        DiagnosticSeverity::Error,
+                    sink.start_err(
+                        "triggers",
                         "INVALID_TRIGGER",
                         format!("Trigger `{tid}` is invalid: {reason}"),
-                    ));
+                    );
                 }
                 if trig.paths.is_empty() {
-                    diags.push(diag(
-                        3,
-                        DiagnosticSeverity::Error,
+                    sink.start_err(
+                        "triggers",
                         "INVALID_TRIGGER_GLOB",
                         format!(
                             "File watch trigger `{tid}` has invalid path glob ``: paths cannot be empty"
                         ),
-                    ));
+                    );
                 } else {
                     for raw_glob in &trig.paths {
                         if let Err(err) = compile_trigger_glob(raw_glob) {
-                            diags.push(diag(
-                                3,
-                                DiagnosticSeverity::Error,
+                            sink.start_err(
+                                "triggers",
                                 "INVALID_TRIGGER_GLOB",
                                 format!(
                                     "File watch trigger `{tid}` has invalid path glob `{raw_glob}`: {err}"
                                 ),
-                            ));
+                            );
                         }
                     }
                 }
             }
             other => {
-                diags.push(diag(
-                    3,
-                    DiagnosticSeverity::Error,
+                sink.start_err(
+                    "triggers",
                     "INVALID_TRIGGER",
                     format!("Trigger `{tid}` is invalid: unknown trigger type `{other}`"),
-                ));
+                );
             }
         }
     }

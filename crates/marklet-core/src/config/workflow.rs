@@ -1,4 +1,5 @@
 mod builtin;
+mod diag_sink;
 mod inference;
 mod js_expr;
 mod parser;
@@ -30,11 +31,12 @@ pub use types::{
     parse_input_step_timeout, parse_kv_ttl_ms,
     parse_step_timeout, parse_token_budget, parse_workflow_timeout, ActorMappingConfig,
     BranchRule, CitationMode, ConversationKeyConfig, ConversationPolicy, ConversationPolicyInput,
-    DiagnosticSeverity, InferredInputField, NormalizedTokenBudget, ParsedWorkflow, PromptSection,
-    RetryPolicy, StepDefinition, StepType, TokenBudgetStatus, TriggerConfig, TriggerGlobRegex,
-    WorkflowDiagnostic, WorkflowFrontmatter, WorkflowTokenBudgetInput, BRANCH_EMPTY_CASE,
-    BRANCH_NON_EMPTY_CASE, DEFAULT_APPROVAL_TIMEOUT_MS, DEFAULT_CONVERSATION_MAX_CHARS,
-    DEFAULT_CONVERSATION_MAX_TURNS, DEFAULT_CONVERSATION_TTL, END_TARGET_ID, MAX_WAIT_TIMEOUT_MS,
+    DiagnosticQuickFix, DiagnosticSeverity, DiagnosticTarget, InferredInputField,
+    NormalizedTokenBudget, ParsedWorkflow, PromptSection, RetryPolicy, StepDefinition, StepType,
+    TokenBudgetStatus, TriggerConfig, TriggerGlobRegex, WorkflowDiagnostic, WorkflowFrontmatter,
+    WorkflowTokenBudgetInput, BRANCH_EMPTY_CASE, BRANCH_NON_EMPTY_CASE, DEFAULT_APPROVAL_TIMEOUT_MS,
+    DEFAULT_CONVERSATION_MAX_CHARS, DEFAULT_CONVERSATION_MAX_TURNS, DEFAULT_CONVERSATION_TTL,
+    END_TARGET_ID, MAX_WAIT_TIMEOUT_MS,
 };
 pub use validate_core::{
     resolve_case_map, validate_workflow, validate_workflow_with_context,

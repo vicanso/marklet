@@ -56,15 +56,12 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     if lines.is_empty() || lines[0].trim() != "---" {
-        return Err(vec![WorkflowDiagnostic {
-            line: 0,
-            column: 0,
-            end_line: 0,
-            end_column: lines.first().map(|l| l.len() as u32).unwrap_or(1),
-            severity: DiagnosticSeverity::Error,
-            code: "MISSING_FRONTMATTER".to_string(),
-            message: "Workflow Markdown must start with YAML frontmatter `---` on line 1".to_string(),
-        }]);
+        return Err(vec![WorkflowDiagnostic::source(
+            (0, 0, 0, lines.first().map(|l| l.len() as u32).unwrap_or(1)),
+            DiagnosticSeverity::Error,
+            "MISSING_FRONTMATTER",
+            "Workflow Markdown must start with YAML frontmatter `---` on line 1",
+        )]);
     }
 
     let mut close_idx = None;
@@ -76,15 +73,12 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
     }
 
     let Some(fm_end_idx) = close_idx else {
-        return Err(vec![WorkflowDiagnostic {
-            line: 0,
-            column: 0,
-            end_line: 0,
-            end_column: 3,
-            severity: DiagnosticSeverity::Error,
-            code: "UNCLOSED_FRONTMATTER".to_string(),
-            message: "YAML frontmatter starting on line 1 is missing closing `---`".to_string(),
-        }]);
+        return Err(vec![WorkflowDiagnostic::source(
+            (0, 0, 0, 3),
+            DiagnosticSeverity::Error,
+            "UNCLOSED_FRONTMATTER",
+            "YAML frontmatter starting on line 1 is missing closing `---`",
+        )]);
     };
 
     let yaml_str = lines[1..fm_end_idx].join("\n");
@@ -93,15 +87,12 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
             Ok(parsed) => parsed,
             Err((loc, err)) => {
                 let (err_line, err_col) = loc.unwrap_or((1, 0));
-                return Err(vec![WorkflowDiagnostic {
-                    line: err_line,
-                    column: err_col,
-                    end_line: err_line,
-                    end_column: err_col + 12,
-                    severity: DiagnosticSeverity::Error,
-                    code: "INVALID_YAML_FRONTMATTER".to_string(),
-                    message: format!("Invalid YAML frontmatter: {err}"),
-                }]);
+                return Err(vec![WorkflowDiagnostic::source(
+                    (err_line, err_col, err_line, err_col + 12),
+                    DiagnosticSeverity::Error,
+                    "INVALID_YAML_FRONTMATTER",
+                    format!("Invalid YAML frontmatter: {err}"),
+                )]);
             }
         };
 

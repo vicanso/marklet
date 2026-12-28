@@ -1,7 +1,7 @@
 import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { formatScheduleRuleLabel, schedulePresetLabel } from "../../lib/workflowI18n";
-import { isIntervalExpression, type ScheduleRuleModel } from "../../lib/workflowSerializer";
+import { isIntervalExpression, type ScheduleRuleModel } from "../../lib/workflowDocument";
 import {
   alpha,
   Badge,

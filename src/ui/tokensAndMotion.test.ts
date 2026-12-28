@@ -1,11 +1,10 @@
 import { expect, test } from "nsh/test";
-import { canDropStepIntoContext, moveStepToContext, reorderStepFlat } from "../components/workflow-flow";
+import { canDropStepIntoContext, editWorkflow, type WorkflowDocument } from "../lib/workflowDocument";
 import { collectActiveDockPanels, reconcilePanelDockLayout } from "../components/panels/WorkspacePanelColumn";
 import { getHighContrast, getReduceTransparency, hydratePreferencesFromFile, resetPreferences, setHighContrast, setReduceTransparency } from "../lib/preferences";
 import { joinLocalPath } from "../lib/desktopFiles";
 import { buildDockMenuItems, type TrayMenuCallbacks } from "../lib/trayMenu";
 import { actionShortcutLabel, APP_ACTIONS, cardEdge, chromeGlass, computeDiffStats, edge, focusRing, glass, menuGlass, projectMomentum, rubberband, scrollEdgeSep, spring, springSpec } from "../ui";
-import { type EditableWorkflowDoc } from "../lib/workflowSerializer";
 
 test("NSH 0.10.0: unit helpers — WorkspaceDock layout, Dock menu, DiffView.stats, paths, shortcuts & flow DnD", () => {
   // 1. WorkspaceDock layout reconciliation & active-panel collection
@@ -132,7 +131,7 @@ test("NSH 0.10.0: unit helpers — WorkspaceDock layout, Dock menu, DiffView.sta
   expect(actionShortcutLabel(APP_ACTIONS.commandPalette, "mod+k").length).toBeGreaterThan(0);
 
   // 4. Native workflow DnD tree helpers (canDropStepIntoContext, moveStepToContext, reorderStepFlat)
-  const sampleDoc: EditableWorkflowDoc = {
+  const sampleDoc: WorkflowDocument = {
     name: "dnd_unit",
     description: "DnD test workflow",
     model: "mock-smart",
@@ -176,23 +175,41 @@ test("NSH 0.10.0: unit helpers — WorkspaceDock layout, Dock menu, DiffView.sta
       joinTargetId: null,
     }),
   ).toBe(true);
-  const movedIntoBranch = moveStepToContext(sampleDoc, "step_a", {
-    kind: "arm_sequence",
-    armKind: "branch",
-    ownerStepId: "step_b",
-    caseKeys: ["yes"],
-    insertIndex: 2,
-    prevStepId: null,
-    nextStepId: "step_c",
-    joinTargetId: null,
+  const movedIntoBranch = editWorkflow(sampleDoc, {
+    kind: "move_step",
+    stepId: "step_a",
+    to: {
+      kind: "context",
+      context: {
+        kind: "arm_sequence",
+        armKind: "branch",
+        ownerStepId: "step_b",
+        caseKeys: ["yes"],
+        insertIndex: 2,
+        prevStepId: null,
+        nextStepId: "step_c",
+        joinTargetId: null,
+      },
+    },
   });
-  expect(movedIntoBranch).toBeTruthy();
-  expect(movedIntoBranch!.nextDoc.prompts.step_a).toBe("Prompt A");
-  expect(movedIntoBranch!.nextDoc.steps[0]?.cases?.yes).toBe("step_a");
+  expect(movedIntoBranch.ok).toBe(true);
+  expect(movedIntoBranch.doc.prompts.step_a).toBe("Prompt A");
+  expect(movedIntoBranch.doc.steps[0]?.cases?.yes).toBe("step_a");
 
-  expect(reorderStepFlat(sampleDoc.steps, "step_a", 1)).toBeNull();
-  const reordered = reorderStepFlat(sampleDoc.steps, "step_c", 0);
-  expect(reordered?.map((s) => s.id)).toEqual(["step_c", "step_a", "step_b"]);
+  expect(
+    editWorkflow(sampleDoc, {
+      kind: "move_step",
+      stepId: "step_a",
+      to: { kind: "flat", insertIndex: 1 },
+    }).ok,
+  ).toBe(false);
+  const reordered = editWorkflow(sampleDoc, {
+    kind: "move_step",
+    stepId: "step_c",
+    to: { kind: "flat", insertIndex: 0 },
+  });
+  expect(reordered.ok).toBe(true);
+  expect(reordered.doc.steps.map((s) => s.id)).toEqual(["step_c", "step_a", "step_b"]);
 });
 test("reduced transparency and high contrast tokens adapt glass, edges, cardEdge, focusRing, and reset cleanly", () => {
   try {

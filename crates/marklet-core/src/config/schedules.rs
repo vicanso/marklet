@@ -615,15 +615,12 @@ pub fn check_deprecated_scheduled_jobs(workspace_dir: &Path) -> Option<WorkflowD
     if parsed.jobs.is_empty() {
         return None;
     }
-    Some(WorkflowDiagnostic {
-        line: 0,
-        column: 0,
-        end_line: 0,
-        end_column: 0,
-        severity: DiagnosticSeverity::Warning,
-        code: "DEPRECATED_SCHEDULED_JOBS".to_string(),
-        message: "`jobs` in config/schedules.yaml is deprecated; load workspace or run `marklet migrate-jobs` to convert jobs into Workflows".to_string(),
-    })
+    Some(WorkflowDiagnostic::source(
+        (0, 0, 0, 0),
+        DiagnosticSeverity::Warning,
+        "DEPRECATED_SCHEDULED_JOBS",
+        "`jobs` in config/schedules.yaml is deprecated; load workspace or run `marklet migrate-jobs` to convert jobs into Workflows",
+    ))
 }
 
 #[cfg(test)]

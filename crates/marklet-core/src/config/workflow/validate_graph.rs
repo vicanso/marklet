@@ -6,9 +6,10 @@ use serde_json::Value;
 
 use crate::config::template::{expand_prompt_partials_with_home, has_partial_syntax};
 
+use super::diag_sink::WorkflowDiagSink;
 use super::inference::{collect_tool_step_targets, collect_workflow_step_targets};
-use super::types::{DiagnosticSeverity, ParsedWorkflow, StepType, WorkflowDiagnostic, END_TARGET_ID};
-use super::validate_core::{diag, WorkflowValidationOptions};
+use super::types::{DiagnosticQuickFix, ParsedWorkflow, StepType, END_TARGET_ID};
+use super::validate_core::WorkflowValidationOptions;
 
 pub(super) fn validate_workflow_graph(
     wf: &ParsedWorkflow,
@@ -16,13 +17,13 @@ pub(super) fn validate_workflow_graph(
     wf_output_schema_valid: bool,
     step_index: &HashMap<String, usize>,
     branch_targets: &HashSet<String>,
-    diags: &mut Vec<WorkflowDiagnostic>,
+    sink: &mut WorkflowDiagSink<'_>,
 ) {
-    validate_branch_fallthrough(wf, step_index, branch_targets, diags);
-    validate_parallel_groups(wf, opts, step_index, diags);
-    validate_partials_and_field_refs(wf, opts, step_index, diags);
+    validate_branch_fallthrough(wf, step_index, branch_targets, sink);
+    validate_parallel_groups(wf, opts, step_index, sink);
+    validate_partials_and_field_refs(wf, opts, step_index, sink);
     if wf_output_schema_valid {
-        validate_output_schema_compatibility(wf, opts, diags);
+        validate_output_schema_compatibility(wf, opts, sink);
     }
 }
 
@@ -30,7 +31,7 @@ fn validate_branch_fallthrough(
     wf: &ParsedWorkflow,
     step_index: &HashMap<String, usize>,
     branch_targets: &HashSet<String>,
-    diags: &mut Vec<WorkflowDiagnostic>,
+    sink: &mut WorkflowDiagSink<'_>,
 ) {
     // Static fallthrough guard for branch chains:
     // Any chain reachable from a branch target must terminate explicitly (`terminal: true`),
@@ -61,30 +62,34 @@ fn validate_branch_fallthrough(
                 break;
             }
             if cursor + 1 >= wf.steps.len() {
-                let line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
-                diags.push(diag(
-                    line,
-                    DiagnosticSeverity::Error,
-                    "BRANCH_FALLTHROUGH_RISK",
-                    format!(
-                        "Branch step chain ending at `{}` must explicitly set `terminal: true` or `next: <step_id>`",
-                        step.id
-                    ),
-                ));
+                sink.step(step)
+                    .err(
+                        "next",
+                        "BRANCH_FALLTHROUGH_RISK",
+                        format!(
+                            "Branch step chain ending at `{}` must explicitly set `terminal: true` or `next: <step_id>`",
+                            step.id
+                        ),
+                    )
+                    .with_fix(DiagnosticQuickFix::SetTerminal {
+                        step_id: step.id.clone(),
+                    });
                 break;
             }
             let next_step = &wf.steps[cursor + 1];
             if branch_targets.contains(&next_step.id) {
-                let line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
-                diags.push(diag(
-                    line,
-                    DiagnosticSeverity::Error,
-                    "BRANCH_FALLTHROUGH_RISK",
-                    format!(
-                        "Step `{}` in branch target `{target_id}` would fall through into sibling branch `{}`; add `terminal: true` or `next: <step_id>`",
-                        step.id, next_step.id
-                    ),
-                ));
+                sink.step(step)
+                    .err(
+                        "next",
+                        "BRANCH_FALLTHROUGH_RISK",
+                        format!(
+                            "Step `{}` in branch target `{target_id}` would fall through into sibling branch `{}`; add `terminal: true` or `next: <step_id>`",
+                            step.id, next_step.id
+                        ),
+                    )
+                    .with_fix(DiagnosticQuickFix::SetTerminal {
+                        step_id: step.id.clone(),
+                    });
                 break;
             }
             cursor += 1;
@@ -96,7 +101,7 @@ fn validate_parallel_groups(
     wf: &ParsedWorkflow,
     opts: &WorkflowValidationOptions<'_>,
     step_index: &HashMap<String, usize>,
-    diags: &mut Vec<WorkflowDiagnostic>,
+    sink: &mut WorkflowDiagSink<'_>,
 ) {
     struct ParallelSpanInfo {
         group: String,
@@ -137,17 +142,16 @@ fn validate_parallel_groups(
             }
         }
         let end = idx;
-        let line = wf.step_lines.get(&wf.steps[start].id).copied().unwrap_or(1);
         if !seen_parallel_groups.insert(grp.to_string()) {
-            diags.push(diag(
-                line,
-                DiagnosticSeverity::Error,
+            sink.step_err(
+                &wf.steps[start].id,
+                "parallel",
                 "PARALLEL_GROUP_NOT_CONTIGUOUS",
                 format!(
                     "Parallel group `{grp}` is split across non-adjacent steps (reappears at `{}`)",
                     wf.steps[start].id
                 ),
-            ));
+            );
         }
         let span_id = parallel_spans.len();
         for s_idx in start..=end {
@@ -176,16 +180,15 @@ fn validate_parallel_groups(
     for sp in &parallel_spans {
         let first_id = &wf.steps[sp.start].id;
         if group_total_counts.get(sp.group.as_str()).copied().unwrap_or(0) == 1 {
-            let line = wf.step_lines.get(first_id).copied().unwrap_or(1);
-            diags.push(diag(
-                line,
-                DiagnosticSeverity::Warning,
+            sink.step_warn(
+                first_id,
+                "parallel",
                 "PARALLEL_GROUP_SINGLE_MEMBER",
                 format!(
                     "Parallel group `{}` has only a single member (`{first_id}`)",
                     sp.group
                 ),
-            ));
+            );
         }
 
         let group_member_ids: HashSet<&str> = (sp.start..=sp.end)
@@ -197,49 +200,42 @@ fn validate_parallel_groups(
             let member = &wf.steps[i];
             let m_line = wf.step_lines.get(&member.id).copied().unwrap_or(1);
             if member.next.is_some() {
-                diags.push(diag(
-                    m_line,
-                    DiagnosticSeverity::Error,
+                sink.step(member).err(
+                    "parallel",
                     "PARALLEL_MEMBER_FLOW_FIELD",
-                    format!(
-                        "Parallel group member `{}` cannot set `next`",
-                        member.id
-                    ),
-                ));
+                    format!("Parallel group member `{}` cannot set `next`", member.id),
+                );
             }
             if member.terminal {
-                diags.push(diag(
-                    m_line,
-                    DiagnosticSeverity::Error,
+                sink.step(member).err(
+                    "parallel",
                     "PARALLEL_MEMBER_FLOW_FIELD",
                     format!(
                         "Parallel group member `{}` cannot set `terminal`",
                         member.id
                     ),
-                ));
+                );
             }
             if i > sp.start && (member.max_visits.is_some() || member.on_limit.is_some()) {
-                diags.push(diag(
-                    m_line,
-                    DiagnosticSeverity::Error,
+                sink.step(member).err(
+                    "parallel",
                     "PARALLEL_VISITS_ON_NON_FIRST",
                     format!(
                         "Parallel group member `{}` cannot set `max_visits` or `on_limit`; set loop budget on first member `{first_id}`",
                         member.id
                     ),
-                ));
+                );
             }
             for key in member.set_state.keys() {
                 if let Some(prev_id) = written_state_keys.insert(key.as_str(), member.id.as_str()) {
-                    diags.push(diag(
-                        m_line,
-                        DiagnosticSeverity::Error,
+                    sink.step(member).err(
+                        "parallel",
                         "PARALLEL_STATE_KEY_CONFLICT",
                         format!(
                             "Parallel group `{}` members `{prev_id}` and `{}` both write `set_state.{key}`",
                             sp.group, member.id
                         ),
-                    ));
+                    );
                 }
             }
 
@@ -282,15 +278,16 @@ fn validate_parallel_groups(
                             && group_member_ids.contains(ref_id)
                             && reported_siblings.insert(ref_id.to_string())
                         {
-                            diags.push(diag(
-                                *t_line,
-                                DiagnosticSeverity::Error,
-                                "PARALLEL_SIBLING_REFERENCE",
-                                format!(
-                                    "Parallel group member `{}` cannot reference sibling `{ref_id}` in the same group `{}`",
-                                    member.id, sp.group
-                                ),
-                            ));
+                            sink.step(member)
+                                .err(
+                                    "parallel",
+                                    "PARALLEL_SIBLING_REFERENCE",
+                                    format!(
+                                        "Parallel group member `{}` cannot reference sibling `{ref_id}` in the same group `{}`",
+                                        member.id, sp.group
+                                    ),
+                                )
+                                .at_line(*t_line);
                         }
                     }
                 }
@@ -302,15 +299,14 @@ fn validate_parallel_groups(
                         && group_member_ids.contains(ref_id)
                         && reported_siblings.insert(ref_id.to_string())
                     {
-                        diags.push(diag(
-                            m_line,
-                            DiagnosticSeverity::Error,
+                        sink.step(member).err(
+                            "parallel",
                             "PARALLEL_SIBLING_REFERENCE",
                             format!(
                                 "Parallel group member `{}` cannot reference sibling `{ref_id}` in the same group `{}`",
                                 member.id, sp.group
                             ),
-                        ));
+                        );
                     }
                 }
             }
@@ -319,7 +315,6 @@ fn validate_parallel_groups(
 
     // Reject jumps (`next`, `on_error`, `on_limit`, `branch.cases`, `branch.rules`, `branch.default`) into non-first parallel members
     for step in &wf.steps {
-        let s_line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
         let mut jump_targets: Vec<&str> = Vec::new();
         if let Some(t) = step.next.as_deref() {
             jump_targets.push(t);
@@ -346,15 +341,14 @@ fn validate_parallel_groups(
                 if let Some(span_idx) = step_parallel_span[t_idx] {
                     let sp = &parallel_spans[span_idx];
                     if t_idx > sp.start {
-                        diags.push(diag(
-                            s_line,
-                            DiagnosticSeverity::Error,
+                        sink.step(step).err(
+                            "parallel",
                             "PARALLEL_GROUP_JUMP_INTO_MIDDLE",
                             format!(
                                 "Step `{}` jumps into the middle of parallel group `{}` at `{target}`; jump to first member `{}` instead",
                                 step.id, sp.group, wf.steps[sp.start].id
                             ),
-                        ));
+                        );
                     }
                 }
             }
@@ -366,8 +360,43 @@ fn validate_partials_and_field_refs(
     wf: &ParsedWorkflow,
     opts: &WorkflowValidationOptions<'_>,
     step_index: &HashMap<String, usize>,
-    diags: &mut Vec<WorkflowDiagnostic>,
+    sink: &mut WorkflowDiagSink<'_>,
 ) {
+    struct ScannedText<'a> {
+        step_id: Option<&'a str>,
+        field: &'static str,
+        line: u32,
+        text: String,
+    }
+
+    fn emit_scan_err(
+        sink: &mut WorkflowDiagSink<'_>,
+        entry: &ScannedText<'_>,
+        code: &str,
+        msg: String,
+    ) {
+        if let Some(step_id) = entry.step_id {
+            sink.step_err(step_id, entry.field, code, msg)
+                .at_line(entry.line);
+        } else {
+            sink.source_err(entry.line, code, msg);
+        }
+    }
+
+    fn emit_scan_warn(
+        sink: &mut WorkflowDiagSink<'_>,
+        entry: &ScannedText<'_>,
+        code: &str,
+        msg: String,
+    ) {
+        if let Some(step_id) = entry.step_id {
+            sink.step_warn(step_id, entry.field, code, msg)
+                .at_line(entry.line);
+        } else {
+            sink.source_warn(entry.line, code, msg);
+        }
+    }
+
     static WF_OUT_FIELD_RE: OnceLock<Regex> = OnceLock::new();
     static CTX_SEL_RE: OnceLock<Regex> = OnceLock::new();
     let wf_out_field_re = WF_OUT_FIELD_RE.get_or_init(|| {
@@ -375,66 +404,110 @@ fn validate_partials_and_field_refs(
     });
     let ctx_sel_re = CTX_SEL_RE
         .get_or_init(|| Regex::new(r"\{\{\s*context\.([A-Za-z0-9_.-]+)(\?)?\s*\}\}").expect("regex"));
-    let mut yaml_scan_texts: Vec<(u32, String)> = Vec::new();
+
+    let mut yaml_scan_texts: Vec<ScannedText<'_>> = Vec::new();
     for step in &wf.steps {
         let line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
-        for v in step.args.values().chain(step.set_state.values()) {
+        for v in step.args.values() {
             let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
-            yaml_scan_texts.push((line, s));
+            yaml_scan_texts.push(ScannedText {
+                step_id: Some(step.id.as_str()),
+                field: "args",
+                line,
+                text: s,
+            });
+        }
+        for v in step.set_state.values() {
+            let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+            yaml_scan_texts.push(ScannedText {
+                step_id: Some(step.id.as_str()),
+                field: "general",
+                line,
+                text: s,
+            });
         }
         for img in &step.images {
-            yaml_scan_texts.push((line, img.clone()));
+            yaml_scan_texts.push(ScannedText {
+                step_id: Some(step.id.as_str()),
+                field: "images",
+                line,
+                text: img.clone(),
+            });
         }
-        for expr in [
-            step.on.as_deref(),
-            step.workflow.as_deref(),
-            step.foreach.as_deref(),
-            step.checkpoint_key.as_deref(),
-            step.transform.as_deref(),
-            step.conversation.as_ref().map(|c| c.key.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            yaml_scan_texts.push((line, expr.to_string()));
+        for (field, expr_opt) in [
+            ("on", step.on.as_deref()),
+            ("workflow", step.workflow.as_deref()),
+            ("foreach", step.foreach.as_deref()),
+            ("general", step.checkpoint_key.as_deref()),
+            ("general", step.transform.as_deref()),
+            ("general", step.conversation.as_ref().map(|c| c.key.as_str())),
+        ] {
+            if let Some(expr) = expr_opt {
+                yaml_scan_texts.push(ScannedText {
+                    step_id: Some(step.id.as_str()),
+                    field,
+                    line,
+                    text: expr.to_string(),
+                });
+            }
         }
         for rule in &step.rules {
-            yaml_scan_texts.push((line, rule.when.clone()));
-        }
-    }
-    let mut scan_texts: Vec<(u32, String)> = Vec::new();
-    for (line, text) in yaml_scan_texts {
-        if has_partial_syntax(&text) {
-            diags.push(diag(
+            yaml_scan_texts.push(ScannedText {
+                step_id: Some(step.id.as_str()),
+                field: "cases",
                 line,
-                DiagnosticSeverity::Error,
-                "PARTIAL_NOT_ALLOWED_HERE",
-                "Prompt partial syntax `{{> ...}}` is only allowed in prompt sections",
-            ));
-        }
-        scan_texts.push((line, text));
-    }
-    for section in wf.prompts.values() {
-        if let Some(ws_dir) = opts.workspace_dir {
-            match expand_prompt_partials_with_home(&section.template, ws_dir, opts.marklet_home) {
-                Ok(expanded) => scan_texts.push((section.line, expanded)),
-                Err(err) => {
-                    diags.push(diag(
-                        section.line,
-                        DiagnosticSeverity::Error,
-                        err.code(),
-                        err.to_string(),
-                    ));
-                    scan_texts.push((section.line, section.template.clone()));
-                }
-            }
-        } else {
-            scan_texts.push((section.line, section.template.clone()));
+                text: rule.when.clone(),
+            });
         }
     }
 
-    for (line, text) in &scan_texts {
-        for caps in ctx_sel_re.captures_iter(text) {
+    let mut scan_texts: Vec<ScannedText<'_>> = Vec::new();
+    for entry in yaml_scan_texts {
+        if has_partial_syntax(&entry.text) {
+            emit_scan_err(
+                sink,
+                &entry,
+                "PARTIAL_NOT_ALLOWED_HERE",
+                "Prompt partial syntax `{{> ...}}` is only allowed in prompt sections".to_string(),
+            );
+        }
+        scan_texts.push(entry);
+    }
+    for (section_id, section) in &wf.prompts {
+        let step_id = step_index
+            .contains_key(section_id)
+            .then_some(section_id.as_str());
+        if let Some(ws_dir) = opts.workspace_dir {
+            match expand_prompt_partials_with_home(&section.template, ws_dir, opts.marklet_home) {
+                Ok(expanded) => scan_texts.push(ScannedText {
+                    step_id,
+                    field: "prompt",
+                    line: section.line,
+                    text: expanded,
+                }),
+                Err(err) => {
+                    let entry = ScannedText {
+                        step_id,
+                        field: "prompt",
+                        line: section.line,
+                        text: section.template.clone(),
+                    };
+                    emit_scan_err(sink, &entry, err.code(), err.to_string());
+                    scan_texts.push(entry);
+                }
+            }
+        } else {
+            scan_texts.push(ScannedText {
+                step_id,
+                field: "prompt",
+                line: section.line,
+                text: section.template.clone(),
+            });
+        }
+    }
+
+    for entry in &scan_texts {
+        for caps in ctx_sel_re.captures_iter(&entry.text) {
             let raw = &caps[1];
             if step_index.contains_key(raw) {
                 continue;
@@ -444,22 +517,22 @@ fn validate_partials_and_field_refs(
                     continue;
                 }
                 let missing_id = if base.is_empty() { raw } else { base };
-                diags.push(diag(
-                    *line,
-                    DiagnosticSeverity::Error,
+                emit_scan_err(
+                    sink,
+                    entry,
                     "UNKNOWN_CONTEXT_STEP",
                     format!("Context selector references unknown step `{missing_id}`"),
-                ));
+                );
             } else {
-                diags.push(diag(
-                    *line,
-                    DiagnosticSeverity::Error,
+                emit_scan_err(
+                    sink,
+                    entry,
                     "UNKNOWN_CONTEXT_STEP",
                     format!("Context selector references unknown step `{raw}`"),
-                ));
+                );
             }
         }
-        for caps in wf_out_field_re.captures_iter(text) {
+        for caps in wf_out_field_re.captures_iter(&entry.text) {
             let ref_step_id = &caps[1];
             let ref_field = &caps[2];
             let Some(&idx) = step_index.get(ref_step_id) else {
@@ -475,14 +548,14 @@ fn validate_partials_and_field_refs(
                             .and_then(|p| p.as_object())
                         {
                             if !props.contains_key(ref_field) {
-                                diags.push(diag(
-                                    *line,
-                                    DiagnosticSeverity::Warning,
+                                emit_scan_warn(
+                                    sink,
+                                    entry,
                                     "UNKNOWN_TOOL_OUTPUT_FIELD",
                                     format!(
                                         "Referenced field `{ref_field}` is not declared in tool `{tool_name}` output_schema"
                                     ),
-                                ));
+                                );
                             }
                         }
                     }
@@ -496,14 +569,14 @@ fn validate_partials_and_field_refs(
                 ref_field,
                 "output" | "parsed" | "trace_id" | "status" | "workflow"
             ) {
-                diags.push(diag(
-                    *line,
-                    DiagnosticSeverity::Error,
+                emit_scan_err(
+                    sink,
+                    entry,
                     "LEGACY_SUBWORKFLOW_OUTPUT_PATH",
                     format!(
                         "Legacy sub-workflow path `steps.{ref_step_id}.output.{ref_field}` is removed; use `steps.{ref_step_id}.output` (or `steps.{ref_step_id}.output.<field>`) for data and `steps.{ref_step_id}.meta.{ref_field}` for metadata"
                     ),
-                ));
+                );
                 continue;
             }
             if let Some(contracts) = opts.workflow_contracts {
@@ -515,14 +588,14 @@ fn validate_partials_and_field_refs(
                         .and_then(|p| p.as_object())
                     {
                         if !props.contains_key(ref_field) {
-                            diags.push(diag(
-                                *line,
-                                DiagnosticSeverity::Warning,
+                            emit_scan_warn(
+                                sink,
+                                entry,
                                 "UNKNOWN_SUBWORKFLOW_OUTPUT_FIELD",
                                 format!(
                                     "Referenced field `{ref_field}` is not declared in `{callee_name}` output_schema"
                                 ),
-                            ));
+                            );
                         }
                     }
                 }
@@ -536,18 +609,18 @@ fn check_schema_props_satisfy_required(
     line: u32,
     props: &serde_json::Map<String, Value>,
     wf_required: &[&str],
-    diags: &mut Vec<WorkflowDiagnostic>,
+    sink: &mut WorkflowDiagSink<'_>,
 ) {
     for req in wf_required {
         if !props.contains_key(*req) {
-            diags.push(diag(
-                line,
-                DiagnosticSeverity::Error,
+            sink.output_err(
+                "output_schema",
                 "OUTPUT_SCHEMA_MISSING_REQUIRED",
                 format!(
                     "Terminal step `{step_id}` output schema misses required workflow output field `{req}`"
                 ),
-            ));
+            )
+            .at_line(line);
         }
     }
 }
@@ -555,22 +628,22 @@ fn check_schema_props_satisfy_required(
 fn push_unverified_output_schema(
     step_id: &str,
     line: u32,
-    diags: &mut Vec<WorkflowDiagnostic>,
+    sink: &mut WorkflowDiagSink<'_>,
 ) {
-    diags.push(diag(
-        line,
-        DiagnosticSeverity::Warning,
+    sink.output_warn(
+        "output_schema",
         "OUTPUT_SCHEMA_UNVERIFIED",
         format!(
             "Terminal step `{step_id}` has no declared output schema to verify workflow `output_schema`"
         ),
-    ));
+    )
+    .at_line(line);
 }
 
 fn validate_output_schema_compatibility(
     wf: &ParsedWorkflow,
     opts: &WorkflowValidationOptions<'_>,
-    diags: &mut Vec<WorkflowDiagnostic>,
+    sink: &mut WorkflowDiagSink<'_>,
 ) {
     let Some(wf_schema) = &wf.output_schema else {
         return;
@@ -593,7 +666,7 @@ fn validate_output_schema_compatibility(
         }
         let line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
         if step.transform.is_some() && !matches!(step.step_type, StepType::End | StepType::Branch) {
-            push_unverified_output_schema(&step.id, line, diags);
+            push_unverified_output_schema(&step.id, line, sink);
             continue;
         }
         match step.step_type {
@@ -604,9 +677,9 @@ fn validate_output_schema_compatibility(
                     .and_then(|s| s.get("properties"))
                     .and_then(|p| p.as_object())
                 {
-                    check_schema_props_satisfy_required(&step.id, line, props, &wf_required, diags);
+                    check_schema_props_satisfy_required(&step.id, line, props, &wf_required, sink);
                 } else {
-                    push_unverified_output_schema(&step.id, line, diags);
+                    push_unverified_output_schema(&step.id, line, sink);
                 }
             }
             StepType::Workflow => {
@@ -620,12 +693,12 @@ fn validate_output_schema_compatibility(
                             .and_then(|p| p.as_object())
                         {
                             verified_any = true;
-                            check_schema_props_satisfy_required(&step.id, line, props, &wf_required, diags);
+                            check_schema_props_satisfy_required(&step.id, line, props, &wf_required, sink);
                         }
                     }
                 }
                 if !verified_any {
-                    push_unverified_output_schema(&step.id, line, diags);
+                    push_unverified_output_schema(&step.id, line, sink);
                 }
             }
             StepType::Tool => {
@@ -638,12 +711,12 @@ fn validate_output_schema_compatibility(
                             .and_then(|p| p.as_object())
                         {
                             verified_any = true;
-                            check_schema_props_satisfy_required(&step.id, line, props, &wf_required, diags);
+                            check_schema_props_satisfy_required(&step.id, line, props, &wf_required, sink);
                         }
                     }
                 }
                 if !verified_any {
-                    push_unverified_output_schema(&step.id, line, diags);
+                    push_unverified_output_schema(&step.id, line, sink);
                 }
             }
             StepType::Input => {
@@ -653,13 +726,13 @@ fn validate_output_schema_compatibility(
                     .and_then(|s| s.get("properties"))
                     .and_then(|p| p.as_object())
                 {
-                    check_schema_props_satisfy_required(&step.id, line, props, &wf_required, diags);
+                    check_schema_props_satisfy_required(&step.id, line, props, &wf_required, sink);
                 } else {
-                    push_unverified_output_schema(&step.id, line, diags);
+                    push_unverified_output_schema(&step.id, line, sink);
                 }
             }
             StepType::End => {
-                push_unverified_output_schema(&step.id, line, diags);
+                push_unverified_output_schema(&step.id, line, sink);
             }
             StepType::Branch => {}
         }

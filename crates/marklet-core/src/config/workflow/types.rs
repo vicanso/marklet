@@ -788,7 +788,36 @@ pub enum DiagnosticSeverity {
     Info,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DiagnosticTarget {
+    #[default]
+    Source,
+    Workflow,
+    Start,
+    Output,
+    Step {
+        step_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DiagnosticQuickFix {
+    SetTerminal {
+        step_id: String,
+    },
+    RemoveDisallowedFields {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_id: Option<String>,
+    },
+    OpenModelSettings,
+    ReconnectMcp {
+        server_name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowDiagnostic {
     pub line: u32,
     pub column: u32,
@@ -797,6 +826,67 @@ pub struct WorkflowDiagnostic {
     pub severity: DiagnosticSeverity,
     pub code: String,
     pub message: String,
+    #[serde(default)]
+    pub target: DiagnosticTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<DiagnosticQuickFix>,
+}
+
+impl WorkflowDiagnostic {
+    pub fn source(
+        span: (u32, u32, u32, u32),
+        severity: DiagnosticSeverity,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            line: span.0,
+            column: span.1,
+            end_line: span.2,
+            end_column: span.3,
+            severity,
+            code: code.into(),
+            message: message.into(),
+            target: DiagnosticTarget::Source,
+            field: None,
+            fix: None,
+        }
+    }
+
+    pub fn targeted(
+        line: u32,
+        severity: DiagnosticSeverity,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        target: DiagnosticTarget,
+        field: Option<&str>,
+    ) -> Self {
+        Self {
+            line,
+            column: 0,
+            end_line: line,
+            end_column: 80,
+            severity,
+            code: code.into(),
+            message: message.into(),
+            target,
+            field: field.map(str::to_string),
+            fix: None,
+        }
+    }
+
+    pub fn at_line(&mut self, line: u32) -> &mut Self {
+        self.line = line;
+        self.end_line = line;
+        self
+    }
+
+    pub fn with_fix(&mut self, fix: DiagnosticQuickFix) -> &mut Self {
+        self.fix = Some(fix);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

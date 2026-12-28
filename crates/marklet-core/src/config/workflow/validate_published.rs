@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use super::diag_sink::WorkflowDiagSink;
 use super::inference::{
     collect_tool_step_targets, collect_workflow_step_targets, is_allowed_tool,
 };
 use super::types::{
-    DiagnosticSeverity, ParsedWorkflow, StepDefinition, StepType, WorkflowDiagnostic,
-    BRANCH_EMPTY_CASE, BRANCH_NON_EMPTY_CASE, END_TARGET_ID,
+    ParsedWorkflow, StepDefinition, StepType, BRANCH_EMPTY_CASE, BRANCH_NON_EMPTY_CASE,
+    END_TARGET_ID,
 };
-use super::validate_core::{diag, WorkflowValidationOptions};
+use super::validate_core::WorkflowValidationOptions;
 
 /// Returns `true` when `wf` (or any transitively callable sub-workflow via `type: workflow`
 /// or `llm.workflows`) can pause for the local operator via a `type: input` step or a
@@ -93,24 +94,6 @@ fn can_pause_recursive(
     false
 }
 
-fn find_frontmatter_key_line(wf: &ParsedWorkflow, key: &str) -> u32 {
-    for (idx, line) in wf.raw_markdown.lines().enumerate().skip(1) {
-        if idx as u32 >= wf.frontmatter_end_line {
-            break;
-        }
-        if !line.starts_with(' ')
-            && !line.starts_with('\t')
-            && line
-                .strip_prefix(key)
-                .and_then(|rest| rest.strip_prefix(':'))
-                .is_some_and(|after| after.is_empty() || after.starts_with(char::is_whitespace))
-        {
-            return idx as u32;
-        }
-    }
-    2.min(wf.frontmatter_end_line.saturating_sub(1))
-}
-
 /// Validates `published: true` contract requirements and ADR-0019 Decision 5 host side-effect
 /// operator-gate rules.
 pub(super) fn validate_published_workflow(
@@ -118,13 +101,12 @@ pub(super) fn validate_published_workflow(
     opts: &WorkflowValidationOptions<'_>,
     approval_gated_tools: &HashSet<String>,
     unapproved_host_tools: &HashSet<String>,
-    diags: &mut Vec<WorkflowDiagnostic>,
+    sink: &mut WorkflowDiagSink<'_>,
 ) {
     if !wf.published {
         return;
     }
 
-    let pub_line = find_frontmatter_key_line(wf, "published");
     let mut missing_contract = Vec::new();
     if wf
         .description
@@ -141,28 +123,26 @@ pub(super) fn validate_published_workflow(
         missing_contract.push("output_schema");
     }
     if !missing_contract.is_empty() {
-        diags.push(diag(
-            pub_line,
-            DiagnosticSeverity::Error,
+        sink.workflow_err(
+            "published",
             "PUBLISHED_WORKFLOW_MISSING_CONTRACT",
             format!(
                 "Published workflow `{}` must declare {}",
                 wf.name,
                 missing_contract.join(", ")
             ),
-        ));
+        );
     }
 
     if wf.allowed_actors.iter().all(|a| a.trim().is_empty()) {
-        diags.push(diag(
-            pub_line,
-            DiagnosticSeverity::Error,
+        sink.workflow_err(
+            "published",
             "PUBLISHED_WORKFLOW_MISSING_ACTORS",
             format!(
                 "Published workflow `{}` must declare non-empty `allowed_actors`",
                 wf.name
             ),
-        ));
+        );
     }
 
     if wf.steps.is_empty() || unapproved_host_tools.is_empty() {
@@ -178,21 +158,23 @@ pub(super) fn validate_published_workflow(
         unapproved_host_tools,
     );
     for hit in hits {
-        diags.push(diag(
-            hit.line,
-            DiagnosticSeverity::Warning,
+        sink.step_warn(
+            &hit.step_id,
+            hit.field,
             "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT",
             format!(
                 "Published workflow `{}` step `{}` can reach unapproved side-effecting host tool `{}` without passing through a prior operator pause (`type: input` or `require_approval: true`)",
                 wf.name, hit.step_id, hit.detail
             ),
-        ));
+        )
+        .at_line(hit.line);
     }
 }
 
 struct UnapprovedHostHit {
     line: u32,
     step_id: String,
+    field: &'static str,
     detail: String,
 }
 
@@ -293,11 +275,17 @@ fn inspect_step_unapproved_host_tools(
     let mut hits = Vec::new();
     match step.step_type {
         StepType::Tool => {
+            let field = if step.on.is_some() || !step.cases.is_empty() {
+                "cases"
+            } else {
+                "tool"
+            };
             for tool_name in collect_tool_step_targets(step) {
                 if unapproved_host_tools.contains(tool_name) {
                     hits.push(UnapprovedHostHit {
                         line,
                         step_id: step.id.clone(),
+                        field,
                         detail: tool_name.to_string(),
                     });
                 }
@@ -313,6 +301,7 @@ fn inspect_step_unapproved_host_tools(
                 hits.push(UnapprovedHostHit {
                     line,
                     step_id: step.id.clone(),
+                    field: "tools",
                     detail: tool_name.clone(),
                 });
             }
@@ -333,12 +322,18 @@ fn inspect_step_unapproved_host_tools(
                     hits.push(UnapprovedHostHit {
                         line,
                         step_id: step.id.clone(),
+                        field: "workflows",
                         detail: format!("{target} -> {sub_detail}"),
                     });
                 }
             }
         }
         StepType::Workflow => {
+            let field = if step.on.is_some() || !step.cases.is_empty() {
+                "cases"
+            } else {
+                "workflow"
+            };
             for target in collect_workflow_step_targets(step) {
                 if let Some(callee) = contracts.get(target)
                     && let Some(sub_detail) = callee_reaches_unapproved_host_tool(
@@ -352,6 +347,7 @@ fn inspect_step_unapproved_host_tools(
                     hits.push(UnapprovedHostHit {
                         line,
                         step_id: step.id.clone(),
+                        field,
                         detail: format!("{target} -> {sub_detail}"),
                     });
                 }
@@ -517,7 +513,9 @@ fn walk_pre_pause_cfg(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::workflow::{parse_workflow_markdown, validate_workflow_with_options};
+    use crate::config::workflow::{
+        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
+    };
 
     fn base_published_frontmatter(extra_fm: &str, steps_body: &str) -> ParsedWorkflow {
         let raw = format!(

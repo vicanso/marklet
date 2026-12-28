@@ -1,6 +1,6 @@
 import { computed, linkedSignal, Text, View } from "nsh";
 import { L } from "../../../lib/i18n";
-import type { EditableWorkflowDoc } from "../../../lib/workflowSerializer";
+import type { EditableWorkflowDoc } from "../../../lib/workflowDocument";
 import type { StepDefinition } from "../../../store/types";
 import {
   Button,
@@ -13,7 +13,7 @@ import {
   Switch,
 } from "../../../ui";
 import { buildNextStepOptions, buildOnLimitOptions } from "../helpers";
-import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inlineDiagnostics";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "../../../lib/workflowDocument";
 import { InlineFieldDiagnosticCallout } from "./InlineFieldDiagnosticCallout";
 
 export interface StepModifiersSectionProps {

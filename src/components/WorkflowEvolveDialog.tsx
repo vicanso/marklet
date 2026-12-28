@@ -1,7 +1,7 @@
 import { batch, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { modelReadinessSuffix } from "../lib/workflowI18n";
-import { isChatModel, isModelReady } from "../lib/workflowSerializer";
+import { isChatModel, isModelReady } from "../lib/modelReadiness";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import type {
   ModelConfig,

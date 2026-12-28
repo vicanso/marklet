@@ -9,7 +9,7 @@ import {
 } from "../../lib/preferences";
 import { formatBytes, formatIntComma } from "../../lib/statusFormat";
 import { formatDuration } from "../../lib/time";
-import { extractModelSecretKey } from "../../lib/workflowSerializer";
+import { extractModelSecretKey } from "../../lib/modelReadiness";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { ModelConfig } from "../../store/types";
 import {

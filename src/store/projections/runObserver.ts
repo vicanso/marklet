@@ -1,8 +1,7 @@
 import { type Accessor, type Signal, computed, effect, signal, untracked } from "nsh";
 import { L } from "../../lib/i18n";
-import type { EditableWorkflowDoc } from "../../lib/serializer/schemaAndVars";
 import { isTerminalRunStatus } from "../../lib/statusFormat";
-import { parsedToEditableDoc } from "../../lib/workflowSerializer";
+import { createWorkflow, type EditableWorkflowDoc } from "../../lib/workflowDocument";
 import { normalizeStepType } from "../../components/StepTimeline";
 import type { DaemonPort } from "../ports/daemonRoutes";
 import { RefCountedScopeRegistry, trackScopedKey } from "../internal/refCountedRegistry";
@@ -329,7 +328,7 @@ export class RunObserverRegistry {
   private convertParsedCached(parsed: ParsedWorkflow, rawMarkdown?: string): EditableWorkflowDoc {
     const cached = this.parsedConvertCache.get(parsed);
     if (cached && cached.raw === rawMarkdown) return cached.doc;
-    const doc = parsedToEditableDoc(parsed, rawMarkdown);
+    const { doc } = createWorkflow({ kind: "parsed", parsed, rawMarkdown });
     this.parsedConvertCache.set(parsed, { raw: rawMarkdown, doc });
     return doc;
   }

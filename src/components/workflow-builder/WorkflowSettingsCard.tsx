@@ -1,7 +1,7 @@
 import { reduceMotion, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { formatScheduleBadgeLabel } from "../../lib/workflowI18n";
-import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
+import type { EditableWorkflowDoc } from "../../lib/workflowDocument";
 import type { TokenBudgetStatus } from "../../store/types";
 import {
   AdvancedSection,
@@ -35,7 +35,7 @@ import {
   type DiagnosticQuickFix,
   type FieldDiagnosticSummary,
   hasFieldErrors,
-} from "./inspector/inlineDiagnostics";
+} from "../../lib/workflowDocument";
 import { InlineFieldDiagnosticCallout } from "./inspector/InlineFieldDiagnosticCallout";
 import { WorkflowAllowedActorsField } from "./WorkflowAllowedActorsField";
 import {

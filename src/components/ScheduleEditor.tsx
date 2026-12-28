@@ -10,7 +10,7 @@ import {
   scheduleModelToApiSpec,
   type ScheduleRuleModel,
   type WorkflowScheduleModel,
-} from "../lib/workflowSerializer";
+} from "../lib/workflowDocument";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import type { SchedulePreviewResult } from "../store/types";
 import {

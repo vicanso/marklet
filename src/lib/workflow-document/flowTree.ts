@@ -1,12 +1,12 @@
-import { effectiveBranchCases } from "../workflow-builder/helpers/branchHelpers";
-import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
 import type { StepDefinition } from "../../store/types";
 import {
   computeFlowGeometry,
+  type CreatedStepsPayload,
+  effectiveBranchCases,
   formatLoopBudgetCopy,
   stepDisplayLabel,
-} from "./flowGeometry";
-import type { CreatedStepsPayload } from "./types";
+} from "./flowTopology";
+import type { WorkflowDocument } from "./schemaAndVars";
 
 export interface FlowTreeLoopBudget {
   stepId: string;
@@ -256,8 +256,6 @@ function computeForwardDominatorsForRoot(
     }
   }
 
-  // Because all edges in the forward DAG strictly increase DAG ID (topological order),
-  // a single ascending pass computes exact immediate dominators.
   const idom = new Map<number, number>();
   idom.set(rootDagId, rootDagId);
 
@@ -379,7 +377,6 @@ export function buildStructuredFlowTree(
 
   const geometry = computeFlowGeometry(steps);
 
-  // Collect back-edges (`targetIdx <= fromIdx`) to identify loop spans `[toIdx, fromIdx]`.
   const rawLoopSpans: RawLoopSpan[] = [];
   for (const le of geometry.loopEdges) {
     if (typeof le.toIndex !== "number") continue;
@@ -391,7 +388,6 @@ export function buildStructuredFlowTree(
     });
   }
 
-  // Merge exact/overlapping loop spans that are not strictly nested inside each other.
   const mergedLoopSpans: Array<{
     start: number;
     end: number;
@@ -430,7 +426,6 @@ export function buildStructuredFlowTree(
     }
   }
 
-  // Build topological DAG nodes: step(i) followed immediately by virtual branch/error arm nodes of i.
   const mergedCasesByStepIdx = new Map<number, MergedBranchCaseGroup[]>();
   const dagNodes: DagNodeDescriptor[] = [];
   const stepDagId = new Array<number>(steps.length).fill(0);
@@ -516,7 +511,6 @@ export function buildStructuredFlowTree(
 
     if (s.type === "end") continue;
 
-    // Action step normal path
     const nxt = s.next?.trim() || "";
     if (nxt) {
       if (nxt !== "__end__") {
@@ -529,7 +523,6 @@ export function buildStructuredFlowTree(
       addEdge(u, stepDagId[idx + 1]);
     }
 
-    // Error arm path
     const errVid = errorArmDagId.get(idx);
     const errTarget = s.on_error?.trim() || "";
     const errIdx = errTarget ? indexById.get(errTarget) : undefined;
@@ -538,7 +531,6 @@ export function buildStructuredFlowTree(
       addEdge(errVid, stepDagId[errIdx]);
     }
 
-    // Loop budget escape edge reconciles at outer spine
     const limTarget = s.on_limit?.trim() || "";
     const limIdx = limTarget ? indexById.get(limTarget) : undefined;
     if (limIdx !== undefined && limIdx > idx) {
@@ -546,7 +538,6 @@ export function buildStructuredFlowTree(
     }
   }
 
-  // Run immediate dominators starting from step 0, then cover any unreachable orphan components.
   const stepSpine = new Array<SpineKey>(steps.length).fill("root");
   const isUnreachableStep = new Array<boolean>(steps.length).fill(false);
   const claimedNodes = new Set<number>();
@@ -586,8 +577,6 @@ export function buildStructuredFlowTree(
     }
   }
 
-  // Loop-exit hoisting: steps dominated by a branch/error arm INSIDE a loop whose stepIndex
-  // sits strictly after the loop's end belong on the loop header's enclosing spine instead.
   const spineOwnerStepIdx = new Map<SpineKey, number>();
   for (const desc of dagNodes) {
     if (desc.kind !== "step") {
@@ -613,7 +602,6 @@ export function buildStructuredFlowTree(
     }
   }
 
-  // Partition direct step indices per SpineKey (always sorted in ascending declaration order).
   const stepsBySpine = new Map<SpineKey, number[]>();
   for (let idx = 0; idx < steps.length; idx += 1) {
     const sk = stepSpine[idx];
@@ -645,7 +633,6 @@ export function buildStructuredFlowTree(
     return dedup;
   };
 
-  // Recursive spine assembly -> wraps parallel spans & loop spans cleanly.
   const assembleSpine = (
     spineKey: SpineKey,
     inheritedJoinTargetId: string | null,
@@ -658,7 +645,6 @@ export function buildStructuredFlowTree(
     const indices = stepsBySpine.get(spineKey) ?? [];
     if (indices.length === 0) return [];
 
-    // 1. Build raw FlowTreeStepNodes (with recursively assembled branch/error arms)
     const rawStepNodes: FlowTreeStepNode[] = indices.map((sIdx, pos) => {
       const step = steps[sIdx];
       const geo = geometry.nodes[sIdx];
@@ -763,7 +749,6 @@ export function buildStructuredFlowTree(
       return node;
     });
 
-    // 2. Group consecutive (`>= 2`) Action steps sharing `parallel` into FlowTreeParallelNode
     const afterParallel: Array<FlowTreeStepNode | FlowTreeParallelNode> = [];
     let i = 0;
     while (i < rawStepNodes.length) {
@@ -804,7 +789,6 @@ export function buildStructuredFlowTree(
       i = end + 1;
     }
 
-    // 3. Wrap loop spans whose header (`start`) & tail (`end`) live in this slice of items
     const wrapLoops = (
       slice: Array<FlowTreeStepNode | FlowTreeParallelNode>,
       allowedLoops: typeof mergedLoopSpans,
@@ -886,7 +870,6 @@ export function buildStructuredFlowTree(
 
     const items = wrapLoops(afterParallel, matchingLoops);
 
-    // 4. Record immediate sibling locations for move-up/down and delete rewiring
     const recordSiblings = (
       list: FlowTreeItem[],
       seqKind: StepSiblingLocation["sequenceKind"],
@@ -1032,10 +1015,10 @@ function replaceTargetReferences(
  * `on_error` sub-blocks, `parallel` groups, or reconverging main-spine slots).
  */
 export function insertStepsInContext(
-  doc: EditableWorkflowDoc,
+  doc: WorkflowDocument,
   ctx: FlowInsertContext,
   created: CreatedStepsPayload,
-): { nextDoc: EditableWorkflowDoc; selectId: string } {
+): { nextDoc: WorkflowDocument; selectId: string } {
   const firstId = created.steps[0]?.id ?? created.selectId;
   const lastIdx = created.steps.length - 1;
   const boundedInsertIdx = Math.max(0, Math.min(ctx.insertIndex, doc.steps.length));
@@ -1135,9 +1118,6 @@ export function insertStepsInContext(
     };
   }
 
-  // Spine insertion: keep append at end identical to simple splice; if inserting directly
-  // before a known downstream reconvergence step (`nextSpineStepId`), rewire explicit
-  // predecessor pointers (`next` / `cases`) from the previous spine subtree to `firstId`.
   const prevSet = new Set(ctx.prevSubtreeStepIds ?? []);
   const joinTarget = ctx.nextSpineStepId?.trim() || "";
   const updatedSteps = doc.steps.map((s) => {
@@ -1199,14 +1179,13 @@ export function canMoveStepInContext(
 }
 
 /**
- * Swap a step with its adjacent sibling inside the current container (spine, branch arm,
- * `on_error` sub-block, loop body, or `parallel` group) while preserving control-flow links.
+ * Swap a step with its adjacent sibling inside the current container while preserving links.
  */
 export function moveStepInContext(
-  doc: EditableWorkflowDoc,
+  doc: WorkflowDocument,
   stepId: string,
   delta: -1 | 1,
-): EditableWorkflowDoc | null {
+): WorkflowDocument | null {
   const tree = buildStructuredFlowTree(doc.steps);
   const loc = tree.siblingLocationByStepId.get(stepId);
   if (!loc) return null;
@@ -1255,8 +1234,6 @@ export function moveStepInContext(
     nextSteps[secondIdx] = tmp;
   }
 
-  // Rewire explicit links around the swapped sibling pair (`prev -> first -> second -> after`
-  // becomes `prev -> second -> first -> after`) without mutating unrelated cross-references.
   const prevSiblingIdx = delta < 0 ? neighborPos - 1 : loc.indexInSiblings - 1;
   const prevSiblingId = prevSiblingIdx >= 0 ? loc.siblingStepIds[prevSiblingIdx] : null;
   const secondAfter = secondNode.step.next?.trim() || "";
@@ -1314,9 +1291,9 @@ export function moveStepInContext(
  * pointers onto the deleted step's effective successor so chains never break.
  */
 export function deleteStepInContext(
-  doc: EditableWorkflowDoc,
+  doc: WorkflowDocument,
   stepId: string,
-): { nextDoc: EditableWorkflowDoc; removedId: string; fallbackId: string | null } | null {
+): { nextDoc: WorkflowDocument; removedId: string; fallbackId: string | null } | null {
   if (doc.steps.length <= 1) return null;
   const idx = doc.steps.findIndex((s) => s.id === stepId);
   if (idx < 0) return null;
@@ -1379,7 +1356,7 @@ export function resolveStepDisplayLabelById(
 
 /** Check whether `draggedStepId` can be dropped into `targetCtx` without creating cycles or no-op adjacencies. */
 export function canDropStepIntoContext(
-  doc: EditableWorkflowDoc,
+  doc: WorkflowDocument,
   draggedStepId: string,
   targetCtx: FlowInsertContext,
 ): boolean {
@@ -1422,7 +1399,6 @@ export function canDropStepIntoContext(
     return true;
   }
 
-  // Spine drop target
   if (isContainer && draggedLoc.sequenceKind !== "root") {
     return false;
   }
@@ -1437,14 +1413,13 @@ export function canDropStepIntoContext(
 }
 
 /**
- * Move `draggedStepId` to `targetCtx` (reordering within the root spine or moving between
- * branch/error/parallel containers while preserving step prompts and control-flow links).
+ * Move `draggedStepId` to `targetCtx` while preserving step prompts and control-flow links.
  */
 export function moveStepToContext(
-  doc: EditableWorkflowDoc,
+  doc: WorkflowDocument,
   draggedStepId: string,
   targetCtx: FlowInsertContext,
-): { nextDoc: EditableWorkflowDoc; selectId: string } | null {
+): { nextDoc: WorkflowDocument; selectId: string } | null {
   if (!canDropStepIntoContext(doc, draggedStepId, targetCtx)) return null;
 
   const tree = buildStructuredFlowTree(doc.steps);
@@ -1453,7 +1428,6 @@ export function moveStepToContext(
   const draggedIdx = doc.steps.findIndex((s) => s.id === draggedStepId);
   if (!draggedNode || !draggedLoc || draggedIdx < 0) return null;
 
-  // Container subtrees (`branch` owning nested arm steps, loop headers) move as intact root siblings.
   const isContainer = draggedNode.subtreeMaxIndex > draggedNode.subtreeMinIndex;
   if (isContainer) {
     if (targetCtx.kind !== "spine" || draggedLoc.sequenceKind !== "root") return null;
@@ -1472,7 +1446,7 @@ export function moveStepToContext(
     const stepsNeeded = finalPos - curPos;
     if (stepsNeeded === 0) return null;
 
-    let currentDoc: EditableWorkflowDoc = doc;
+    let currentDoc: WorkflowDocument = doc;
     const delta: -1 | 1 = stepsNeeded > 0 ? 1 : -1;
     for (let i = 0; i < Math.abs(stepsNeeded); i += 1) {
       const moved = moveStepInContext(currentDoc, draggedStepId, delta);
@@ -1482,7 +1456,6 @@ export function moveStepToContext(
     return currentDoc === doc ? null : { nextDoc: currentDoc, selectId: draggedStepId };
   }
 
-  // Leaf step: detach from current context, adjust target index, and re-insert into targetCtx.
   const origStep = doc.steps[draggedIdx];
   const savedPrompt = doc.prompts[draggedStepId];
   const del = deleteStepInContext(doc, draggedStepId);
@@ -1530,7 +1503,7 @@ export function moveStepToContext(
   return insertStepsInContext(del.nextDoc, adjustedCtx, created);
 }
 
-/** Flat reorder helper used by `WorkflowStepList` when dropping step `draggedStepId` before `insertIndex`. */
+/** Flat reorder helper: moves `draggedStepId` before `insertIndex`, returning null if position is unchanged. */
 export function reorderStepFlat(
   steps: readonly StepDefinition[],
   draggedStepId: string,
@@ -1538,12 +1511,11 @@ export function reorderStepFlat(
 ): StepDefinition[] | null {
   const fromIdx = steps.findIndex((s) => s.id === draggedStepId);
   if (fromIdx < 0) return null;
-  const bounded = Math.max(0, Math.min(insertIndex, steps.length));
-  if (bounded === fromIdx || bounded === fromIdx + 1) return null;
-  const toIdx = bounded > fromIdx ? bounded - 1 : bounded;
+  const clamped = Math.max(0, Math.min(insertIndex, steps.length));
+  const adjTarget = clamped > fromIdx ? clamped - 1 : clamped;
+  if (adjTarget === fromIdx) return null;
   const next = [...steps];
   const [moved] = next.splice(fromIdx, 1);
-  if (!moved) return null;
-  next.splice(toIdx, 0, moved);
+  next.splice(adjTarget, 0, moved);
   return next;
 }
