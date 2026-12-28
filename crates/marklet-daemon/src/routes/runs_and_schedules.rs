@@ -110,7 +110,7 @@ async fn resolve_query_matched_workflows(
 
     let mut matched = Vec::new();
     for (ws_id, wf_dir) in paths {
-        let cached = state.get_cached_workspace_workflows(&wf_dir).await;
+        let cached = state.workflow_cache.load(&wf_dir);
         for (parsed, wf_name) in cached.workflows.iter().zip(cached.resolved_names.iter()) {
             let title_match = parsed
                 .title

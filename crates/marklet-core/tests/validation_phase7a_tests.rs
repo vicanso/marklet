@@ -8,10 +8,8 @@ use marklet_core::config::models::{
     ModelProviderKind, StructuredOutputMode,
 };
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-use marklet_core::config::workflow::{
-    parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
-    WorkflowValidationOptions,
-};
+use marklet_core::config::snapshot::WorkspaceSnapshot;
+use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
 use marklet_core::llm::build_provider;
 use tempfile::tempdir;
 
@@ -64,17 +62,17 @@ Answer without sources
 
     let reg_models: HashSet<String> = models.keys().cloned().collect();
     let reg_tools = HashSet::from(["builtin.now".to_string()]);
-    let diags = validate_workflow_with_options(
-        &wf,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools),
-            registered_models: Some(&reg_models),
-            model_configs: Some(&models),
-            default_model: default_m.as_deref(),
-            workspace_dir: Some(dir.path()),
-            ..Default::default()
-        },
-    );
+    let mut base_snap = WorkspaceSnapshot::in_memory()
+        .with_models(reg_models.iter().cloned())
+        .with_model_configs(models.clone())
+        .with_workspace_dir(dir.path());
+    if let Some(dm) = default_m.as_deref() {
+        base_snap = base_snap.with_default_model(dm);
+    }
+    let diags = base_snap
+        .clone()
+        .with_tools(reg_tools.iter().cloned())
+        .check_workflow(&wf);
     let codes: Vec<(&str, DiagnosticSeverity)> = diags
         .iter()
         .map(|d| (d.code.as_str(), d.severity))
@@ -102,17 +100,13 @@ Summarize page
     )
     .unwrap();
     let reg_tools_web = HashSet::from(["builtin.web_fetch".to_string()]);
-    let web_diags = validate_workflow_with_options(
-        &wf_web,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools_web),
-            registered_models: Some(&reg_models),
-            model_configs: Some(&models),
-            default_model: Some("chat_m"),
-            workspace_dir: Some(dir.path()),
-            ..Default::default()
-        },
-    );
+    let web_diags = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools_web.iter().cloned())
+        .with_models(reg_models.iter().cloned())
+        .with_model_configs(models.clone())
+        .with_default_model("chat_m")
+        .with_workspace_dir(dir.path())
+        .check_workflow(&wf_web);
     assert!(
         !web_diags.iter().any(|d| d.code == "CITATIONS_WITHOUT_SOURCES"),
         "builtin.web_fetch should satisfy citations: required sources check: {web_diags:?}"

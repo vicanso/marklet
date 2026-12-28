@@ -1,13 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use marklet_core::config::actors::{check_actor_allowed, load_actors_yaml, Actor};
 use marklet_core::config::gateway::GatewayConfigFile;
-use marklet_core::config::workflow::{
-    parse_workflow_markdown, validate_workflow_with_options, workflow_can_pause_for_operator,
-    DiagnosticSeverity, ParsedWorkflow, WorkflowValidationOptions,
-};
+use marklet_core::config::snapshot::CheckedWorkflowEntry;
+use marklet_core::config::workflow::ParsedWorkflow;
 use marklet_core::engine::events::{RunDetail, RunOrigin, RunRecord, RunStatus};
 use serde_json::{json, Value};
 
@@ -186,100 +184,31 @@ pub(crate) async fn collect_workspace_catalog_data(
             continue;
         }
 
-        let reg_tools = rt.registry.registered_names().await;
-        let approval_tools = rt.registry.approval_gated_names().await;
-        let unapproved_host_se = rt.registry.unapproved_host_side_effect_names().await;
-        let tool_output_schemas = rt.registry.tool_output_schemas().await;
-        let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
-        let configured_mcp = rt.configured_mcp_servers();
-        let configured_a2a = rt.configured_a2a_peers();
-
-        let mut entries: Vec<_> = std::fs::read_dir(&wf_dir)
-            .map_err(|e| GatewayError::Internal(e.to_string()))?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
-            .collect();
-        entries.sort_by_key(|e| e.file_name());
-
-        let mut avail_wfs = HashSet::new();
-        let mut wf_contracts: HashMap<String, ParsedWorkflow> = HashMap::new();
-        let mut parsed_list = Vec::new();
-        for entry in entries {
-            let fallback_name = entry
-                .file_name()
-                .to_string_lossy()
-                .trim_end_matches(".md")
-                .to_string();
-            avail_wfs.insert(fallback_name.clone());
-            let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+        let snap = rt
+            .validation_snapshot_with(
+                &state.workflow_cache,
+                &state.marklet_home,
+                configured_networks.clone(),
+                Some(&actors_file),
+            )
+            .await;
+        let mut workflows = Vec::new();
+        for entry in snap.check_workflows() {
+            let CheckedWorkflowEntry::Parsed {
+                workflow,
+                check,
+                ..
+            } = entry
+            else {
                 continue;
             };
-            if let Ok(parsed) = parse_workflow_markdown(&raw) {
-                if !parsed.name.trim().is_empty() {
-                    avail_wfs.insert(parsed.name.clone());
-                    wf_contracts.insert(parsed.name.clone(), parsed.clone());
-                }
-                wf_contracts
-                    .entry(fallback_name)
-                    .or_insert_with(|| parsed.clone());
-                parsed_list.push(parsed);
-            }
-        }
-
-        let mut workflows = Vec::new();
-        for parsed in parsed_list {
-            if !parsed.published {
+            if !check.published_ready {
                 continue;
             }
-            if parsed.allowed_actors.iter().all(|a| a.trim().is_empty()) {
-                continue;
-            }
-            if parsed
-                .description
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(|d| d.is_empty())
-                || parsed.input_schema.is_none()
-                || parsed.output_schema.is_none()
-            {
-                continue;
-            }
-
-            let diags = validate_workflow_with_options(
-                &parsed,
-                &WorkflowValidationOptions {
-                    registered_tools: Some(&reg_tools),
-                    approval_gated_tools: Some(&approval_tools),
-                    unapproved_host_side_effect_tools: Some(&unapproved_host_se),
-                    registered_models: Some(&reg_models),
-                    model_configs: Some(&rt.models),
-                    default_model: rt.default_model.as_deref(),
-                    available_workflows: Some(&avail_wfs),
-                    configured_mcp_servers: Some(&configured_mcp),
-                    configured_a2a_peers: Some(&configured_a2a),
-                    workflow_contracts: Some(&wf_contracts),
-                    tool_output_schemas: Some(&tool_output_schemas),
-                    workspace_dir: Some(ws_path),
-                    marklet_home: Some(&state.marklet_home),
-                    connections: Some(&rt.connections_file.connections),
-                    actors: Some(&actors_file),
-                    configured_networks: Some(&configured_networks),
-                },
-            );
-            let error_count = diags
-                .iter()
-                .filter(|d| d.severity == DiagnosticSeverity::Error)
-                .count();
-            if error_count > 0 {
-                continue;
-            }
-
-            let can_pause_for_operator =
-                workflow_can_pause_for_operator(&parsed, &wf_contracts, &approval_tools);
             workflows.push(WorkspacePublishedMeta {
-                parsed,
-                published_mcp_eligible: !can_pause_for_operator,
-                can_pause_for_operator,
+                parsed: (*workflow).clone(),
+                published_mcp_eligible: check.published_mcp_eligible,
+                can_pause_for_operator: check.can_pause_for_operator,
             });
         }
 

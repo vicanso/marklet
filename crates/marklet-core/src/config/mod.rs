@@ -12,6 +12,7 @@ pub mod schedules;
 pub mod schema;
 pub mod schema_cache;
 pub mod secrets;
+pub mod snapshot;
 pub mod sql_check;
 pub mod template;
 pub mod tools;

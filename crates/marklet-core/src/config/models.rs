@@ -75,7 +75,7 @@ pub struct ModelConfigEntry {
     pub pricing: Option<ModelPricing>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub name: String,
     #[serde(default)]

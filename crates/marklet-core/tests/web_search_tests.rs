@@ -3,13 +3,12 @@ use std::sync::{Arc, Mutex};
 
 use marklet_core::config::preferences::{save_preferences, UserPreferencesFile};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+use marklet_core::config::snapshot::WorkspaceSnapshot;
 use marklet_core::config::web_search::{
     resolve_effective_web_search, GlobalWebSearchConfig, WebSearchProviderKind,
     WorkspaceWebSearchConfigFile,
 };
-use marklet_core::config::workflow::{
-    parse_workflow_markdown, validate_workflow_with_options, WorkflowValidationOptions,
-};
+use marklet_core::config::workflow::parse_workflow_markdown;
 use marklet_core::config::workspace::WorkspaceConfig;
 use marklet_core::registry::builtins::{
     builtin_tool_defs, execute_builtin_tool_with_context, BuiltinExecContext, BUILTIN_WEB_FETCH,
@@ -234,7 +233,7 @@ Search and answer with citations.
 "#,
     )
     .unwrap();
-    let diags = validate_workflow_with_options(&wf, &WorkflowValidationOptions::default());
+    let diags = WorkspaceSnapshot::in_memory().check_workflow(&wf);
     assert!(
         !diags.iter().any(|d| d.code == "CITATIONS_WITHOUT_SOURCES"),
         "{diags:?}"

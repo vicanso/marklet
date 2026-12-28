@@ -7,10 +7,11 @@ use tokio::sync::broadcast;
 
 use marklet_core::config::models::{builtin_mock_model, load_models_for_workspace};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+use marklet_core::config::snapshot::WorkspaceSnapshot;
 use marklet_core::config::template::{render_string, RunContext, StepOutputValue};
 use marklet_core::config::tools::load_tools_file;
 use marklet_core::config::workflow::{
-    infer_input_fields, parse_workflow_markdown, validate_workflow, DiagnosticSeverity,
+    infer_input_fields, parse_workflow_markdown, DiagnosticSeverity,
 };
 use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
 use marklet_core::engine::events::{ApprovalStatus, RunEvent, RunStatus};
@@ -77,7 +78,9 @@ Handle B
 "#;
     let wf = parse_workflow_markdown(raw).expect("parses frontmatter");
     let models = HashSet::from(["mock-smart".to_string()]);
-    let diags = validate_workflow(&wf, None, Some(&models));
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_models(models)
+        .check_workflow(&wf);
     assert!(
         diags
             .iter()
@@ -221,7 +224,10 @@ async fn end_to_end_workflow_with_mcp_approval_and_jsonl() {
 
     let reg_tools = registry.registered_names().await;
     let reg_models: HashSet<String> = models.keys().cloned().collect();
-    let diags = validate_workflow(&wf, Some(&reg_tools), Some(&reg_models));
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools)
+        .with_models(reg_models)
+        .check_workflow(&wf);
     assert!(
         diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "unexpected errors: {diags:?}"
@@ -599,7 +605,7 @@ hi
 "#,
     )
     .unwrap();
-    let diags = validate_workflow(&wf_bad, None, None);
+    let diags = WorkspaceSnapshot::in_memory().check_workflow(&wf_bad);
     assert!(diags.iter().any(|d| d.code == "INVALID_SCHEDULE"));
 }
 
@@ -754,7 +760,7 @@ visits={{loop.visits.classify}} steps={{loop.step_count}}
     )
     .unwrap();
 
-    let diags = validate_workflow(&wf, None, None);
+    let diags = WorkspaceSnapshot::in_memory().check_workflow(&wf);
     assert!(
         diags.iter().all(|d| d.severity != marklet_core::config::workflow::DiagnosticSeverity::Error),
         "unexpected diags: {diags:?}"
@@ -973,7 +979,7 @@ async fn composable_fanout_checkpoint_state_and_nested_diagram_workflow() {
     use std::sync::Arc;
     use marklet_core::config::models::load_models_for_workspace;
     use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-    use marklet_core::config::workflow::{collect_workspace_workflow_names, validate_workflow_with_workflows};
+    use marklet_core::config::workflow::collect_workspace_workflow_names;
     use serde_json::json;
 
     let home = TempDir::new().unwrap();
@@ -1351,12 +1357,11 @@ steps:
     let tool_names: std::collections::HashSet<String> =
         tools_file.tools.iter().map(|t| t.name.clone()).collect();
     let model_names: std::collections::HashSet<String> = models.keys().cloned().collect();
-    let diags = validate_workflow_with_workflows(
-        &watcher_wf,
-        Some(&tool_names),
-        Some(&model_names),
-        Some(&known_workflows),
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_tools(tool_names)
+        .with_models(model_names)
+        .with_workflow_names(known_workflows)
+        .check_workflow(&watcher_wf);
     assert!(
         diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "unexpected watcher diagnostics: {diags:?}"
@@ -2274,7 +2279,7 @@ Hello
 "#,
     )
     .unwrap();
-    let diags = validate_workflow(&reserved_wf, None, None);
+    let diags = WorkspaceSnapshot::in_memory().check_workflow(&reserved_wf);
     assert!(
         diags
             .iter()
@@ -2360,7 +2365,7 @@ Skipped.
     )
     .unwrap();
 
-    let wf_diags = validate_workflow(&wf, None, None);
+    let wf_diags = WorkspaceSnapshot::in_memory().check_workflow(&wf);
     assert!(
         wf_diags
             .iter()
@@ -2496,6 +2501,10 @@ async fn mcp_wildcard_tools_allowlist_and_validation() {
     let reg_tools = registry.registered_names().await;
     let reg_models: HashSet<String> = models.keys().cloned().collect();
 
+    let snap_wc = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools)
+        .with_models(reg_models);
+
     // Missing MCP wildcard fails static check
     let bad_wf = parse_workflow_markdown(
         r#"---
@@ -2512,7 +2521,7 @@ hello
 "#,
     )
     .unwrap();
-    let bad_diags = validate_workflow(&bad_wf, Some(&reg_tools), Some(&reg_models));
+    let bad_diags = snap_wc.check_workflow(&bad_wf);
     assert!(
         bad_diags
             .iter()
@@ -2536,7 +2545,7 @@ hello
 "#,
     )
     .unwrap();
-    let all_diags = validate_workflow(&all_wf, Some(&reg_tools), Some(&reg_models));
+    let all_diags = snap_wc.check_workflow(&all_wf);
     assert!(
         all_diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "unexpected errors for `*`: {all_diags:?}"
@@ -2550,7 +2559,7 @@ hello
             r#"tools: ["crm.*"]"#,
         );
     let wf = parse_workflow_markdown(&wf_raw).unwrap();
-    let diags = validate_workflow(&wf, Some(&reg_tools), Some(&reg_models));
+    let diags = snap_wc.check_workflow(&wf);
     assert!(
         diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "unexpected errors for crm.*: {diags:?}"
@@ -2714,7 +2723,10 @@ Handled.
 "#,
     )
     .unwrap();
-    let diags_a = validate_workflow(&wf_a, Some(&reg_tools), Some(&reg_models));
+    let diags_a = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools.iter().cloned())
+        .with_models(reg_models.iter().cloned())
+        .check_workflow(&wf_a);
     assert!(
         diags_a.is_empty(),
         "expected zero diagnostics (errors/warnings) for `type: end`, got: {diags_a:?}"
@@ -2800,7 +2812,10 @@ Handled.
 "#,
     )
     .unwrap();
-    let diags_b = validate_workflow(&wf_b, Some(&reg_tools), Some(&reg_models));
+    let diags_b = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools)
+        .with_models(reg_models)
+        .check_workflow(&wf_b);
     assert!(
         diags_b.is_empty(),
         "expected zero diagnostics (errors/warnings) for `__end__`, got: {diags_b:?}"
@@ -2869,8 +2884,6 @@ Handled.
 
 #[test]
 fn offline_configured_mcp_server_emits_warning_not_error() {
-    use marklet_core::config::workflow::validate_workflow_with_context;
-
     let reg_models: HashSet<String> = ["mock-smart".to_string()].into_iter().collect();
     let configured_mcp: HashSet<String> = ["codegraph".to_string()].into_iter().collect();
 
@@ -2894,13 +2907,11 @@ Inspect codebase with codegraph.
 
     // 1. Configured `codegraph` has 0 loaded tools -> Warning `MCP_SERVER_UNAVAILABLE`, 0 Errors
     let reg_tools_offline: HashSet<String> = ["wecom_notify".to_string()].into_iter().collect();
-    let diags_offline = validate_workflow_with_context(
-        &wf_wildcard,
-        Some(&reg_tools_offline),
-        Some(&reg_models),
-        None,
-        Some(&configured_mcp),
-    );
+    let offline_snap = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools_offline)
+        .with_models(reg_models.iter().cloned())
+        .with_mcp_servers(configured_mcp.iter().cloned());
+    let diags_offline = offline_snap.check_workflow(&wf_wildcard);
     assert!(
         !diags_offline
             .iter()
@@ -2928,13 +2939,7 @@ steps:
 "#,
     )
     .unwrap();
-    let diags_tool_offline = validate_workflow_with_context(
-        &wf_direct_tool,
-        Some(&reg_tools_offline),
-        Some(&reg_models),
-        None,
-        Some(&configured_mcp),
-    );
+    let diags_tool_offline = offline_snap.check_workflow(&wf_direct_tool);
     assert!(
         !diags_tool_offline
             .iter()
@@ -2954,13 +2959,11 @@ steps:
     let reg_tools_online: HashSet<String> = ["codegraph.codegraph_explore".to_string()]
         .into_iter()
         .collect();
-    let diags_online = validate_workflow_with_context(
-        &wf_wildcard,
-        Some(&reg_tools_online),
-        Some(&reg_models),
-        None,
-        Some(&configured_mcp),
-    );
+    let online_snap = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools_online)
+        .with_models(reg_models)
+        .with_mcp_servers(configured_mcp);
+    let diags_online = online_snap.check_workflow(&wf_wildcard);
     assert!(
         diags_online.is_empty(),
         "expected zero diagnostics once codegraph.* is loaded, got: {diags_online:?}"
@@ -2983,13 +2986,7 @@ Call missing tool.
 "#,
     )
     .unwrap();
-    let diags_bad_specific = validate_workflow_with_context(
-        &wf_bad_specific,
-        Some(&reg_tools_online),
-        Some(&reg_models),
-        None,
-        Some(&configured_mcp),
-    );
+    let diags_bad_specific = online_snap.check_workflow(&wf_bad_specific);
     assert!(
         diags_bad_specific
             .iter()
@@ -3015,13 +3012,7 @@ Try missing server.
 "#,
     )
     .unwrap();
-    let diags_missing = validate_workflow_with_context(
-        &wf_missing,
-        Some(&reg_tools_offline),
-        Some(&reg_models),
-        None,
-        Some(&configured_mcp),
-    );
+    let diags_missing = offline_snap.check_workflow(&wf_missing);
     assert!(
         diags_missing
             .iter()
@@ -3119,7 +3110,10 @@ steps:
     )
     .unwrap();
 
-    let diags = validate_workflow(&wf, Some(&reg_tools), Some(&reg_models));
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools)
+        .with_models(reg_models)
+        .check_workflow(&wf);
     assert!(
         diags.is_empty(),
         "expected zero diagnostics for dual-mode parameterized workflow, got: {diags:?}"
@@ -3462,7 +3456,9 @@ Hello
         let parsed_bad = parse_workflow_markdown(&md).unwrap();
         let mut models_set = HashSet::new();
         models_set.insert("mock-smart".to_string());
-        let diags = validate_workflow(&parsed_bad, None, Some(&models_set));
+        let diags = WorkspaceSnapshot::in_memory()
+            .with_models(models_set)
+            .check_workflow(&parsed_bad);
         assert!(
             diags.iter().any(|d| d.severity == DiagnosticSeverity::Error && d.code == "INVALID_TOKEN_BUDGET"),
             "expected INVALID_TOKEN_BUDGET for:\n{bad_yaml}\ngot: {diags:?}"
@@ -3890,7 +3886,7 @@ async fn evaluate_workflow_token_budget_reports_usage_remaining_exceeded_and_res
 async fn branch_empty_non_empty_and_exact_priority_matching() {
     use marklet_core::config::models::load_models_for_workspace;
     use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-    use marklet_core::config::workflow::{validate_workflow, DiagnosticSeverity};
+    use marklet_core::config::workflow::DiagnosticSeverity;
 
     let home = TempDir::new().unwrap();
     let ws_dir = home.path().join("branch_ws");
@@ -3939,7 +3935,7 @@ HAD_CONTENT
 "#,
     )
     .unwrap();
-    let diags = validate_workflow(&wf_split, None, None);
+    let diags = WorkspaceSnapshot::in_memory().check_workflow(&wf_split);
     assert!(
         diags
             .iter()
@@ -4047,7 +4043,7 @@ NON_EMPTY_FALLBACK
 "#,
     )
     .unwrap();
-    let diags2 = validate_workflow(&wf_priority, None, None);
+    let diags2 = WorkspaceSnapshot::in_memory().check_workflow(&wf_priority);
     assert!(
         diags2
             .iter()
@@ -4382,9 +4378,7 @@ async fn workflow_timeout_validation_and_enforcement() {
     use marklet_core::config::models::load_models_for_workspace;
     use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
     use marklet_core::config::tools::load_tools_file;
-    use marklet_core::config::workflow::{
-        parse_workflow_timeout, validate_workflow, DiagnosticSeverity,
-    };
+    use marklet_core::config::workflow::{parse_workflow_timeout, DiagnosticSeverity};
     use std::time::Instant;
 
     // 1. Valid parsing
@@ -4399,7 +4393,7 @@ async fn workflow_timeout_validation_and_enforcement() {
         );
         let parsed = parse_workflow_markdown(&md).unwrap();
         assert!(parsed.timeout_secs.is_none());
-        let diags = validate_workflow(&parsed, None, None);
+        let diags = WorkspaceSnapshot::in_memory().check_workflow(&parsed);
         assert!(
             diags
                 .iter()
@@ -5379,10 +5373,6 @@ err={{steps.bad_fan.error}}
 
 #[test]
 fn phase0_commit1_static_validation_codes() {
-    use marklet_core::config::workflow::{
-        validate_workflow_with_options, WorkflowValidationOptions,
-    };
-
     let mut reg_tools = HashSet::new();
     reg_tools.insert("safe_tool".to_string());
     reg_tools.insert("gated_tool".to_string());
@@ -5433,21 +5423,11 @@ Should not allow prompt section on tool step
     )
     .unwrap();
 
-    let diags = validate_workflow_with_options(
-        &wf,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools),
-            approval_gated_tools: Some(&approval_tools),
-            registered_models: Some(&reg_models),
-            default_model: None,
-            available_workflows: None,
-            configured_mcp_servers: None,
-            workflow_contracts: None,
-            tool_output_schemas: None,
-            workspace_dir: None,
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools)
+        .with_approval_tools(approval_tools)
+        .with_models(reg_models)
+        .check_workflow(&wf);
 
     let has = |code: &str, sev: DiagnosticSeverity| {
         diags.iter().any(|d| d.code == code && d.severity == sev)
@@ -5903,9 +5883,6 @@ steps:
 
 #[test]
 fn phase0_commit2_legacy_and_cross_workflow_diagnostics() {
-    use marklet_core::config::workflow::{
-        validate_workflow_with_options, WorkflowValidationOptions,
-    };
     use std::collections::HashMap;
 
     let mut reg_tools = HashSet::new();
@@ -5999,21 +5976,12 @@ steps:
     )
     .unwrap();
 
-    let diags = validate_workflow_with_options(
-        &caller_with_ref,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools),
-            approval_gated_tools: None,
-            registered_models: Some(&reg_models),
-            default_model: None,
-            available_workflows: Some(&avail_wfs),
-            configured_mcp_servers: None,
-            workflow_contracts: Some(&contracts),
-            tool_output_schemas: None,
-            workspace_dir: None,
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools)
+        .with_models(reg_models)
+        .with_workflow_names(avail_wfs)
+        .with_workflow_contracts(contracts)
+        .check_workflow(&caller_with_ref);
 
     let has = |code: &str, sev: DiagnosticSeverity| {
         diags.iter().any(|d| d.code == code && d.severity == sev)
@@ -6043,7 +6011,7 @@ steps:
 "#,
     )
     .unwrap();
-    let d_bad = validate_workflow(&bad_schema_wf, None, None);
+    let d_bad = WorkspaceSnapshot::in_memory().check_workflow(&bad_schema_wf);
     assert!(d_bad.iter().any(|d| d.code == "INVALID_OUTPUT_SCHEMA"), "{d_bad:?}");
 
     let unverified_wf = parse_workflow_markdown(
@@ -6060,7 +6028,7 @@ steps:
 "#,
     )
     .unwrap();
-    let d_unv = validate_workflow(&unverified_wf, None, None);
+    let d_unv = WorkspaceSnapshot::in_memory().check_workflow(&unverified_wf);
     assert!(
         d_unv
             .iter()
@@ -6072,9 +6040,6 @@ steps:
 #[tokio::test]
 async fn workspace_default_model_resolution_and_static_checks() {
     use marklet_core::config::models::{builtin_mock_model, load_default_model_for_workspace};
-    use marklet_core::config::workflow::{
-        validate_workflow_with_options, WorkflowValidationOptions,
-    };
 
     let home = TempDir::new().unwrap();
     let ws_dir = home.path().join("ws");
@@ -6119,15 +6084,13 @@ Hello {{input.name}}
 "#,
     )
     .unwrap();
-    let d1 = validate_workflow_with_options(
-        &llm_no_model,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools),
-            registered_models: Some(&reg_models),
-            default_model: default_model.as_deref(),
-            ..Default::default()
-        },
-    );
+    let mut snap_d1 = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools.iter().cloned())
+        .with_models(reg_models.iter().cloned());
+    if let Some(dm) = default_model.as_deref() {
+        snap_d1 = snap_d1.with_default_model(dm);
+    }
+    let d1 = snap_d1.check_workflow(&llm_no_model);
     assert!(
         d1.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "unexpected errors: {d1:?}"
@@ -6199,30 +6162,21 @@ Hello {{input.name}}
     assert_eq!(det.steps[0].model.as_deref(), Some("mock-smart"));
 
     // (2) Workspace default pointing to missing model -> UNKNOWN_DEFAULT_MODEL
-    let d2 = validate_workflow_with_options(
-        &llm_no_model,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools),
-            registered_models: Some(&reg_models),
-            default_model: Some("missing"),
-            ..Default::default()
-        },
-    );
+    let d2 = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools.iter().cloned())
+        .with_models(reg_models.iter().cloned())
+        .with_default_model("missing")
+        .check_workflow(&llm_no_model);
     assert!(
         d2.iter().any(|d| d.code == "UNKNOWN_DEFAULT_MODEL" && d.severity == DiagnosticSeverity::Error),
         "{d2:?}"
     );
 
     // (3) No default + no workflow model -> NO_MODEL_RESOLVED on llm, tool-only workflow passes cleanly
-    let d3 = validate_workflow_with_options(
-        &llm_no_model,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools),
-            registered_models: Some(&reg_models),
-            default_model: None,
-            ..Default::default()
-        },
-    );
+    let d3 = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools.iter().cloned())
+        .with_models(reg_models.iter().cloned())
+        .check_workflow(&llm_no_model);
     assert!(
         d3.iter().any(|d| d.code == "NO_MODEL_RESOLVED" && d.severity == DiagnosticSeverity::Error),
         "{d3:?}"
@@ -6241,15 +6195,10 @@ steps:
 "#,
     )
     .unwrap();
-    let d4 = validate_workflow_with_options(
-        &tool_only,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools),
-            registered_models: Some(&reg_models),
-            default_model: None,
-            ..Default::default()
-        },
-    );
+    let d4 = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools)
+        .with_models(reg_models)
+        .check_workflow(&tool_only);
     assert!(
         d4.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "tool-only workflow should not require a model: {d4:?}"
@@ -6258,9 +6207,7 @@ steps:
 
 #[tokio::test]
 async fn single_prompt_workflow_parsing_and_execution() {
-    use marklet_core::config::workflow::{
-        validate_workflow_with_options, StepType, WorkflowValidationOptions,
-    };
+    use marklet_core::config::workflow::StepType;
 
     let raw = r#"---
 name: quick_topic
@@ -6287,14 +6234,10 @@ Explain {{input.topic}} in three bullet points.
 
     let mut reg_models = HashSet::new();
     reg_models.insert("mock-smart".to_string());
-    let diags = validate_workflow_with_options(
-        &parsed,
-        &WorkflowValidationOptions {
-            registered_models: Some(&reg_models),
-            default_model: Some("mock-smart"),
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_models(reg_models)
+        .with_default_model("mock-smart")
+        .check_workflow(&parsed);
     assert!(
         diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "unexpected diagnostics: {diags:?}"
@@ -6303,13 +6246,15 @@ Explain {{input.topic}} in three bullet points.
     // Invalid empty/heading combinations keep EMPTY_STEPS
     let with_heading = parse_workflow_markdown("---\nname: bad_sp\n---\n\n## main\nHello\n").unwrap();
     assert!(!with_heading.is_single_prompt);
-    assert!(validate_workflow(&with_heading, None, None)
+    assert!(WorkspaceSnapshot::in_memory()
+        .check_workflow(&with_heading)
         .iter()
         .any(|d| d.code == "EMPTY_STEPS"));
 
     let blank_body = parse_workflow_markdown("---\nname: blank_sp\n---\n\n   \n").unwrap();
     assert!(!blank_body.is_single_prompt);
-    assert!(validate_workflow(&blank_body, None, None)
+    assert!(WorkspaceSnapshot::in_memory()
+        .check_workflow(&blank_body)
         .iter()
         .any(|d| d.code == "EMPTY_STEPS"));
 
@@ -6523,9 +6468,6 @@ async fn tool_output_schema_in_step_vs_llm_loop_and_static_checks() {
     use marklet_core::config::tools::{
         parse_tools_yaml, validate_tools_diagnostics, ToolsYamlFile,
     };
-    use marklet_core::config::workflow::{
-        validate_workflow_with_options, WorkflowValidationOptions,
-    };
 
     let home = TempDir::new().unwrap();
     let ws_dir = home.path().join("ws");
@@ -6602,15 +6544,11 @@ Missing {{steps.run_tool.output.nonexistent}}
 "#,
     )
     .unwrap();
-    let diags = validate_workflow_with_options(
-        &wf_warn,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools),
-            registered_models: Some(&reg_models),
-            tool_output_schemas: Some(&tool_output_schemas),
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools)
+        .with_models(reg_models)
+        .with_tool_schemas(tool_output_schemas)
+        .check_workflow(&wf_warn);
     assert!(
         diags
             .iter()
@@ -6862,10 +6800,7 @@ mcp_servers:
 #[tokio::test]
 async fn evidence_selectors_per_step_last_and_eviction() {
     use marklet_core::config::template::{lookup_path, render_string, EvidenceEntry, RunContext};
-    use marklet_core::config::workflow::{
-        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
-        WorkflowValidationOptions,
-    };
+    use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
 
     // 1. Unit behavior of EvidenceEntry + lookup_path + eviction
     let mut ctx = RunContext::default();
@@ -6957,13 +6892,9 @@ steps:
 A=[{{context.a}}|{{context.a.last}}] B=[{{context.b.last}}]
 "#;
     let wf = parse_workflow_markdown(wf_md).unwrap();
-    let diags = validate_workflow_with_options(
-        &wf,
-        &WorkflowValidationOptions {
-            workspace_dir: Some(&ws_dir),
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_workspace_dir(&ws_dir)
+        .check_workflow(&wf);
     assert!(
         diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "{diags:?}"
@@ -7056,7 +6987,7 @@ steps:
 "#,
     )
     .unwrap();
-    let bad_diags = validate_workflow_with_options(&bad_wf, &WorkflowValidationOptions::default());
+    let bad_diags = WorkspaceSnapshot::in_memory().check_workflow(&bad_wf);
     assert!(bad_diags
         .iter()
         .any(|d| d.code == "UNKNOWN_CONTEXT_STEP" && d.severity == DiagnosticSeverity::Error));
@@ -7067,8 +6998,7 @@ async fn prompt_partials_expand_cycle_depth_missing_and_not_allowed_here() {
     use marklet_core::config::template::expand_prompt_partials;
     use marklet_core::config::tools::{parse_tools_yaml, validate_tools_diagnostics};
     use marklet_core::config::workflow::{
-        infer_input_fields_with_workspace, parse_workflow_markdown, validate_workflow_with_options,
-        DiagnosticSeverity, WorkflowValidationOptions,
+        infer_input_fields_with_workspace, parse_workflow_markdown, DiagnosticSeverity,
     };
 
     let ws = TempDir::new().unwrap();
@@ -7118,14 +7048,10 @@ steps:
     )
     .unwrap();
     let models: HashSet<String> = ["mock-smart".to_string()].into_iter().collect();
-    let ok_diags = validate_workflow_with_options(
-        &wf_valid,
-        &WorkflowValidationOptions {
-            registered_models: Some(&models),
-            workspace_dir: Some(&ws_dir),
-            ..Default::default()
-        },
-    );
+    let partial_snap = WorkspaceSnapshot::in_memory()
+        .with_models(models)
+        .with_workspace_dir(&ws_dir);
+    let ok_diags = partial_snap.check_workflow(&wf_valid);
     assert!(
         ok_diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "{ok_diags:?}"
@@ -7136,26 +7062,12 @@ steps:
 
     // Cycle check -> PARTIAL_CYCLE
     let wf_cycle = parse_workflow_markdown("---\nname: c\nmodel: mock-smart\n---\n\n{{> cyc_a}}\n").unwrap();
-    let d_cycle = validate_workflow_with_options(
-        &wf_cycle,
-        &WorkflowValidationOptions {
-            registered_models: Some(&models),
-            workspace_dir: Some(&ws_dir),
-            ..Default::default()
-        },
-    );
+    let d_cycle = partial_snap.check_workflow(&wf_cycle);
     assert!(d_cycle.iter().any(|d| d.code == "PARTIAL_CYCLE"), "{d_cycle:?}");
 
     // Depth check -> PARTIAL_DEPTH_EXCEEDED
     let wf_depth = parse_workflow_markdown("---\nname: d\nmodel: mock-smart\n---\n\n{{> p1}}\n").unwrap();
-    let d_depth = validate_workflow_with_options(
-        &wf_depth,
-        &WorkflowValidationOptions {
-            registered_models: Some(&models),
-            workspace_dir: Some(&ws_dir),
-            ..Default::default()
-        },
-    );
+    let d_depth = partial_snap.check_workflow(&wf_depth);
     assert!(
         d_depth.iter().any(|d| d.code == "PARTIAL_DEPTH_EXCEEDED"),
         "{d_depth:?}"
@@ -7166,14 +7078,7 @@ steps:
         "---\nname: m\nmodel: mock-smart\n---\n\n{{> missing_one}} {{> ../escape}}\n",
     )
     .unwrap();
-    let d_missing = validate_workflow_with_options(
-        &wf_missing,
-        &WorkflowValidationOptions {
-            registered_models: Some(&models),
-            workspace_dir: Some(&ws_dir),
-            ..Default::default()
-        },
-    );
+    let d_missing = partial_snap.check_workflow(&wf_missing);
     assert!(d_missing.iter().any(|d| d.code == "UNKNOWN_PARTIAL"), "{d_missing:?}");
 
     // Disallowed outside prompts -> PARTIAL_NOT_ALLOWED_HERE
@@ -7193,14 +7098,7 @@ ok
 "#,
     )
     .unwrap();
-    let d_yaml = validate_workflow_with_options(
-        &wf_yaml_partial,
-        &WorkflowValidationOptions {
-            registered_models: Some(&models),
-            workspace_dir: Some(&ws_dir),
-            ..Default::default()
-        },
-    );
+    let d_yaml = partial_snap.check_workflow(&wf_yaml_partial);
     assert!(
         d_yaml.iter().any(|d| d.code == "PARTIAL_NOT_ALLOWED_HERE"),
         "{d_yaml:?}"
@@ -7309,7 +7207,7 @@ tools:
 async fn llm_workflows_callable_tool_execution_trace_and_token_rollup() {
     use marklet_core::config::workflow::{
         collect_workspace_workflow_names, collect_workspace_workflows, parse_workflow_markdown,
-        validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
+        DiagnosticSeverity,
     };
 
     let home = TempDir::new().unwrap();
@@ -7377,17 +7275,13 @@ Look up topic {{input.topic}} using the helper workflow.
     let caller_wf = parse_workflow_markdown(caller_md).unwrap();
     let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
     let reg_models: HashSet<String> = models.keys().cloned().collect();
-    let diags = validate_workflow_with_options(
-        &caller_wf,
-        &WorkflowValidationOptions {
-            registered_models: Some(&reg_models),
-            default_model: Some("mock-smart"),
-            available_workflows: Some(&avail_wfs),
-            workflow_contracts: Some(&contracts),
-            workspace_dir: Some(&ws_dir),
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_models(reg_models)
+        .with_default_model("mock-smart")
+        .with_workflow_names(avail_wfs)
+        .with_workflow_contracts(contracts)
+        .with_workspace_dir(&ws_dir)
+        .check_workflow(&caller_wf);
     assert!(
         diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "{diags:?}"
@@ -7734,10 +7628,7 @@ Run gated_helper.
 #[test]
 fn llm_workflows_static_validation_diagnostics() {
     use std::collections::HashMap;
-    use marklet_core::config::workflow::{
-        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
-        WorkflowValidationOptions,
-    };
+    use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
 
     let uncallable = parse_workflow_markdown(
         "---\nname: uncallable\ndescription: Missing schemas\n---\n\nhi\n",
@@ -7767,15 +7658,11 @@ Use tools.
     )
     .unwrap();
 
-    let diags = validate_workflow_with_options(
-        &caller,
-        &WorkflowValidationOptions {
-            registered_models: Some(&models),
-            available_workflows: Some(&avail),
-            workflow_contracts: Some(&contracts),
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_models(models)
+        .with_workflow_names(avail)
+        .with_workflow_contracts(contracts)
+        .check_workflow(&caller);
     let has = |code: &str| {
         diags
             .iter()
@@ -7788,10 +7675,7 @@ Use tools.
 
 #[test]
 fn phase2_concurrency_and_parallel_static_validation_codes() {
-    use marklet_core::config::workflow::{
-        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
-        WorkflowValidationOptions,
-    };
+    use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
 
     let md = r#"---
 name: parallel_bad
@@ -7856,14 +7740,10 @@ Prompt {{steps.g1_a.output}}
     let wf = parse_workflow_markdown(md).unwrap();
     let tools: HashSet<String> = ["echo_tool".to_string()].into_iter().collect();
     let models: HashSet<String> = ["mock-smart".to_string()].into_iter().collect();
-    let diags = validate_workflow_with_options(
-        &wf,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&tools),
-            registered_models: Some(&models),
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_tools(tools)
+        .with_models(models)
+        .check_workflow(&wf);
     let has = |code: &str, sev: DiagnosticSeverity| {
         diags.iter().any(|d| d.code == code && d.severity == sev)
     };
@@ -7892,16 +7772,12 @@ Prompt {{steps.g1_a.output}}
         let avail_wfs: HashSet<String> =
             marklet_core::config::workflow::collect_workspace_workflow_names(&wf_dir);
         let contracts = marklet_core::config::workflow::collect_workspace_workflows(&wf_dir);
-        let ex_diags = validate_workflow_with_options(
-            &triage_wf,
-            &WorkflowValidationOptions {
-                registered_tools: Some(&tool_names),
-                available_workflows: Some(&avail_wfs),
-                workflow_contracts: Some(&contracts),
-                workspace_dir: Some(&example_path),
-                ..Default::default()
-            },
-        );
+        let ex_diags = WorkspaceSnapshot::in_memory()
+            .with_tools(tool_names)
+            .with_workflow_names(avail_wfs)
+            .with_workflow_contracts(contracts)
+            .with_workspace_dir(&example_path)
+            .check_workflow(&triage_wf);
         let errors: Vec<_> = ex_diags
             .iter()
             .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -8687,10 +8563,7 @@ steps:
 
 #[tokio::test]
 async fn phase3_human_input_static_validation_submit_and_timeout_routing() {
-    use marklet_core::config::workflow::{
-        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
-        WorkflowValidationOptions,
-    };
+    use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
     use marklet_core::engine::approval::DecideError;
 
     // 1. Static validation checks for `type: input`
@@ -8717,7 +8590,7 @@ steps:
 ---
 "#;
     let bad_wf = parse_workflow_markdown(bad_md).unwrap();
-    let diags = validate_workflow_with_options(&bad_wf, &WorkflowValidationOptions::default());
+    let diags = WorkspaceSnapshot::in_memory().check_workflow(&bad_wf);
     let has = |code: &str| {
         diags
             .iter()
@@ -8937,10 +8810,7 @@ timedout={{steps.wait_user.error}}
 #[test]
 fn phase3_triggers_static_validation_and_secret_resolution() {
     use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-    use marklet_core::config::workflow::{
-        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
-        WorkflowValidationOptions,
-    };
+    use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
 
     let home = TempDir::new().unwrap();
     let ws = TempDir::new().unwrap();
@@ -8978,21 +8848,11 @@ ok
     let parsed = parse_workflow_markdown(raw).unwrap();
     let mut models = HashSet::new();
     models.insert("mock-smart".to_string());
-    let diags = validate_workflow_with_options(
-        &parsed,
-        &WorkflowValidationOptions {
-            registered_tools: None,
-            approval_gated_tools: None,
-            registered_models: Some(&models),
-            default_model: Some("mock-smart"),
-            available_workflows: None,
-            configured_mcp_servers: None,
-            workflow_contracts: None,
-            tool_output_schemas: None,
-            workspace_dir: Some(ws.path()),
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_models(models)
+        .with_default_model("mock-smart")
+        .with_workspace_dir(ws.path())
+        .check_workflow(&parsed);
     let codes: Vec<&str> = diags
         .iter()
         .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -9029,10 +8889,7 @@ fn phase3_scheduled_jobs_deprecation_and_idempotent_migration() {
         check_deprecated_scheduled_jobs, load_schedules_file, migrate_scheduled_jobs,
     };
     use marklet_core::config::tools::load_tools_file;
-    use marklet_core::config::workflow::{
-        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
-        WorkflowValidationOptions,
-    };
+    use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
 
     let ws = TempDir::new().unwrap();
     std::fs::create_dir_all(ws.path().join("config")).unwrap();
@@ -9120,14 +8977,10 @@ services:
     ] {
         let raw = std::fs::read_to_string(ws.path().join(wf_file)).unwrap();
         let parsed = parse_workflow_markdown(&raw).unwrap_or_else(|d| panic!("{wf_file}: {d:?}"));
-        let diags = validate_workflow_with_options(
-            &parsed,
-            &WorkflowValidationOptions {
-                registered_tools: Some(&reg_tools),
-                workspace_dir: Some(ws.path()),
-                ..WorkflowValidationOptions::default()
-            },
-        );
+        let diags = WorkspaceSnapshot::in_memory()
+            .with_tools(reg_tools.iter().cloned())
+            .with_workspace_dir(ws.path())
+            .check_workflow(&parsed);
         let errs: Vec<_> = diags
             .iter()
             .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -11238,7 +11091,6 @@ Denied cleanly: {{steps.narrow_deny.error}}
 fn phase6a_static_adhoc_and_actor_validation_diagnostics() {
     use marklet_core::config::actors::ActorsYamlFile;
     use marklet_core::config::connections::{parse_connections_yaml, validate_connections_diagnostics};
-    use marklet_core::config::workflow::{validate_workflow_with_options, WorkflowValidationOptions};
 
     let conns = parse_connections_yaml(
         r#"connections:
@@ -11301,14 +11153,10 @@ steps:
 "#,
     )
     .unwrap();
-    let d1 = validate_workflow_with_options(
-        &no_actors_wf,
-        &WorkflowValidationOptions {
-            connections: Some(&conns.connections),
-            actors: Some(&actors),
-            ..Default::default()
-        },
-    );
+    let d1 = WorkspaceSnapshot::in_memory()
+        .with_connections(conns.connections.clone())
+        .with_actors(actors.clone())
+        .check_workflow(&no_actors_wf);
     assert!(d1.iter().any(|d| d.code == "ADHOC_SQL_REQUIRES_ALLOWED_ACTORS"), "{d1:?}");
 
     let bad_refs_wf = parse_workflow_markdown(
@@ -11340,14 +11188,10 @@ steps:
 "#,
     )
     .unwrap();
-    let d2 = validate_workflow_with_options(
-        &bad_refs_wf,
-        &WorkflowValidationOptions {
-            connections: Some(&conns.connections),
-            actors: Some(&actors),
-            ..Default::default()
-        },
-    );
+    let d2 = WorkspaceSnapshot::in_memory()
+        .with_connections(conns.connections)
+        .with_actors(actors)
+        .check_workflow(&bad_refs_wf);
     let codes: HashSet<&str> = d2.iter().map(|d| d.code.as_str()).collect();
     assert!(codes.contains("UNKNOWN_ACTOR_GROUP"), "{d2:?}");
     assert!(codes.contains("INVALID_ALLOWED_ACTORS"), "{d2:?}");
@@ -11566,9 +11410,7 @@ fn build_phase8a_run(
 
 #[test]
 fn phase8a_conversation_static_validation_and_bounds() {
-    use marklet_core::config::workflow::{
-        collect_workspace_workflows, validate_workflow_with_options, WorkflowValidationOptions,
-    };
+    use marklet_core::config::workflow::collect_workspace_workflows;
     use marklet_core::testing::{validate_workspace_test_files, TestValidationContext};
 
     let dir = TempDir::new().unwrap();
@@ -11611,12 +11453,10 @@ ok
 
     let contracts = collect_workspace_workflows(&ws.join("workflows"));
     let avail = HashSet::from(["chat_callee".to_string(), "plain_callee".to_string()]);
-    let opts = WorkflowValidationOptions {
-        available_workflows: Some(&avail),
-        workflow_contracts: Some(&contracts),
-        workspace_dir: Some(ws),
-        ..Default::default()
-    };
+    let snap = WorkspaceSnapshot::in_memory()
+        .with_workflow_names(avail.iter().cloned())
+        .with_workflow_contracts(contracts.clone())
+        .with_workspace_dir(ws);
 
     // 1. Out-of-bounds max_turns / ttl / max_chars -> INVALID_CONVERSATION
     for bad_conv in [
@@ -11632,7 +11472,7 @@ ok
             "---\nname: bad_policy\nconversation:\n  {bad_conv}\nsteps:\n  - id: done\n    type: end\n    terminal: true\n---\n"
         );
         let wf = parse_workflow_markdown(&md).unwrap();
-        let diags = validate_workflow_with_options(&wf, &opts);
+        let diags = snap.check_workflow(&wf);
         assert!(
             diags.iter().any(|d| d.code == "INVALID_CONVERSATION" && d.severity == DiagnosticSeverity::Error),
             "expected INVALID_CONVERSATION for `{bad_conv}`, got {diags:?}"
@@ -11656,7 +11496,7 @@ steps:
 "#,
     )
     .unwrap();
-    let d_wh = validate_workflow_with_options(&wh_missing, &opts);
+    let d_wh = snap.check_workflow(&wh_missing);
     assert!(
         d_wh.iter()
             .any(|d| d.code == "CONVERSATION_NOT_DECLARED" && d.severity == DiagnosticSeverity::Error),
@@ -11679,7 +11519,7 @@ steps:
 "#,
     )
     .unwrap();
-    let d_step_bad = validate_workflow_with_options(&step_missing, &opts);
+    let d_step_bad = snap.check_workflow(&step_missing);
     assert!(
         d_step_bad
             .iter()
@@ -11701,7 +11541,7 @@ steps:
 "#,
     )
     .unwrap();
-    let d_step_ok = validate_workflow_with_options(&step_ok, &opts);
+    let d_step_ok = snap.check_workflow(&step_ok);
     assert!(
         d_step_ok.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "{d_step_ok:?}"
@@ -11727,7 +11567,7 @@ steps:
 "#,
     )
     .unwrap();
-    let d_fw = validate_workflow_with_options(&fw_bad, &opts);
+    let d_fw = snap.check_workflow(&fw_bad);
     assert!(
         d_fw.iter().any(|d| {
             d.code == "CONVERSATION_KEY_ON_UNSUPPORTED_TRIGGER"
@@ -11754,7 +11594,7 @@ steps:
 "#,
     )
     .unwrap();
-    let d_sched = validate_workflow_with_options(&sched_bad, &opts);
+    let d_sched = snap.check_workflow(&sched_bad);
     assert!(
         d_sched.iter().any(|d| {
             d.code == "CONVERSATION_KEY_ON_UNSUPPORTED_TRIGGER"
@@ -11779,7 +11619,7 @@ steps:
 "#,
     )
     .unwrap();
-    let d_nws = validate_workflow_with_options(&non_wf_step, &opts);
+    let d_nws = snap.check_workflow(&non_wf_step);
     assert!(
         d_nws
             .iter()
@@ -13562,10 +13402,7 @@ async fn wecom_messages_lazy_connect_after_offline_startup() {
 
 #[test]
 fn phase10_p2_title_schema_and_yaml_roundtrip() {
-    use marklet_core::config::workflow::{
-        validate_workflow_with_options, StepDefinition, StepType, WorkflowFrontmatter,
-        WorkflowValidationOptions,
-    };
+    use marklet_core::config::workflow::{StepDefinition, StepType, WorkflowFrontmatter};
 
     let md = r#"---
 name: refund_qa
@@ -13596,13 +13433,9 @@ ok
     assert_eq!(parsed.steps[2].title, None);
 
     let reg_tools = HashSet::from(["builtin.now".to_string()]);
-    let diags = validate_workflow_with_options(
-        &parsed,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools),
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools)
+        .check_workflow(&parsed);
     assert!(diags.is_empty(), "unexpected diagnostics for titled workflow: {diags:?}");
 
     // WorkflowFrontmatter and StepDefinition round-trip `title` cleanly and omit when None.
@@ -14136,10 +13969,7 @@ eval_ok
 
 #[test]
 fn schedule_network_parsing_and_warning_diagnostics() {
-    use marklet_core::config::workflow::{
-        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
-        WorkflowValidationOptions,
-    };
+    use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
 
     let md_single = r#"---
 name: office_sync
@@ -14187,16 +14017,12 @@ Bad net.
     assert!(wf_bad.schedule_error.is_some());
 
     // Configured networks: empty -> UNKNOWN_SCHEDULE_NETWORK Warning (not Error)
-    let empty_nets = HashSet::new();
+    let empty_nets = HashSet::<String>::new();
     let models = HashSet::from(["mock-smart".to_string()]);
-    let diags = validate_workflow_with_options(
-        &wf_single,
-        &WorkflowValidationOptions {
-            registered_models: Some(&models),
-            configured_networks: Some(&empty_nets),
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_models(models.iter().cloned())
+        .with_networks(empty_nets)
+        .check_workflow(&wf_single);
     assert!(
         diags
             .iter()
@@ -14210,14 +14036,10 @@ Bad net.
 
     // When `office` is configured -> no warning
     let configured_nets = HashSet::from(["office".to_string()]);
-    let clean_diags = validate_workflow_with_options(
-        &wf_single,
-        &WorkflowValidationOptions {
-            registered_models: Some(&models),
-            configured_networks: Some(&configured_nets),
-            ..Default::default()
-        },
-    );
+    let clean_diags = WorkspaceSnapshot::in_memory()
+        .with_models(models)
+        .with_networks(configured_nets)
+        .check_workflow(&wf_single);
     assert!(
         !clean_diags.iter().any(|d| d.code == "UNKNOWN_SCHEDULE_NETWORK"),
         "unexpected warning when office is configured: {clean_diags:?}"
@@ -14231,8 +14053,8 @@ async fn m3_waiting_windows_and_approval_timeout_diagnostics() {
         parse_tools_yaml, validate_tools_diagnostics_with_connections,
     };
     use marklet_core::config::workflow::{
-        parse_approval_timeout, parse_input_step_timeout, validate_workflow_with_options,
-        WorkflowValidationOptions, DEFAULT_APPROVAL_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS,
+        parse_approval_timeout, parse_input_step_timeout, DEFAULT_APPROVAL_TIMEOUT_MS,
+        MAX_WAIT_TIMEOUT_MS,
     };
 
     assert_eq!(DEFAULT_APPROVAL_TIMEOUT_MS, 24 * 60 * 60 * 1000);
@@ -14312,8 +14134,7 @@ Provide note.
 "#,
     )
     .unwrap();
-    let diags_input_ok =
-        validate_workflow_with_options(&wf_input_ok, &WorkflowValidationOptions::default());
+    let diags_input_ok = WorkspaceSnapshot::in_memory().check_workflow(&wf_input_ok);
     assert!(
         !diags_input_ok
             .iter()
@@ -14338,8 +14159,7 @@ Provide note.
 "#,
     )
     .unwrap();
-    let diags_input_bad =
-        validate_workflow_with_options(&wf_input_too_long, &WorkflowValidationOptions::default());
+    let diags_input_bad = WorkspaceSnapshot::in_memory().check_workflow(&wf_input_too_long);
     assert!(
         diags_input_bad
             .iter()
@@ -14359,8 +14179,7 @@ steps:
 "#,
     )
     .unwrap();
-    let diags_tool_bad =
-        validate_workflow_with_options(&wf_tool_too_long, &WorkflowValidationOptions::default());
+    let diags_tool_bad = WorkspaceSnapshot::in_memory().check_workflow(&wf_tool_too_long);
     assert!(
         diags_tool_bad
             .iter()
@@ -15282,7 +15101,7 @@ async fn step_transform_modifier_and_boolean_branch_rules() {
     use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
     use marklet_core::config::tools::parse_tools_yaml;
     use marklet_core::config::workflow::{
-        infer_input_fields, parse_workflow_markdown, validate_workflow, DiagnosticSeverity,
+        infer_input_fields, parse_workflow_markdown, DiagnosticSeverity,
     };
     use marklet_core::engine::approval::ApprovalBroker;
     use marklet_core::engine::events::RunStatus;
@@ -15378,7 +15197,7 @@ steps:
 "#;
 
     let wf = parse_workflow_markdown(wf_md).unwrap();
-    let diags = validate_workflow(&wf, None, None);
+    let diags = WorkspaceSnapshot::in_memory().check_workflow(&wf);
     assert!(diags.is_empty(), "{diags:?}");
 
     let inferred: Vec<String> = infer_input_fields(&wf)
@@ -15542,7 +15361,7 @@ steps:
 "#,
     )
     .unwrap();
-    let bad_diags = validate_workflow(&bad_wf, None, None);
+    let bad_diags = WorkspaceSnapshot::in_memory().check_workflow(&bad_wf);
     let has_err = |code: &str| {
         bad_diags
             .iter()
@@ -16522,7 +16341,6 @@ fn a2a_peers_config_diagnostics_and_workflow_warnings() {
         parse_tools_yaml, validate_tools_diagnostics, A2aPeerConfig, McpServerConfig,
         McpTransport, ToolsYamlFile,
     };
-    use marklet_core::config::workflow::{validate_workflow_with_options, WorkflowValidationOptions};
 
     // JSON Schema exposes `a2a_peers`
     let (_, schema) = get_config_schema("tools").unwrap();
@@ -16613,16 +16431,12 @@ steps:
 "#;
     let wf = parse_workflow_markdown(wf_md).unwrap();
     let configured_a2a = HashSet::from(["reviewer".to_string()]);
-    let reg_tools = HashSet::new();
-    let wf_diags = validate_workflow_with_options(
-        &wf,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools),
-            configured_a2a_peers: Some(&configured_a2a),
-            registered_models: Some(&HashSet::from(["mock-smart".to_string()])),
-            ..Default::default()
-        },
-    );
+    let reg_tools = HashSet::<String>::new();
+    let wf_diags = WorkspaceSnapshot::in_memory()
+        .with_tools(reg_tools)
+        .with_a2a_peers(configured_a2a)
+        .with_models(["mock-smart".to_string()])
+        .check_workflow(&wf);
     assert!(
         wf_diags
             .iter()

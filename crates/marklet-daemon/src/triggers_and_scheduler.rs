@@ -11,11 +11,9 @@ use marklet_core::config::schedule::{
     cron_matches, effective_rule_input, evaluate_schedule_at, schedule_rule_key,
     NormalizedSchedule, ScheduleKind,
 };
+use marklet_core::config::snapshot::WorkspaceSnapshot;
 use marklet_core::config::template::{render_string, render_tool_args, RunContext};
-use marklet_core::config::workflow::{
-    parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity, ParsedWorkflow,
-    WorkflowValidationOptions,
-};
+use marklet_core::config::workflow::parse_workflow_markdown;
 use marklet_core::config::workspace::resolve_effective_token_budget;
 use marklet_core::engine::events::{
     RunEvent, RunOrigin, RunRecord, RunStatus, AUTO_RUN_SUSPENSION_THRESHOLD,
@@ -67,100 +65,6 @@ impl DaemonState {
         });
     }
 
-    pub(crate) async fn get_cached_workspace_workflows(
-        &self,
-        wf_dir: &Path,
-    ) -> Arc<crate::CachedWorkflowDir> {
-        let Ok(entries) = std::fs::read_dir(wf_dir) else {
-            return Arc::new(crate::CachedWorkflowDir {
-                fingerprint: Vec::new(),
-                workflows: Vec::new(),
-                resolved_names: Vec::new(),
-                avail_names: HashSet::new(),
-                contracts: HashMap::new(),
-            });
-        };
-
-        let mut files: Vec<(String, PathBuf, u64, Option<std::time::SystemTime>)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|x| x.to_str()) != Some("md") {
-                continue;
-            }
-            let Some(file_name) = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            let meta = entry.metadata().ok();
-            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let modified = meta.and_then(|m| m.modified().ok());
-            files.push((file_name, path, len, modified));
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let fingerprint: Vec<(String, u64, Option<std::time::SystemTime>)> =
-            files.iter().map(|(n, _, l, m)| (n.clone(), *l, *m)).collect();
-
-        {
-            let cache = self.workflow_dir_cache.read().await;
-            if let Some(hit) = cache.get(wf_dir)
-                && hit.fingerprint == fingerprint
-            {
-                return Arc::clone(hit);
-            }
-        }
-
-        let mut workflows: Vec<Arc<ParsedWorkflow>> = Vec::with_capacity(files.len());
-        let mut resolved_names: Vec<String> = Vec::with_capacity(files.len());
-        let mut avail_names = HashSet::new();
-        let mut contracts: HashMap<String, ParsedWorkflow> = HashMap::new();
-        for (_, path, _, _) in files {
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::to_string);
-            if let Some(stem) = &stem {
-                avail_names.insert(stem.clone());
-            }
-            let Ok(raw) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(parsed) = parse_workflow_markdown(&raw) else {
-                continue;
-            };
-            let resolved_name = if parsed.name.trim().is_empty() {
-                stem.clone().unwrap_or_default()
-            } else {
-                parsed.name.clone()
-            };
-            if !parsed.name.trim().is_empty() {
-                avail_names.insert(parsed.name.clone());
-                contracts.insert(parsed.name.clone(), parsed.clone());
-            }
-            if let Some(stem) = stem {
-                contracts.entry(stem).or_insert_with(|| parsed.clone());
-            }
-            resolved_names.push(resolved_name);
-            workflows.push(Arc::new(parsed));
-        }
-
-        let built = Arc::new(crate::CachedWorkflowDir {
-            fingerprint,
-            workflows,
-            resolved_names,
-            avail_names,
-            contracts,
-        });
-        {
-            let mut cache = self.workflow_dir_cache.write().await;
-            cache.insert(wf_dir.to_path_buf(), Arc::clone(&built));
-        }
-        built
-    }
-
     /// Runs one scheduler tick at current local wall-clock time across all workspaces.
     pub async fn run_scheduler_tick(self: &Arc<Self>) {
         self.run_scheduler_tick_at(Local::now()).await;
@@ -185,7 +89,7 @@ impl DaemonState {
             if !wf_dir.exists() {
                 continue;
             }
-            let cached_wfs = self.get_cached_workspace_workflows(&wf_dir).await;
+            let cached_wfs = self.workflow_cache.load(&wf_dir);
             let has_enabled_schedule = cached_wfs
                 .workflows
                 .iter()
@@ -197,15 +101,7 @@ impl DaemonState {
             let Ok(rt) = self.ensure_runtime(&ws.id).await else {
                 continue;
             };
-            let mut ws_validation_ctx: Option<(
-                HashSet<String>,
-                HashSet<String>,
-                HashSet<String>,
-                HashMap<String, Value>,
-                HashSet<String>,
-                HashSet<String>,
-                HashSet<String>,
-            )> = None;
+            let mut ws_snap: Option<WorkspaceSnapshot> = None;
 
             for parsed in &cached_wfs.workflows {
                 let Some(sched) = &parsed.schedule else {
@@ -260,58 +156,23 @@ impl DaemonState {
                     .as_ref()
                     .expect("networks_ctx initialized");
 
-                if ws_validation_ctx.is_none() {
-                    let reg_tools = rt.registry.registered_names().await;
-                    let approval_tools = rt.registry.approval_gated_names().await;
-                    let unapproved_host_se = rt.registry.unapproved_host_side_effect_names().await;
-                    let tool_output_schemas = rt.registry.tool_output_schemas().await;
-                    let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
-                    let configured_mcp = rt.configured_mcp_servers();
-                    let configured_a2a = rt.configured_a2a_peers();
-                    ws_validation_ctx = Some((
-                        reg_tools,
-                        approval_tools,
-                        unapproved_host_se,
-                        tool_output_schemas,
-                        reg_models,
-                        configured_mcp,
-                        configured_a2a,
-                    ));
+                if ws_snap.is_none() {
+                    ws_snap = Some(
+                        rt.validation_snapshot_with(
+                            &self.workflow_cache,
+                            &self.marklet_home,
+                            configured_networks.clone(),
+                            None,
+                        )
+                        .await,
+                    );
                 }
-                let (
-                    reg_tools,
-                    approval_tools,
-                    unapproved_host_se,
-                    tool_output_schemas,
-                    reg_models,
-                    configured_mcp,
-                    configured_a2a,
-                ) = ws_validation_ctx
+                if ws_snap
                     .as_ref()
-                    .expect("ws_validation_ctx initialized");
-
-                let diags = validate_workflow_with_options(
-                    parsed,
-                    &WorkflowValidationOptions {
-                        registered_tools: Some(reg_tools),
-                        approval_gated_tools: Some(approval_tools),
-                        unapproved_host_side_effect_tools: Some(unapproved_host_se),
-                        registered_models: Some(reg_models),
-                        model_configs: Some(&rt.models),
-                        default_model: rt.default_model.as_deref(),
-                        available_workflows: Some(&cached_wfs.avail_names),
-                        configured_mcp_servers: Some(configured_mcp),
-                        configured_a2a_peers: Some(configured_a2a),
-                        workflow_contracts: Some(&cached_wfs.contracts),
-                        tool_output_schemas: Some(tool_output_schemas),
-                        workspace_dir: Some(Path::new(&ws.path)),
-                        marklet_home: Some(&self.marklet_home),
-                        connections: Some(&rt.connections_file.connections),
-                        actors: Some(&rt.actors_file),
-                        configured_networks: Some(configured_networks),
-                    },
-                );
-                if diags.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
+                    .expect("ws_snap initialized")
+                    .check_workflow(parsed)
+                    .has_errors()
+                {
                     continue;
                 }
 

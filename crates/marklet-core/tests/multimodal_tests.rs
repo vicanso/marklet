@@ -15,10 +15,8 @@ use marklet_core::config::models::{
 use marklet_core::config::preferences::RetentionPolicyConfig;
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::load_tools_file;
-use marklet_core::config::workflow::{
-    parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
-    WorkflowValidationOptions,
-};
+use marklet_core::config::snapshot::WorkspaceSnapshot;
+use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::{RunOrigin, RunStatus};
 use marklet_core::llm::LiveLlmAdapter;
@@ -302,7 +300,7 @@ steps:
 Hello
 "#;
     let parsed_bad = parse_workflow_markdown(bad_multi).unwrap();
-    let diags = validate_workflow_with_options(&parsed_bad, &WorkflowValidationOptions::default());
+    let diags = WorkspaceSnapshot::in_memory().check_workflow(&parsed_bad);
     assert!(
         diags
             .iter()
@@ -322,8 +320,7 @@ steps:
 Done
 "#;
     let parsed_tool = parse_workflow_markdown(bad_tool_step).unwrap();
-    let tool_diags =
-        validate_workflow_with_options(&parsed_tool, &WorkflowValidationOptions::default());
+    let tool_diags = WorkspaceSnapshot::in_memory().check_workflow(&parsed_tool);
     assert!(
         tool_diags
             .iter()
@@ -350,13 +347,9 @@ Read receipt [S1].
     )
     .unwrap()
     .connections;
-    let cite_diags = validate_workflow_with_options(
-        &parsed_cite,
-        &WorkflowValidationOptions {
-            connections: Some(&conns),
-            ..Default::default()
-        },
-    );
+    let cite_diags = WorkspaceSnapshot::in_memory()
+        .with_connections(conns)
+        .check_workflow(&parsed_cite);
     assert!(
         !cite_diags.iter().any(|d| d.code == "CITATIONS_WITHOUT_SOURCES"),
         "{cite_diags:?}"

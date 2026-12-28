@@ -55,12 +55,7 @@ impl DaemonState {
         };
         {
             let ws_path = Path::new(&ws_path_str);
-            let wf_dir = ws_path.join("workflows");
-            let mut cache = self.workflow_dir_cache.write().await;
-            cache.remove(&wf_dir);
-            if let Ok(canon) = wf_dir.canonicalize() {
-                cache.remove(&canon);
-            }
+            self.workflow_cache.invalidate(&ws_path.join("workflows"));
         }
         self.mark_self_config_write(workspace_id).await;
         self.reload_workspace(workspace_id).await?;

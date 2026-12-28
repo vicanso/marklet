@@ -1,45 +1,23 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use marklet_core::config::actors::{
-    load_actors_yaml, validate_actors_diagnostics, ActorsYamlFile, ACTORS_YAML_REL_PATH,
-};
-use marklet_core::config::connections::{
-    load_connections_yaml, validate_connections_diagnostics_with_models, ConnectionKind,
-    ConnectionsYamlFile,
-};
+use marklet_core::config::connections::{load_connections_yaml, ConnectionKind};
 use marklet_core::config::models::{
-    load_default_model_for_workspace, load_models_for_workspace, validate_default_model_is_chat,
+    load_default_model_for_workspace, load_models_for_workspace,
 };
-use marklet_core::config::networks::{load_networks_file, GLOBAL_NETWORKS_REL_PATH};
-use marklet_core::config::schedules::{check_deprecated_scheduled_jobs, migrate_scheduled_jobs};
+use marklet_core::config::schedules::migrate_scheduled_jobs;
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::schema::{builtin_config_schemas, get_config_schema};
-use marklet_core::config::tools::{
-    load_tools_for_workspace, validate_tools_diagnostics_with_connections, ToolType, TsRuntime,
-};
-use marklet_core::config::workflow::{
-    collect_workspace_workflow_names_and_contracts, parse_workflow_markdown,
-    validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
-};
-use marklet_core::config::workspace::{load_workspace_config_file, validate_workspace_config};
-use marklet_core::evals::validate_workspace_eval_files;
-use marklet_core::panels::discover_workspace_panels;
-use marklet_core::registry::ts::{
-    check_sandbox_bundle_syntax, detect_ts_host_runtime, load_ts_source,
-};
-use marklet_core::registry::ts_modules::{resolve_sandbox_bundle, TsEntry};
+use marklet_core::config::snapshot::{CheckScope, WorkspaceSnapshot};
+use marklet_core::config::tools::load_tools_for_workspace;
+use marklet_core::config::workflow::DiagnosticSeverity;
 use marklet_core::registry::connections::knowledge::{reindex_connection, IndexStatus};
 use marklet_core::registry::ts_types::write_marklet_env_dts;
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::pack::{export_workspace_pack, import_workspace_pack, load_workspace_pack};
 use marklet_core::store::starter::default_marklet_home;
 use marklet_core::store::turso::{preview_run_input, RunListFilter, TursoStore, WorkspaceRecord};
-use marklet_core::testing::{
-    run_workspace_tests, validate_workspace_test_files, RunWorkspaceTestsOptions,
-    TestValidationContext,
-};
+use marklet_core::testing::{run_workspace_tests, RunWorkspaceTestsOptions};
 use marklet_daemon::{discover_healthy_daemon, start_http_server, DaemonConfig, DaemonState};
 use serde_json::json;
 
@@ -356,324 +334,21 @@ pub(super) fn cmd_types(workspace: Option<PathBuf>) -> Result<(), String> {
 pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
     let marklet_home = default_marklet_home();
     let ws_dir = resolve_cli_workspace_dir(&marklet_home, workspace, false)?;
-
-    let tools_file = load_tools_for_workspace(Some(&marklet_home), &ws_dir).map_err(|e| e.to_string())?;
-    let models = load_models_for_workspace(&marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
-    let default_model = load_default_model_for_workspace(&marklet_home, Some(&ws_dir))
-        .map_err(|e| e.to_string())?;
-    let resolver = SecretResolver::new(marklet_home.clone(), Some(&ws_dir));
-    let redactor = SecretRedactor::new();
-    let registry = ToolRegistry::builder(ws_dir.clone())
-        .marklet_home(marklet_home.clone())
-        .models(models.clone())
-        .build();
-    registry
-        .reload(&ws_dir, &tools_file, &resolver, &redactor)
-        .await;
-
-    let reg_tools = registry.registered_names().await;
-    let approval_tools = registry.approval_gated_names().await;
-    let unapproved_host_se = registry.unapproved_host_side_effect_names().await;
-    let side_effect_tools = registry.side_effect_names().await;
-    let tool_output_schemas = registry.tool_output_schemas().await;
-    let reg_models: HashSet<String> = models.keys().cloned().collect();
-    let configured_mcp: HashSet<String> = tools_file
-        .mcp_servers
-        .iter()
-        .map(|s| s.name.clone())
-        .collect();
-    let configured_a2a: HashSet<String> = tools_file
-        .a2a_peers
-        .iter()
-        .map(|p| p.name.clone())
-        .collect();
-
-    if let Some(d) = check_deprecated_scheduled_jobs(&ws_dir) {
-        println!("WRN config/schedules.yaml [{}] {}", d.code, d.message);
-    }
-
-    let mut total_errors = 0usize;
-    let configured_networks: HashSet<String> = match load_networks_file(&marklet_home) {
-        Ok((file, _)) => file.networks.keys().cloned().collect(),
-        Err(err) => {
-            total_errors += 1;
-            println!("ERR {GLOBAL_NETWORKS_REL_PATH} [INVALID_NETWORKS_CONFIG] {err}");
-            HashSet::new()
-        }
-    };
-    match load_workspace_config_file(&ws_dir) {
-        Err(err) => {
-            total_errors += 1;
-            println!("ERR config/workspace.yaml [INVALID_WORKSPACE_CONFIG] {err}");
-        }
-        Ok(ws_cfg_file) => {
-            for d in validate_workspace_config(&ws_cfg_file) {
-                let tag = match d.severity {
-                    DiagnosticSeverity::Error => {
-                        total_errors += 1;
-                        "ERR"
-                    }
-                    DiagnosticSeverity::Warning => "WRN",
-                    DiagnosticSeverity::Info => "INF",
-                };
-                println!("{tag} config/workspace.yaml [{}] {}", d.code, d.message);
-            }
-        }
-    }
-
-    let connections_file = match load_connections_yaml(&ws_dir) {
-        Err(err) => {
-            total_errors += 1;
-            println!("ERR config/connections.yaml [INVALID_CONNECTION] {err}");
-            ConnectionsYamlFile::default()
-        }
-        Ok(cf) => {
-            let mcp_set: std::collections::BTreeSet<String> =
-                configured_mcp.iter().cloned().collect();
-            for d in validate_connections_diagnostics_with_models(&cf, &ws_dir, &mcp_set, Some(&models)) {
-                let tag = match d.severity {
-                    DiagnosticSeverity::Error => {
-                        total_errors += 1;
-                        "ERR"
-                    }
-                    DiagnosticSeverity::Warning => "WRN",
-                    DiagnosticSeverity::Info => "INF",
-                };
-                let file_label = d
-                    .source_file
-                    .as_deref()
-                    .unwrap_or("config/connections.yaml");
-                println!("{tag} {file_label} [{}] {}", d.code, d.message);
-            }
-            cf
-        }
-    };
-
-    let actors_file = match load_actors_yaml(&ws_dir) {
-        Err(err) => {
-            total_errors += 1;
-            println!("ERR {ACTORS_YAML_REL_PATH} [INVALID_ACTORS_CONFIG] {err}");
-            ActorsYamlFile::default()
-        }
-        Ok(af) => {
-            for d in validate_actors_diagnostics(&af) {
-                let tag = match d.severity {
-                    DiagnosticSeverity::Error => {
-                        total_errors += 1;
-                        "ERR"
-                    }
-                    DiagnosticSeverity::Warning => "WRN",
-                    DiagnosticSeverity::Info => "INF",
-                };
-                println!("{tag} {ACTORS_YAML_REL_PATH} [{}] {}", d.code, d.message);
-            }
-            af
-        }
-    };
-
-    for d in validate_tools_diagnostics_with_connections(&tools_file, &connections_file) {
-        let tag = match d.severity {
-            DiagnosticSeverity::Error => {
-                total_errors += 1;
-                "ERR"
-            }
-            DiagnosticSeverity::Warning => "WRN",
-            DiagnosticSeverity::Info => "INF",
-        };
-        println!("{tag} tools.yaml [{}] {}", d.code, d.message);
-    }
-    if let Some(dm) = default_model.as_deref().filter(|s| !s.is_empty()) {
-        if !reg_models.contains(dm) {
-            total_errors += 1;
-            println!(
-                "ERR models.yaml [UNKNOWN_DEFAULT_MODEL] Workspace default model `{dm}` is not registered in models.yaml"
-            );
-        } else if let Some(msg) = validate_default_model_is_chat(Some(dm), &models) {
-            total_errors += 1;
-            println!("ERR models.yaml [INVALID_DEFAULT_MODEL_KIND] {msg}");
-        }
-    }
-    let mut warned_missing_host_rt = false;
-    for tool in &tools_file.tools {
-        if tool.tool_type != ToolType::Ts {
-            continue;
-        }
-        match tool.runtime.unwrap_or_default() {
-            TsRuntime::Sandbox => {
-                let code_opt = tool.code.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                let entry = if let Some(code) = code_opt {
-                    TsEntry::Inline { code }
-                } else {
-                    if let Err(err) = load_ts_source(tool, &ws_dir) {
-                        total_errors += 1;
-                        println!("ERR tools.yaml [TS_SCRIPT_MISSING] `{}`: {err}", tool.name);
-                        continue;
-                    }
-                    TsEntry::Script {
-                        rel_path: tool.script.as_deref().unwrap_or(""),
-                    }
-                };
-                let script_root = if tool
-                    .source_file
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("global:"))
-                {
-                    &marklet_home
-                } else {
-                    &ws_dir
-                };
-                match resolve_sandbox_bundle(&tool.name, script_root, entry) {
-                    Err(issue) => {
-                        total_errors += 1;
-                        println!("ERR tools.yaml [{}] {}", issue.code, issue.message);
-                    }
-                    Ok(bundle) => {
-                        if let Err(err) = check_sandbox_bundle_syntax(&bundle) {
-                            total_errors += 1;
-                            println!("ERR tools.yaml [TS_SANDBOX_SYNTAX] `{}`: {err}", tool.name);
-                        }
-                    }
-                }
-            }
-            TsRuntime::Host => {
-                if let Err(err) = load_ts_source(tool, &ws_dir) {
-                    total_errors += 1;
-                    println!("ERR tools.yaml [TS_SCRIPT_MISSING] `{}`: {err}", tool.name);
-                    continue;
-                }
-                if !warned_missing_host_rt {
-                    if let Err(err) = detect_ts_host_runtime() {
-                        warned_missing_host_rt = true;
-                        println!("WRN tools.yaml [TS_HOST_RUNTIME_MISSING] `{}`: {err}", tool.name);
-                    }
-                }
-            }
-        }
-    }
-
     let wf_dir = ws_dir.join("workflows");
-    let (avail_wfs, wf_contracts) = collect_workspace_workflow_names_and_contracts(&wf_dir);
-    let entries = std::fs::read_dir(&wf_dir).map_err(|e| e.to_string())?;
-    for entry in entries.flatten() {
-        if entry.path().extension().and_then(|x| x.to_str()) != Some("md") {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        let raw = std::fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
-        match parse_workflow_markdown(&raw) {
-            Ok(wf) => {
-                let diags = validate_workflow_with_options(
-                    &wf,
-                    &WorkflowValidationOptions {
-                        registered_tools: Some(&reg_tools),
-                        approval_gated_tools: Some(&approval_tools),
-                        unapproved_host_side_effect_tools: Some(&unapproved_host_se),
-                        registered_models: Some(&reg_models),
-                        model_configs: Some(&models),
-                        default_model: default_model.as_deref(),
-                        available_workflows: Some(&avail_wfs),
-                        configured_mcp_servers: Some(&configured_mcp),
-                        configured_a2a_peers: Some(&configured_a2a),
-                        workflow_contracts: Some(&wf_contracts),
-                        tool_output_schemas: Some(&tool_output_schemas),
-                        workspace_dir: Some(&ws_dir),
-                        marklet_home: Some(&marklet_home),
-                        connections: Some(&connections_file.connections),
-                        actors: Some(&actors_file),
-                        configured_networks: Some(&configured_networks),
-                    },
-                );
-                if diags.is_empty() {
-                    println!("OK  {name}");
-                } else {
-                    for d in diags {
-                        let tag = match d.severity {
-                            DiagnosticSeverity::Error => {
-                                total_errors += 1;
-                                "ERR"
-                            }
-                            DiagnosticSeverity::Warning => "WRN",
-                            DiagnosticSeverity::Info => "INF",
-                        };
-                        println!("{tag} {name}:{} [{}] {}", d.line + 1, d.code, d.message);
-                    }
-                }
-            }
-            Err(diags) => {
-                for d in diags {
-                    total_errors += 1;
-                    println!("ERR {name}:{} [{}] {}", d.line + 1, d.code, d.message);
-                }
-            }
-        }
+    if !wf_dir.is_dir() {
+        return Err(format!("workflows directory not found in {}", ws_dir.display()));
     }
 
-    let test_diags = validate_workspace_test_files(
-        &ws_dir,
-        &TestValidationContext {
-            available_workflows: &avail_wfs,
-            workflow_contracts: &wf_contracts,
-            registered_tools: &reg_tools,
-            approval_gated_tools: &approval_tools,
-            side_effect_tools: &side_effect_tools,
-            configured_mcp_servers: &configured_mcp,
-        },
-    );
-    for d in test_diags {
-        let tag = match d.severity {
-            DiagnosticSeverity::Error => {
-                total_errors += 1;
-                "ERR"
-            }
-            DiagnosticSeverity::Warning => "WRN",
-            DiagnosticSeverity::Info => "INF",
-        };
-        println!("{tag} {} [{}] {}", d.file_name, d.code, d.message);
+    let report = WorkspaceSnapshot::from_disk(&ws_dir, Some(&marklet_home))
+        .check(CheckScope::Full {
+            probe_host_runtime: true,
+        });
+    for item in &report.items {
+        println!("{item}");
     }
-
-    let (_, eval_diags) = validate_workspace_eval_files(
-        &ws_dir,
-        None,
-        Some((&models, default_model.as_deref())),
-    )?;
-    for d in eval_diags {
-        let tag = match d.severity {
-            DiagnosticSeverity::Error => {
-                total_errors += 1;
-                "ERR"
-            }
-            DiagnosticSeverity::Warning => "WRN",
-            DiagnosticSeverity::Info => "INF",
-        };
-        println!("{tag} {} [{}] {}", d.file_name, d.code, d.message);
-    }
-
-    let (panel_bundles, panel_diags) = discover_workspace_panels(&ws_dir, &connections_file);
-    let mut panel_errors = std::collections::HashSet::new();
-    for d in panel_diags {
-        let tag = match d.severity {
-            DiagnosticSeverity::Error => {
-                total_errors += 1;
-                panel_errors.insert(d.panel_name.clone());
-                "ERR"
-            }
-            DiagnosticSeverity::Warning => "WRN",
-            DiagnosticSeverity::Info => "INF",
-        };
-        println!("{tag} {} [{}] {}", d.file_name, d.code, d.message);
-    }
-    for bundle in panel_bundles {
-        if !panel_errors.contains(&bundle.meta.name) {
-            println!("OK  {} (panel: {})", bundle.meta.file_name, bundle.meta.title);
-        }
-    }
-
-    if total_errors > 0 {
-        Err(format!("check failed with {total_errors} error(s)"))
-    } else {
-        println!("All workflows and configs passed static checks.");
-        Ok(())
-    }
+    report.into_cli_result()?;
+    println!("All workflows and configs passed static checks.");
+    Ok(())
 }
 
 pub(super) async fn cmd_test(

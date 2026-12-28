@@ -1,20 +1,17 @@
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use marklet_core::config::schedule::{schedule_rule_key, ScheduleKind};
+use marklet_core::config::snapshot::CheckedWorkflowEntry;
 use marklet_core::config::workflow::{
-    collect_workspace_workflow_names_and_contracts, infer_input_fields_with_workspace,
-    parse_workflow_markdown, validate_workflow_with_options, workflow_can_pause_for_operator,
-    DiagnosticSeverity, ParsedWorkflow, TokenBudgetStatus, WorkflowValidationOptions,
+    infer_input_fields_with_workspace, parse_workflow_markdown, ParsedWorkflow, TokenBudgetStatus,
 };
 use marklet_core::config::workspace::{resolve_effective_token_budget, WorkspaceConfig};
 use marklet_core::engine::events::{RunEvent, WorkflowAutorunState};
 use marklet_core::engine::runner::evaluate_workflow_token_budget;
 use marklet_core::testing::{
     discover_workspace_test_files, run_workspace_tests as run_core_workspace_tests,
-    save_run_as_test_case, validate_test_file_with_context, validate_workspace_test_files,
-    RunTestsSummary, RunWorkspaceTestsOptions, SaveTestCaseResult, TestFileDiagnostic,
-    TestValidationContext, WorkflowTestCaseSummary, WorkflowTestSuiteSummary,
+    save_run_as_test_case, RunTestsSummary, RunWorkspaceTestsOptions, SaveTestCaseResult,
+    TestFileDiagnostic, WorkflowTestCaseSummary, WorkflowTestSuiteSummary,
 };
 
 use crate::types::{ScheduleSummary, WorkflowDetail, WorkflowSummary};
@@ -50,83 +47,29 @@ impl DaemonState {
         if !wf_dir.exists() {
             return Ok(Vec::new());
         }
-        let reg_tools = rt.registry.registered_names().await;
-        let approval_tools = rt.registry.approval_gated_names().await;
-        let unapproved_host_se = rt.registry.unapproved_host_side_effect_names().await;
-        let tool_output_schemas = rt.registry.tool_output_schemas().await;
-        let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
-        let configured_mcp = rt.configured_mcp_servers();
-        let configured_a2a = rt.configured_a2a_peers();
-
-        let mut entries: Vec<_> = std::fs::read_dir(&wf_dir)
-            .map_err(|e| e.to_string())?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
-            .collect();
-        entries.sort_by_key(|e| e.file_name());
-
-        let mut avail_wfs = HashSet::new();
-        let mut wf_contracts: HashMap<String, ParsedWorkflow> = HashMap::new();
-        let mut parsed_entries = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            let fallback_name = file_name.trim_end_matches(".md").to_string();
-            avail_wfs.insert(fallback_name.clone());
-            let raw = std::fs::read_to_string(entry.path()).unwrap_or_default();
-            let parsed_res = parse_workflow_markdown(&raw);
-            if let Ok(parsed) = &parsed_res {
-                if !parsed.name.trim().is_empty() {
-                    avail_wfs.insert(parsed.name.clone());
-                    wf_contracts.insert(parsed.name.clone(), parsed.clone());
-                }
-                wf_contracts
-                    .entry(fallback_name.clone())
-                    .or_insert_with(|| parsed.clone());
-            }
-            parsed_entries.push((file_name, fallback_name, parsed_res));
-        }
+        let configured_networks = self.load_configured_network_names();
+        let snap = rt
+            .validation_snapshot_with(&self.workflow_cache, &self.marklet_home, configured_networks, None)
+            .await;
+        let checked_entries = snap.check_workflows();
 
         let ws_path = Path::new(&rt.workspace.path);
-        let configured_networks = self.load_configured_network_names();
         let autorun_states = self
             .store
             .list_workflow_autorun_states(Some(workspace_id))
             .await
             .unwrap_or_default();
-        let mut list = Vec::with_capacity(parsed_entries.len());
-        for (file_name, fallback_name, parsed_res) in parsed_entries {
-            match parsed_res {
-                Ok(parsed) => {
-                    let diags = validate_workflow_with_options(
-                        &parsed,
-                        &WorkflowValidationOptions {
-                            registered_tools: Some(&reg_tools),
-                            approval_gated_tools: Some(&approval_tools),
-                            unapproved_host_side_effect_tools: Some(&unapproved_host_se),
-                            registered_models: Some(&reg_models),
-                            model_configs: Some(&rt.models),
-                            default_model: rt.default_model.as_deref(),
-                            available_workflows: Some(&avail_wfs),
-                            configured_mcp_servers: Some(&configured_mcp),
-                            configured_a2a_peers: Some(&configured_a2a),
-                            workflow_contracts: Some(&wf_contracts),
-                            tool_output_schemas: Some(&tool_output_schemas),
-                            workspace_dir: Some(ws_path),
-                            marklet_home: Some(&self.marklet_home),
-                            connections: Some(&rt.connections_file.connections),
-                            actors: Some(&rt.actors_file),
-                            configured_networks: Some(&configured_networks),
-                        },
-                    );
-                    let error_count = diags
-                        .iter()
-                        .filter(|d| d.severity == DiagnosticSeverity::Error)
-                        .count();
-                    let warning_count = diags
-                        .iter()
-                        .filter(|d| d.severity == DiagnosticSeverity::Warning)
-                        .count();
-                    let inputs = infer_input_fields_with_workspace(&parsed, Some(ws_path));
+        let mut list = Vec::with_capacity(checked_entries.len());
+        for entry in checked_entries {
+            match entry {
+                CheckedWorkflowEntry::Parsed {
+                    file_name,
+                    workflow,
+                    check,
+                    ..
+                } => {
+                    let parsed = workflow.as_ref();
+                    let inputs = infer_input_fields_with_workspace(parsed, Some(ws_path));
                     let schedule = parsed.schedule.as_ref().map(|s| ScheduleSummary {
                         expression: s.expression.clone(),
                         enabled: s.enabled,
@@ -134,56 +77,46 @@ impl DaemonState {
                         catch_up: s.catch_up,
                     });
                     let token_budget_status = self
-                        .compute_token_budget_status(workspace_id, &rt.workspace_config, &parsed)
+                        .compute_token_budget_status(workspace_id, &rt.workspace_config, parsed)
                         .await;
-                    let callable_as_tool = parsed
-                        .description
-                        .as_deref()
-                        .is_some_and(|d| !d.trim().is_empty())
-                        && parsed.input_schema.is_some()
-                        && parsed.output_schema.is_some();
-                    let published = parsed.published;
-                    let published_mcp_eligible = published
-                        && error_count == 0
-                        && !workflow_can_pause_for_operator(
-                            &parsed,
-                            &wf_contracts,
-                            &approval_tools,
-                        );
                     let autorun_state = autorun_states
                         .get(&(workspace_id.to_string(), parsed.name.clone()))
                         .cloned();
                     list.push(WorkflowSummary {
-                        name: parsed.name,
-                        title: parsed.title,
+                        name: parsed.name.clone(),
+                        title: parsed.title.clone(),
                         file_name,
-                        description: parsed.description,
-                        model: parsed.model,
+                        description: parsed.description.clone(),
+                        model: parsed.model.clone(),
                         step_count: parsed.steps.len(),
-                        error_count,
-                        warning_count,
+                        error_count: check.error_count,
+                        warning_count: check.warning_count,
                         inputs,
                         schedule,
-                        triggers: parsed.triggers,
+                        triggers: parsed.triggers.clone(),
                         token_budget_status,
                         autorun_state,
-                        callable_as_tool,
-                        published,
-                        published_mcp_eligible,
+                        callable_as_tool: check.callable_as_tool,
+                        published: check.published,
+                        published_mcp_eligible: check.published_mcp_eligible,
                     });
                 }
-                Err(diags) => {
+                CheckedWorkflowEntry::ParseError {
+                    file_name,
+                    stem,
+                    diagnostics,
+                } => {
                     let autorun_state = autorun_states
-                        .get(&(workspace_id.to_string(), fallback_name.clone()))
+                        .get(&(workspace_id.to_string(), stem.clone()))
                         .cloned();
                     list.push(WorkflowSummary {
-                        name: fallback_name,
+                        name: stem,
                         title: None,
                         file_name,
                         description: Some("Syntax error in Markdown frontmatter".to_string()),
                         model: None,
                         step_count: 0,
-                        error_count: diags.len(),
+                        error_count: diagnostics.len(),
                         warning_count: 0,
                         inputs: Vec::new(),
                         schedule: None,
@@ -228,65 +161,14 @@ impl DaemonState {
         file_name: &str,
         raw: &str,
     ) -> WorkflowDetail {
-        let reg_tools = rt.registry.registered_names().await;
-        let approval_tools = rt.registry.approval_gated_names().await;
-        let unapproved_host_se = rt.registry.unapproved_host_side_effect_names().await;
-        let side_effect_tools = rt.registry.side_effect_names().await;
-        let tool_output_schemas = rt.registry.tool_output_schemas().await;
-        let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
-        let wf_dir = Path::new(&rt.workspace.path).join("workflows");
-        let (mut avail_wfs, mut wf_contracts) = collect_workspace_workflow_names_and_contracts(&wf_dir);
-        let configured_mcp = rt.configured_mcp_servers();
-        let configured_a2a = rt.configured_a2a_peers();
-        match parse_workflow_markdown(raw) {
-            Ok(parsed) => {
-                let ws_path = Path::new(&rt.workspace.path);
-                let stem = file_name.trim_end_matches(".md").to_string();
-                avail_wfs.insert(parsed.name.clone());
-                avail_wfs.insert(stem.clone());
-                wf_contracts.insert(parsed.name.clone(), parsed.clone());
-                wf_contracts.insert(stem.clone(), parsed.clone());
-
-                let configured_networks = self.load_configured_network_names();
-                let mut diagnostics = validate_workflow_with_options(
-                    &parsed,
-                    &WorkflowValidationOptions {
-                        registered_tools: Some(&reg_tools),
-                        approval_gated_tools: Some(&approval_tools),
-                        unapproved_host_side_effect_tools: Some(&unapproved_host_se),
-                        registered_models: Some(&reg_models),
-                        model_configs: Some(&rt.models),
-                        default_model: rt.default_model.as_deref(),
-                        available_workflows: Some(&avail_wfs),
-                        configured_mcp_servers: Some(&configured_mcp),
-                        configured_a2a_peers: Some(&configured_a2a),
-                        workflow_contracts: Some(&wf_contracts),
-                        tool_output_schemas: Some(&tool_output_schemas),
-                        workspace_dir: Some(ws_path),
-                        marklet_home: Some(&self.marklet_home),
-                        connections: Some(&rt.connections_file.connections),
-                        actors: Some(&rt.actors_file),
-                        configured_networks: Some(&configured_networks),
-                    },
-                );
-                let tctx = TestValidationContext {
-                    available_workflows: &avail_wfs,
-                    workflow_contracts: &wf_contracts,
-                    registered_tools: &reg_tools,
-                    approval_gated_tools: &approval_tools,
-                    side_effect_tools: &side_effect_tools,
-                    configured_mcp_servers: &configured_mcp,
-                };
-                for tf in discover_workspace_test_files(ws_path) {
-                    if tf.target_workflow == parsed.name
-                        || tf.stem == stem
-                        || tf.target_workflow == stem
-                    {
-                        for d in validate_test_file_with_context(&tf, &tctx) {
-                            diagnostics.push(d.into_workflow_diagnostic());
-                        }
-                    }
-                }
+        let configured_networks = self.load_configured_network_names();
+        let snap = rt
+            .validation_snapshot_with(&self.workflow_cache, &self.marklet_home, configured_networks, None)
+            .await;
+        let draft = snap.check_workflow_draft(file_name, raw);
+        let ws_path = Path::new(&rt.workspace.path);
+        match draft.parsed {
+            Some(parsed) => {
                 let inputs = infer_input_fields_with_workspace(&parsed, Some(ws_path));
                 let token_budget_status = self
                     .compute_token_budget_status(&rt.workspace.id, &rt.workspace_config, &parsed)
@@ -304,12 +186,12 @@ impl DaemonState {
                     raw_markdown: raw.to_string(),
                     parsed: Some(parsed),
                     inputs,
-                    diagnostics,
+                    diagnostics: draft.diagnostics,
                     token_budget_status,
                     autorun_state,
                 }
             }
-            Err(diagnostics) => {
+            None => {
                 let autorun_state = self
                     .store
                     .get_workflow_autorun_state(&rt.workspace.id, fallback_name)
@@ -323,7 +205,7 @@ impl DaemonState {
                     raw_markdown: raw.to_string(),
                     parsed: None,
                     inputs: Vec::new(),
-                    diagnostics,
+                    diagnostics: draft.diagnostics,
                     token_budget_status: None,
                     autorun_state,
                 }
@@ -360,6 +242,7 @@ impl DaemonState {
             .map(|old_parsed| (old_parsed.name, old_parsed.schedule.is_some_and(|s| s.enabled)));
         let was_schedule_enabled = old_parsed_meta.as_ref().is_some_and(|(_, en)| *en);
         std::fs::write(&path, raw_markdown).map_err(|e| e.to_string())?;
+        self.workflow_cache.invalidate(&wf_dir);
         let detail = self
             .validate_workflow_markdown(&rt, workflow_name, &file_name, raw_markdown)
             .await;
@@ -460,6 +343,7 @@ impl DaemonState {
             let test_path = canon_dir.join(format!("{stem}.test.yaml"));
             let _ = std::fs::remove_file(&test_path);
         }
+        self.workflow_cache.invalidate(&wf_dir);
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),
         });
@@ -492,6 +376,7 @@ impl DaemonState {
         })?;
         let updated = patch_workflow_schedule_enabled(&raw, &parsed, enabled)?;
         std::fs::write(&path, &updated).map_err(|e| e.to_string())?;
+        self.workflow_cache.invalidate(&wf_dir);
         let _ = self
             .store
             .delete_schedule_rule_states(workspace_id, &parsed.name)
@@ -563,24 +448,11 @@ impl DaemonState {
     ) -> Result<(Vec<WorkflowTestSuiteSummary>, Vec<TestFileDiagnostic>), String> {
         let rt = self.ensure_runtime(workspace_id).await?;
         let ws_path = Path::new(&rt.workspace.path);
-        let wf_dir = ws_path.join("workflows");
-        let reg_tools = rt.registry.registered_names().await;
-        let approval_tools = rt.registry.approval_gated_names().await;
-        let side_effect_tools = rt.registry.side_effect_names().await;
-        let (avail_wfs, wf_contracts) = collect_workspace_workflow_names_and_contracts(&wf_dir);
-        let configured_mcp = rt.configured_mcp_servers();
-
-        let diagnostics = validate_workspace_test_files(
-            ws_path,
-            &TestValidationContext {
-                available_workflows: &avail_wfs,
-                workflow_contracts: &wf_contracts,
-                registered_tools: &reg_tools,
-                approval_gated_tools: &approval_tools,
-                side_effect_tools: &side_effect_tools,
-                configured_mcp_servers: &configured_mcp,
-            },
-        );
+        let configured_networks = self.load_configured_network_names();
+        let snap = rt
+            .validation_snapshot_with(&self.workflow_cache, &self.marklet_home, configured_networks, None)
+            .await;
+        let diagnostics = snap.validate_test_files();
 
         let suites = discover_workspace_test_files(ws_path)
             .into_iter()

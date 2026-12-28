@@ -38,8 +38,6 @@ pub use types::{
     DEFAULT_CONVERSATION_MAX_CHARS, DEFAULT_CONVERSATION_MAX_TURNS, DEFAULT_CONVERSATION_TTL,
     END_TARGET_ID, MAX_WAIT_TIMEOUT_MS,
 };
-pub use validate_core::{
-    resolve_case_map, validate_workflow, validate_workflow_with_context,
-    validate_workflow_with_options, validate_workflow_with_workflows, WorkflowValidationOptions,
-};
+pub use validate_core::resolve_case_map;
+pub(crate) use validate_core::{validate_workflow_with_options, WorkflowValidationOptions};
 pub use validate_published::workflow_can_pause_for_operator;

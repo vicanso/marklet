@@ -1,18 +1,44 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
 use crate::config::connections::ConnectionConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
-use crate::config::tools::{ToolConfig, ToolType};
+use crate::config::tools::{ToolConfig, ToolType, TsRuntime};
 use crate::config::workflow::parse_approval_timeout;
 use super::ports::{candidate_tool_defs, evolution_tool_kind, EvolutionToolKind};
 
 use super::a2a::{A2aDiscoveredTool, A2aRegisteredToolKind};
 use super::builtins::{builtin_tool_defs, BUILTIN_APPROVAL, BUILTIN_EVOLVE};
 use super::connections::{derive_connection_tools, resolve_connection_secret_str, DerivedConnectionTool};
+use super::is_read_only_http_method;
 use super::mcp::McpDiscoveredTool;
 use super::{ToolVisibility, UnifiedToolInfo, UnifiedToolSource};
+
+/// Plain-data snapshot of live connected MCP tools and cached A2A peer skills.
+#[derive(Debug, Clone, Default)]
+pub struct DynamicToolOverlay {
+    pub tools: Vec<DynamicToolMeta>,
+}
+
+/// Metadata extracted per dynamic MCP or A2A tool for synchronous static validation.
+#[derive(Debug, Clone)]
+pub struct DynamicToolMeta {
+    pub name: String,
+    pub output_schema: Option<Value>,
+    pub require_approval: bool,
+    pub side_effect: bool,
+}
+
+/// Derived static tool sets computed synchronously from `Built-in Tool`s, `tools.yaml`, and `Connection`s.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StaticToolCatalog {
+    pub registered_tools: HashSet<String>,
+    pub approval_gated_tools: HashSet<String>,
+    pub unapproved_host_side_effect_tools: HashSet<String>,
+    pub side_effect_tools: HashSet<String>,
+    pub tool_output_schemas: HashMap<String, Value>,
+}
 
 #[derive(Clone)]
 pub(super) enum ToolHandler {
@@ -43,6 +69,84 @@ pub(super) struct RegisteredTool {
     pub(super) info: UnifiedToolInfo,
     pub(super) visibility: ToolVisibility,
     pub(super) handler: ToolHandler,
+}
+
+impl RegisteredTool {
+    pub(super) fn is_unapproved_host_side_effect(&self) -> bool {
+        self.visibility != ToolVisibility::BuiltinWorkflowOnly
+            && self.info.side_effect
+            && !self.info.require_approval
+            && matches!(
+                self.info.source,
+                UnifiedToolSource::Bash
+                    | UnifiedToolSource::Ts {
+                        runtime: TsRuntime::Host
+                    }
+            )
+    }
+
+    pub(super) fn is_side_effect(&self) -> bool {
+        self.visibility != ToolVisibility::BuiltinWorkflowOnly
+            && (self.info.require_approval
+                || self.info.side_effect
+                || matches!(
+                    &self.handler,
+                    ToolHandler::Http(cfg)
+                        if cfg.connection.is_some()
+                            && !is_read_only_http_method(
+                                cfg.method.as_deref().unwrap_or("GET"),
+                            )
+                ))
+    }
+}
+
+pub(crate) fn derive_static_tool_catalog(
+    tools: &[ToolConfig],
+    connections: &[ConnectionConfig],
+) -> StaticToolCatalog {
+    let registered = build_registered_map(tools, connections, Vec::new(), Vec::new());
+    let mut catalog = StaticToolCatalog::default();
+    for tool in registered.values() {
+        if tool.visibility == ToolVisibility::BuiltinWorkflowOnly {
+            continue;
+        }
+        catalog.registered_tools.insert(tool.info.name.clone());
+        if tool.info.require_approval {
+            catalog.approval_gated_tools.insert(tool.info.name.clone());
+        }
+        if tool.is_unapproved_host_side_effect() {
+            catalog
+                .unapproved_host_side_effect_tools
+                .insert(tool.info.name.clone());
+        }
+        if tool.is_side_effect() {
+            catalog.side_effect_tools.insert(tool.info.name.clone());
+        }
+        if let Some(schema) = &tool.info.output_schema {
+            catalog
+                .tool_output_schemas
+                .insert(tool.info.name.clone(), schema.clone());
+        }
+    }
+    catalog
+}
+
+impl StaticToolCatalog {
+    pub(crate) fn apply_dynamic_overlay(&mut self, overlay: &DynamicToolOverlay) {
+        for tool in &overlay.tools {
+            self.registered_tools.insert(tool.name.clone());
+            if tool.require_approval {
+                self.approval_gated_tools.insert(tool.name.clone());
+            }
+            if tool.require_approval || tool.side_effect {
+                self.side_effect_tools.insert(tool.name.clone());
+            }
+            if let Some(schema) = &tool.output_schema {
+                self.tool_output_schemas
+                    .insert(tool.name.clone(), schema.clone());
+            }
+        }
+    }
 }
 
 fn tool_config_to_registered(tool: &ToolConfig) -> RegisteredTool {

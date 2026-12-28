@@ -513,9 +513,8 @@ fn walk_pre_pause_cfg(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::workflow::{
-        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
-    };
+    use crate::config::snapshot::WorkspaceSnapshot;
+    use crate::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
 
     fn base_published_frontmatter(extra_fm: &str, steps_body: &str) -> ParsedWorkflow {
         let raw = format!(
@@ -544,7 +543,7 @@ steps:
         )
         .unwrap();
         assert!(!private_wf.published);
-        let priv_diags = validate_workflow_with_options(&private_wf, &WorkflowValidationOptions::default());
+        let priv_diags = WorkspaceSnapshot::in_memory().check_workflow(&private_wf);
         assert!(
             priv_diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
             "{priv_diags:?}"
@@ -555,7 +554,7 @@ steps:
             "  - id: s1\n    type: end",
         );
         assert!(missing_all.published);
-        let diags = validate_workflow_with_options(&missing_all, &WorkflowValidationOptions::default());
+        let diags = WorkspaceSnapshot::in_memory().check_workflow(&missing_all);
         let codes: HashSet<&str> = diags.iter().map(|d| d.code.as_str()).collect();
         assert!(codes.contains("PUBLISHED_WORKFLOW_MISSING_CONTRACT"), "{diags:?}");
         assert!(codes.contains("PUBLISHED_WORKFLOW_MISSING_ACTORS"), "{diags:?}");
@@ -573,7 +572,7 @@ output_schema:
     ok: { type: boolean }"#,
             "  - id: s1\n    type: end",
         );
-        let ok_diags = validate_workflow_with_options(&valid_pub, &WorkflowValidationOptions::default());
+        let ok_diags = WorkspaceSnapshot::in_memory().check_workflow(&valid_pub);
         assert!(
             ok_diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
             "{ok_diags:?}"
@@ -623,19 +622,15 @@ steps:
             ("private_coder".to_string(), private_coder.clone()),
             ("gated_sub".to_string(), gated_sub),
         ]);
-        let avail = HashSet::from(["private_coder".to_string(), "gated_sub".to_string()]);
 
-        let opts = WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools),
-            approval_gated_tools: Some(&approval_tools),
-            unapproved_host_side_effect_tools: Some(&unapproved_host),
-            available_workflows: Some(&avail),
-            workflow_contracts: Some(&contracts),
-            ..Default::default()
-        };
+        let mem = WorkspaceSnapshot::in_memory()
+            .with_tools(reg_tools)
+            .with_approval_tools(approval_tools.clone())
+            .with_unapproved_host_side_effect_tools(unapproved_host)
+            .with_workflow_contracts(contracts.clone());
 
         // 0. Private workflow calling unattended_coder emits no PUBLISHED_* warning
-        let priv_diags = validate_workflow_with_options(&private_coder, &opts);
+        let priv_diags = mem.check_workflow(&private_coder);
         assert!(
             !priv_diags
                 .iter()
@@ -655,7 +650,7 @@ output_schema:
             contract_header,
             "  - id: run\n    type: tool\n    tool: unattended_coder",
         );
-        let d1 = validate_workflow_with_options(&direct_bad, &opts);
+        let d1 = mem.check_workflow(&direct_bad);
         assert!(
             d1.iter().any(|d| {
                 d.code == "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT"
@@ -670,7 +665,7 @@ output_schema:
             contract_header,
             "  - id: sub\n    type: workflow\n    workflow: private_coder",
         );
-        let d2 = validate_workflow_with_options(&sub_bad, &opts);
+        let d2 = mem.check_workflow(&sub_bad);
         assert!(
             d2.iter().any(|d| d.code == "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT"),
             "{d2:?}"
@@ -689,7 +684,7 @@ output_schema:
     type: workflow
     workflow: private_coder"#,
         );
-        let d3 = validate_workflow_with_options(&input_gated, &opts);
+        let d3 = mem.check_workflow(&input_gated);
         assert!(
             !d3.iter().any(|d| d.code == "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT"),
             "{d3:?}"
@@ -701,7 +696,7 @@ output_schema:
             contract_header,
             "  - id: gate\n    type: tool\n    tool: git_push_gate\n  - id: sub\n    type: workflow\n    workflow: private_coder",
         );
-        let d4 = validate_workflow_with_options(&tool_gated, &opts);
+        let d4 = mem.check_workflow(&tool_gated);
         assert!(
             !d4.iter().any(|d| d.code == "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT"),
             "{d4:?}"
@@ -713,7 +708,7 @@ output_schema:
             contract_header,
             "  - id: sub\n    type: workflow\n    workflow: gated_sub",
         );
-        let d5 = validate_workflow_with_options(&sub_gated, &opts);
+        let d5 = mem.check_workflow(&sub_gated);
         assert!(
             !d5.iter().any(|d| d.code == "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT"),
             "{d5:?}"
@@ -740,7 +735,7 @@ output_schema:
     tool: unattended_coder
     terminal: true"#,
         );
-        let d6 = validate_workflow_with_options(&branch_bypass, &opts);
+        let d6 = mem.check_workflow(&branch_bypass);
         assert!(
             d6.iter().any(|d| d.code == "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT"),
             "{d6:?}"
@@ -751,7 +746,7 @@ output_schema:
             contract_header,
             "  - id: ro\n    type: tool\n    tool: ro_bash\n  - id: sb\n    type: tool\n    tool: sandbox_se",
         );
-        let d7 = validate_workflow_with_options(&readonly_pub, &opts);
+        let d7 = mem.check_workflow(&readonly_pub);
         assert!(
             !d7.iter().any(|d| d.code == "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT"),
             "{d7:?}"

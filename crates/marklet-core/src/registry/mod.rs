@@ -68,7 +68,8 @@ use self::ts::{execute_ts_tool_with_context, TsExecContext};
 use crate::store::starter::default_marklet_home;
 use crate::store::turso::TursoStore;
 
-pub use self::catalog::register_connection_secrets;
+pub use self::catalog::{register_connection_secrets, DynamicToolMeta, DynamicToolOverlay};
+pub(crate) use self::catalog::{derive_static_tool_catalog, StaticToolCatalog};
 pub use self::connections::{BufferedSourceCommit, RunSourceSession};
 pub use self::mcp::McpRefreshOutcome;
 pub use self::ports::{
@@ -505,18 +506,7 @@ impl ToolRegistry {
         let guard = self.tools.read().await;
         guard
             .values()
-            .filter(|t| {
-                t.visibility != ToolVisibility::BuiltinWorkflowOnly
-                    && t.info.side_effect
-                    && !t.info.require_approval
-                    && matches!(
-                        t.info.source,
-                        UnifiedToolSource::Bash
-                            | UnifiedToolSource::Ts {
-                                runtime: TsRuntime::Host
-                            }
-                    )
-            })
+            .filter(|t| t.is_unapproved_host_side_effect())
             .map(|t| t.info.name.clone())
             .collect()
     }
@@ -525,19 +515,7 @@ impl ToolRegistry {
         let guard = self.tools.read().await;
         guard
             .values()
-            .filter(|t| {
-                t.visibility != ToolVisibility::BuiltinWorkflowOnly
-                    && (t.info.require_approval
-                        || t.info.side_effect
-                        || matches!(
-                            &t.handler,
-                            ToolHandler::Http(cfg)
-                                if cfg.connection.is_some()
-                                    && !is_read_only_http_method(
-                                        cfg.method.as_deref().unwrap_or("GET"),
-                                    )
-                        ))
-            })
+            .filter(|t| t.is_side_effect())
             .map(|t| t.info.name.clone())
             .collect()
     }
@@ -806,6 +784,37 @@ impl ToolRegistry {
             .filter(|(_, reg)| reg.visibility != ToolVisibility::BuiltinWorkflowOnly)
             .filter_map(|(name, reg)| reg.info.output_schema.clone().map(|s| (name.clone(), s)))
             .collect()
+    }
+
+    /// Extracts live connected MCP tools and cached A2A peer skills in one read lock.
+    pub async fn dynamic_tool_overlay(&self) -> DynamicToolOverlay {
+        let guard = self.tools.read().await;
+        let tools = guard
+            .values()
+            .filter(|reg| {
+                reg.visibility != ToolVisibility::BuiltinWorkflowOnly
+                    && matches!(
+                        reg.info.source,
+                        UnifiedToolSource::Mcp { .. } | UnifiedToolSource::A2a { .. }
+                    )
+            })
+            .map(|reg| DynamicToolMeta {
+                name: reg.info.name.clone(),
+                output_schema: reg.info.output_schema.clone(),
+                require_approval: reg.info.require_approval,
+                side_effect: reg.info.side_effect,
+            })
+            .collect();
+        DynamicToolOverlay { tools }
+    }
+
+    pub(crate) async fn runtime_catalog_parts(
+        &self,
+    ) -> (Vec<ToolConfig>, ConnectionsYamlFile, DynamicToolOverlay) {
+        let local_tools = self.local_tools.read().await.clone();
+        let connections = self.connections.read().await.clone();
+        let dynamic = self.dynamic_tool_overlay().await;
+        (local_tools, connections, dynamic)
     }
 
     pub async fn mcp_statuses(&self) -> Vec<McpServerStatus> {

@@ -12,9 +12,10 @@ use super::template::has_partial_syntax;
 use super::workflow::{parse_approval_timeout, DiagnosticSeverity};
 use crate::registry::ts_http::{is_pattern_covered_by, parse_host_pattern};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolType {
+    #[default]
     Bash,
     Http,
     Ts,
@@ -163,6 +164,43 @@ pub struct ToolConfig {
     pub output_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_file: Option<String>,
+}
+
+impl Default for ToolConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            display_name: None,
+            tool_type: ToolType::Bash,
+            description: String::new(),
+            command: None,
+            args: Vec::new(),
+            requires_bins: Vec::new(),
+            cwd: None,
+            runtime: None,
+            script: None,
+            code: None,
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            url: None,
+            method: None,
+            headers: BTreeMap::new(),
+            body: None,
+            pagination: None,
+            poll: None,
+            connection: None,
+            connections: Vec::new(),
+            query: None,
+            timeout_ms: default_timeout_ms(),
+            max_output_chars: default_max_output_chars(),
+            require_approval: false,
+            side_effect: false,
+            approval_timeout: None,
+            parameters: None,
+            output_schema: None,
+            source_file: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
@@ -8,19 +8,13 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use crate::config::actors::{check_actor_allowed, load_actors_yaml, Actor, ActorKind, ActorsYamlFile};
-use crate::config::connections::{load_connections_yaml, ConnectionKind};
 use crate::config::models::{
     load_default_model_for_workspace, load_models_for_workspace, ModelConfig,
 };
-use crate::config::networks::load_networks_file;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
-use crate::config::tools::{
-    load_tools_for_workspace, validate_tools_diagnostics_with_workspace, ToolType, TsRuntime,
-};
-use crate::config::workflow::{
-    collect_workspace_workflow_names_and_contracts, parse_workflow_markdown,
-    validate_workflow_with_options, DiagnosticSeverity, ParsedWorkflow, WorkflowValidationOptions,
-};
+use crate::config::snapshot::{CheckScope, WorkspaceSnapshot};
+use crate::config::tools::load_tools_for_workspace;
+use crate::config::workflow::ParsedWorkflow;
 use crate::engine::approval::ApprovalBroker;
 use crate::engine::events::{RunEvent, RunOrigin, RunStatus};
 use crate::engine::runner::{apply_input_defaults, validate_run_input};
@@ -29,17 +23,14 @@ use crate::supervisor::{
     HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SupervisorConfig, WorkflowTarget,
 };
 use crate::evals::{
-    discover_workspace_eval_files, run_workspace_evals, validate_eval_file_with_context,
-    EvalCase, EvalExpectation, EvalSandbox, EvalValidationContext, RunWorkspaceEvalsOptions,
+    discover_workspace_eval_files, run_workspace_evals, EvalCase, EvalExpectation, EvalSandbox,
+    RunWorkspaceEvalsOptions,
 };
-use crate::registry::ts::check_sandbox_bundle_syntax;
-use crate::registry::ts_modules::{resolve_sandbox_bundle, SandboxBundle, TsEntry};
 use crate::registry::ToolRegistry;
 use crate::store::turso::{RunListFilter, TursoStore, WorkspaceRecord};
 use crate::testing::{
-    collect_affected_workflows, discover_workspace_test_files, load_unique_workspace_workflows,
-    run_workspace_tests, validate_test_file_with_context, RunTestsSummary,
-    RunWorkspaceTestsOptions, TestCaseResult, TestValidationContext,
+    discover_workspace_test_files, load_unique_workspace_workflows, run_workspace_tests,
+    RunTestsSummary, RunWorkspaceTestsOptions, TestCaseResult,
 };
 
 use super::candidate::{
@@ -51,21 +42,6 @@ use super::types::{
     CandidateFileDiff, CandidateStatus, CandidateVerificationReport, EscalationReport,
     FileChangeKind, VerifyCandidateOptions,
 };
-
-fn collect_md_paths_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            collect_md_paths_recursive(&path, out);
-        } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
-            out.push(path);
-        }
-    }
-}
 
 pub(crate) fn compute_unexecuted_side_effect_scripts(diffs: &[CandidateFileDiff]) -> Vec<String> {
     let mut scripts: Vec<String> = diffs
@@ -317,28 +293,34 @@ async fn verify_candidate_inner(
     let diffs = build_candidate_diffs(Some(&cand_dir), &stored.base_files, &cand_files);
     let unexecuted_side_effect_scripts = compute_unexecuted_side_effect_scripts(&diffs);
 
-    let mut l1_errors = Vec::new();
-    let mut l1_warnings = Vec::new();
-
     let base_tools = parse_tools_from_file_map_strict(&stored.base_files).unwrap_or_default();
     let cand_tools_res = parse_tools_from_file_map_strict(&cand_files);
-    let (escalation, local_tools_opt) = match cand_tools_res {
-        Ok(cand_tools) => {
-            let esc = detect_escalations_between_tools(&base_tools, &cand_tools);
-            (esc, Some(cand_tools))
-        }
-        Err(err) => {
-            l1_errors.push(format!("Invalid candidate tools config: {err}"));
-            (EscalationReport::default(), None)
-        }
+    let escalation = match cand_tools_res {
+        Ok(ref cand_tools) => detect_escalations_between_tools(&base_tools, cand_tools),
+        Err(_) => EscalationReport::default(),
     };
 
     let escalation_approved = escalation.items.is_empty()
         || stored.approved_escalation_fingerprint.as_deref()
             == Some(escalation.fingerprint.as_str());
 
-    let connections_file = load_connections_yaml(&cand_dir).unwrap_or_default();
-    let actors_file = load_actors_yaml(&cand_dir).unwrap_or_default();
+    let modified_paths: Vec<String> = diffs
+        .iter()
+        .filter(|d| d.kind != FileChangeKind::Deleted)
+        .map(|d| d.path.clone())
+        .collect();
+    let target_wf_opt = (!stored.target_workflow.trim().is_empty())
+        .then_some(stored.target_workflow.as_str());
+
+    let cand_snapshot = WorkspaceSnapshot::from_disk(&cand_dir, Some(marklet_home))
+        .with_model_overrides(models, default_model);
+    let (affected_workflows, l1_errors, l1_warnings) = cand_snapshot
+        .check(CheckScope::Candidate {
+            target_workflow: target_wf_opt,
+            modified_paths: &modified_paths,
+            full_revert: stored.is_snapshot_revert,
+        })
+        .into_l1_messages();
 
     let mut effective_models = load_models_for_workspace(marklet_home, Some(&cand_dir))
         .unwrap_or_default();
@@ -354,292 +336,23 @@ async fn verify_candidate_inner(
                 .ok()
                 .flatten()
         });
-
-    if let Some(ref local_tools) = local_tools_opt {
-        for d in validate_tools_diagnostics_with_workspace(local_tools, &connections_file, &cand_dir) {
-            let msg = format!("[{}] {}: {}", d.code, d.tool_name, d.message);
-            match d.severity {
-                DiagnosticSeverity::Error => l1_errors.push(msg),
-                DiagnosticSeverity::Warning | DiagnosticSeverity::Info => l1_warnings.push(msg),
-            }
-        }
-        for tool in &local_tools.tools {
-            if tool.tool_type == ToolType::Ts && tool.runtime.unwrap_or_default() == TsRuntime::Sandbox {
-                let entry_code = tool.code.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                let entry_script = tool.script.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                let entry_opt = match (entry_code, entry_script) {
-                    (Some(code), _) => Some(TsEntry::Inline { code }),
-                    (None, Some(rel_path)) => Some(TsEntry::Script { rel_path }),
-                    (None, None) => None,
-                };
-                if let Some(entry) = entry_opt
-                    && let Ok(bundle) = resolve_sandbox_bundle(&tool.name, &cand_dir, entry)
-                {
-                    if let Err(err) = check_sandbox_bundle_syntax(&bundle) {
-                        l1_errors.push(format!(
-                            "[SANDBOX_SYNTAX_ERROR] {}: {}",
-                            tool.name, err
-                        ));
-                    }
-                    let mut mod_ids: Vec<&String> = bundle.modules.keys().collect();
-                    mod_ids.sort();
-                    for mod_id in mod_ids {
-                        if mod_id == &bundle.entry_id {
-                            continue;
-                        }
-                        let sub_bundle = SandboxBundle {
-                            entry_id: mod_id.clone(),
-                            modules: bundle.modules.clone(),
-                            edges: bundle.edges.clone(),
-                            used_std: bundle.used_std.clone(),
-                        };
-                        if let Err(err) = check_sandbox_bundle_syntax(&sub_bundle) {
-                            l1_errors.push(format!(
-                                "[SANDBOX_SYNTAX_ERROR] {}: {}",
-                                tool.name, err
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let effective_tools_file = match load_tools_for_workspace(Some(marklet_home), &cand_dir) {
-        Ok(tf) => Some(tf),
-        Err(err) => {
-            if local_tools_opt.is_some() {
-                l1_errors.push(format!("Failed to load workspace tools: {err}"));
-            }
-            None
-        }
-    };
-
-    let cand_registry = Arc::new(ToolRegistry::standalone(cand_dir.clone()));
-    if let Some(ref tf) = effective_tools_file {
-        cand_registry.load_local_and_seed_mcp(&cand_dir, tf).await;
-    }
-    let reg_tools = cand_registry.registered_names().await;
-    let approval_gated_tools = cand_registry.approval_gated_names().await;
-    let unapproved_host_side_effect_tools = cand_registry.unapproved_host_side_effect_names().await;
-    let side_effect_tools = cand_registry.side_effect_names().await;
-    let tool_output_schemas = cand_registry.tool_output_schemas().await;
-    let configured_mcp_servers: HashSet<String> = effective_tools_file
-        .as_ref()
-        .map(|tf| tf.mcp_servers.iter().map(|s| s.name.clone()).collect())
-        .unwrap_or_default();
-    let configured_a2a_peers: HashSet<String> = effective_tools_file
-        .as_ref()
-        .map(|tf| tf.a2a_peers.iter().map(|p| p.name.clone()).collect())
-        .unwrap_or_default();
-    let configured_networks: HashSet<String> = load_networks_file(marklet_home)
-        .ok()
-        .map(|(nf, _)| nf.networks.keys().cloned().collect())
-        .unwrap_or_default();
-
-    let wf_dir = cand_dir.join("workflows");
-    let entries = load_unique_workspace_workflows(&wf_dir);
+    let actors_file = load_actors_yaml(&cand_dir).unwrap_or_default();
+    let effective_tools_file = load_tools_for_workspace(Some(marklet_home), &cand_dir).ok();
+    let entries = load_unique_workspace_workflows(&cand_dir.join("workflows"));
     let mut alias_to_wf: HashMap<String, ParsedWorkflow> = HashMap::new();
+    let mut wf_stem_by_canon: HashMap<String, String> = HashMap::new();
     for entry in &entries {
         alias_to_wf.insert(entry.canonical_name.clone(), entry.parsed.clone());
         alias_to_wf
             .entry(entry.stem.clone())
             .or_insert_with(|| entry.parsed.clone());
+        wf_stem_by_canon
+            .entry(entry.canonical_name.clone())
+            .or_insert_with(|| entry.stem.clone());
     }
-
-    let modified_wf_paths: HashSet<String> = diffs
-        .iter()
-        .filter(|d| d.kind != FileChangeKind::Deleted && d.path.starts_with("workflows/") && d.path.ends_with(".md"))
-        .map(|d| d.path.clone())
-        .collect();
-
-    // Check raw Markdown parse errors on target, modified, or all (for snapshot revert) workflows.
-    let mut all_md_paths = Vec::new();
-    collect_md_paths_recursive(&wf_dir, &mut all_md_paths);
-    let mut wf_stem_by_canon: HashMap<String, String> = HashMap::new();
-    for entry in &entries {
-        wf_stem_by_canon.insert(entry.canonical_name.clone(), entry.stem.clone());
-    }
-    let mut parse_failed_paths: HashSet<String> = HashSet::new();
-    for md_path in &all_md_paths {
-        let rel = md_path
-            .strip_prefix(&cand_dir)
-            .unwrap_or(md_path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let stem = md_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        let should_check = stored.is_snapshot_revert
-            || modified_wf_paths.contains(&rel)
-            || (!stored.target_workflow.is_empty() && stem == stored.target_workflow);
-        if should_check && let Ok(raw) = std::fs::read_to_string(md_path) {
-            if let Err(parse_diags) = parse_workflow_markdown(&raw) {
-                parse_failed_paths.insert(rel.clone());
-                for d in parse_diags {
-                    let msg = format!("[{}] {}: {}", d.code, rel, d.message);
-                    match d.severity {
-                        DiagnosticSeverity::Error => l1_errors.push(msg),
-                        DiagnosticSeverity::Warning | DiagnosticSeverity::Info => {
-                            l1_warnings.push(msg)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut affected_workflows: Vec<String> = Vec::new();
-    let mut seen_affected: HashSet<String> = HashSet::new();
-    if stored.is_snapshot_revert || stored.target_workflow.trim().is_empty() {
-        for entry in &entries {
-            if seen_affected.insert(entry.canonical_name.clone()) {
-                affected_workflows.push(entry.canonical_name.clone());
-            }
-        }
-    } else {
-        for wf_name in collect_affected_workflows(&wf_dir, &stored.target_workflow) {
-            if seen_affected.insert(wf_name.clone()) {
-                affected_workflows.push(wf_name);
-            }
-        }
-        for mod_rel in &modified_wf_paths {
-            if let Some(stem) = Path::new(mod_rel).file_stem().and_then(|s| s.to_str())
-                && let Some(parsed) = alias_to_wf.get(stem)
-            {
-                for wf_name in collect_affected_workflows(&wf_dir, &parsed.name) {
-                    if seen_affected.insert(wf_name.clone()) {
-                        affected_workflows.push(wf_name);
-                    }
-                }
-            }
-        }
-        if !alias_to_wf.contains_key(&stored.target_workflow) {
-            let expected_rel = format!("workflows/{}.md", stored.target_workflow);
-            if !parse_failed_paths.contains(&expected_rel) {
-                l1_errors.push(format!(
-                    "[MISSING_WORKFLOW] Target workflow `{}` not found in candidate workflows/",
-                    stored.target_workflow
-                ));
-            }
-        }
-    }
-
-    let (avail_wfs, wf_contracts) = collect_workspace_workflow_names_and_contracts(&wf_dir);
-    let reg_models: HashSet<String> = effective_models.keys().cloned().collect();
-    let vopts = WorkflowValidationOptions {
-        registered_tools: Some(&reg_tools),
-        approval_gated_tools: Some(&approval_gated_tools),
-        unapproved_host_side_effect_tools: Some(&unapproved_host_side_effect_tools),
-        registered_models: Some(&reg_models),
-        model_configs: Some(&effective_models),
-        default_model: effective_default_model.as_deref(),
-        available_workflows: Some(&avail_wfs),
-        configured_mcp_servers: Some(&configured_mcp_servers),
-        configured_a2a_peers: Some(&configured_a2a_peers),
-        workflow_contracts: Some(&wf_contracts),
-        tool_output_schemas: Some(&tool_output_schemas),
-        workspace_dir: Some(&cand_dir),
-        marklet_home: Some(marklet_home),
-        connections: Some(&connections_file.connections),
-        actors: Some(&actors_file),
-        configured_networks: Some(&configured_networks),
-    };
-
-    for wf_name in &affected_workflows {
-        let Some(wf) = alias_to_wf.get(wf_name) else {
-            continue;
-        };
-        for d in validate_workflow_with_options(wf, &vopts) {
-            let msg = format!("[{}] {}: {}", d.code, wf.name, d.message);
-            match d.severity {
-                DiagnosticSeverity::Error => l1_errors.push(msg),
-                DiagnosticSeverity::Warning | DiagnosticSeverity::Info => l1_warnings.push(msg),
-            }
-        }
-    }
-
     let affected_set: HashSet<String> = affected_workflows.iter().cloned().collect();
-    let modified_paths_set: HashSet<String> = diffs
-        .iter()
-        .filter(|d| d.kind != FileChangeKind::Deleted)
-        .map(|d| d.path.clone())
-        .collect();
-
-    let test_ctx = TestValidationContext {
-        available_workflows: &avail_wfs,
-        workflow_contracts: &wf_contracts,
-        registered_tools: &reg_tools,
-        approval_gated_tools: &approval_gated_tools,
-        side_effect_tools: &side_effect_tools,
-        configured_mcp_servers: &configured_mcp_servers,
-    };
     let discovered_tests = discover_workspace_test_files(&cand_dir);
-    for tf in &discovered_tests {
-        let canonical = alias_to_wf
-            .get(&tf.target_workflow)
-            .or_else(|| alias_to_wf.get(&tf.stem))
-            .map(|w| w.name.as_str())
-            .unwrap_or(tf.target_workflow.as_str());
-        let test_rel = format!("workflows/{}", tf.file_name);
-        if stored.is_snapshot_revert
-            || affected_set.contains(canonical)
-            || affected_set.contains(&tf.stem)
-            || modified_paths_set.contains(&test_rel)
-        {
-            for d in validate_test_file_with_context(tf, &test_ctx) {
-                let msg = format!("[{}] {}: {}", d.code, d.file_name, d.message);
-                match d.severity {
-                    DiagnosticSeverity::Error => l1_errors.push(msg),
-                    DiagnosticSeverity::Warning | DiagnosticSeverity::Info => l1_warnings.push(msg),
-                }
-            }
-        }
-    }
-
-    let conn_names: HashSet<String> = connections_file
-        .connections
-        .iter()
-        .map(|c| c.name.clone())
-        .collect();
-    let sql_conn_names: HashSet<String> = connections_file
-        .connections
-        .iter()
-        .filter(|c| c.kind == ConnectionKind::Sql)
-        .map(|c| c.name.clone())
-        .collect();
-    let eval_ctx = EvalValidationContext {
-        available_workflows: &avail_wfs,
-        workflow_contracts: &wf_contracts,
-        models: &effective_models,
-        default_model: effective_default_model.as_deref(),
-        connection_names: &conn_names,
-        sql_connection_names: &sql_conn_names,
-    };
     let discovered_evals = discover_workspace_eval_files(&cand_dir);
-    for ef in &discovered_evals {
-        let canonical = alias_to_wf
-            .get(&ef.target_workflow)
-            .or_else(|| alias_to_wf.get(&ef.stem))
-            .map(|w| w.name.as_str())
-            .unwrap_or(ef.target_workflow.as_str());
-        let eval_rel = format!("workflows/{}", ef.file_name);
-        if stored.is_snapshot_revert
-            || affected_set.contains(canonical)
-            || affected_set.contains(&ef.stem)
-            || modified_paths_set.contains(&eval_rel)
-        {
-            for d in validate_eval_file_with_context(ef, &eval_ctx) {
-                let msg = format!("[{}] {}: {}", d.code, d.file_name, d.message);
-                match d.severity {
-                    DiagnosticSeverity::Error => l1_errors.push(msg),
-                    DiagnosticSeverity::Warning | DiagnosticSeverity::Info => l1_warnings.push(msg),
-                }
-            }
-        }
-    }
-
     let l1_passed = l1_errors.is_empty();
     let now = Utc::now().to_rfc3339();
 

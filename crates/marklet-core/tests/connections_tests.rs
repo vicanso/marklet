@@ -23,10 +23,8 @@ use marklet_core::config::sql_check::scan_sql_bind_params;
 use marklet_core::config::tools::{
     load_tools_file, parse_tools_yaml, validate_tools_diagnostics_with_connections,
 };
-use marklet_core::config::workflow::{
-    parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
-    WorkflowValidationOptions,
-};
+use marklet_core::config::snapshot::WorkspaceSnapshot;
+use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
 use marklet_core::config::workspace::{
     load_workspace_config, resolve_effective_token_budget, validate_workspace_config, WeekStart,
     WorkspaceConfigFile, DEFAULT_WORKSPACE_TOKEN_BUDGET_MAX_RUN_TOKENS,
@@ -1557,15 +1555,12 @@ steps:
         "outbox.write".to_string(),
     ]);
     let approval_gated = HashSet::from(["outbox.write".to_string()]);
-    let wf_check_opts = WorkflowValidationOptions {
-        registered_tools: Some(&known_tools),
-        ..Default::default()
-    };
+    let wf_check = WorkspaceSnapshot::in_memory().with_tools(known_tools.iter().cloned());
     let wf_ok = parse_workflow_markdown(
         "---\nname: ok\nmodel: mock-fast\ntools: [builtin.*, box.*]\nsteps:\n  - id: s\n    type: llm\n    terminal: true\n---\n## s\nhi\n",
     )
     .unwrap();
-    let wf_diags = validate_workflow_with_options(&wf_ok, &wf_check_opts);
+    let wf_diags = wf_check.check_workflow(&wf_ok);
     assert!(
         wf_diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "{wf_diags:?}"

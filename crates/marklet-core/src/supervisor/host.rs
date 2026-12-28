@@ -12,11 +12,10 @@ use crate::config::models::{
 };
 use crate::config::networks::load_networks_file;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
-use crate::config::tools::load_tools_for_workspace;
+use crate::config::snapshot::{RuntimeSnapshotInputs, WorkflowDirCache, WorkspaceSnapshot};
+use crate::config::tools::{load_tools_for_workspace, ToolsYamlFile};
 use crate::config::workflow::{
-    collect_workspace_workflow_names_and_contracts, is_builtin_workflow_name,
-    parse_workflow_markdown, resolve_builtin_workflow, validate_workflow_with_options,
-    DiagnosticSeverity, ParsedWorkflow, WorkflowValidationOptions,
+    is_builtin_workflow_name, parse_workflow_markdown, resolve_builtin_workflow, ParsedWorkflow,
 };
 use crate::config::workspace::{load_workspace_config, WorkspaceConfig};
 use crate::engine::events::RunRecord;
@@ -251,53 +250,68 @@ pub async fn validate_workflow_with_snapshot(
         return Ok(());
     }
     let ws_path = Path::new(&snapshot.workspace.path);
-    let reg_tools = snapshot.registry.registered_names().await;
-    let approval_tools = snapshot.registry.approval_gated_names().await;
-    let unapproved_host_se = snapshot.registry.unapproved_host_side_effect_names().await;
-    let tool_output_schemas = snapshot.registry.tool_output_schemas().await;
-    let reg_models: HashSet<String> = snapshot.models.keys().cloned().collect();
-    let (avail_wfs, wf_contracts) =
-        collect_workspace_workflow_names_and_contracts(&ws_path.join("workflows"));
-    let connections = load_connections_yaml(ws_path).unwrap_or_default();
+    let (local_tools, connections_file, dynamic_tools) = snapshot.registry.runtime_catalog_parts().await;
+    let tools_file = ToolsYamlFile {
+        tools: local_tools,
+        mcp_servers: configured_mcp
+            .iter()
+            .map(|name| crate::config::tools::McpServerConfig {
+                name: name.clone(),
+                transport: crate::config::tools::McpTransport::Stdio,
+                command: None,
+                args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::new(),
+                url: None,
+                headers: BTreeMap::new(),
+                require_approval_tools: Vec::new(),
+                tool_output_schemas: BTreeMap::new(),
+                timeout_ms: 15_000,
+                max_output_chars: 32_000,
+                refresh_interval_secs: 300,
+                source_file: None,
+            })
+            .collect(),
+        a2a_peers: configured_a2a
+            .iter()
+            .map(|name| crate::config::tools::A2aPeerConfig {
+                name: name.clone(),
+                agent_id: None,
+                hub_url: None,
+                url: None,
+                auth_token: None,
+                require_approval_skills: Vec::new(),
+                side_effect_skills: Vec::new(),
+                timeout_ms: 15_000,
+                max_output_chars: 32_000,
+                refresh_interval_secs: 300,
+                source_file: None,
+            })
+            .collect(),
+        sandbox_network: Default::default(),
+    };
+    let workflows = WorkflowDirCache::global().load(&ws_path.join("workflows"));
     let configured_networks: HashSet<String> = marklet_home
         .and_then(|h| load_networks_file(h).ok())
         .map(|(file, _)| file.networks.into_keys().collect())
         .unwrap_or_default();
 
-    let diags = validate_workflow_with_options(
-        workflow,
-        &WorkflowValidationOptions {
-            registered_tools: Some(&reg_tools),
-            approval_gated_tools: Some(&approval_tools),
-            unapproved_host_side_effect_tools: Some(&unapproved_host_se),
-            registered_models: Some(&reg_models),
-            model_configs: Some(&snapshot.models),
-            default_model: snapshot.default_model.as_deref(),
-            available_workflows: Some(&avail_wfs),
-            configured_mcp_servers: Some(configured_mcp),
-            configured_a2a_peers: Some(configured_a2a),
-            workflow_contracts: Some(&wf_contracts),
-            tool_output_schemas: Some(&tool_output_schemas),
-            workspace_dir: Some(ws_path),
-            marklet_home,
-            connections: Some(&connections.connections),
-            actors: Some(&snapshot.actors_file),
-            configured_networks: Some(&configured_networks),
-        },
-    );
-    let errors: Vec<&str> = diags
-        .iter()
-        .filter(|d| d.severity == DiagnosticSeverity::Error)
-        .map(|d| d.message.as_str())
-        .collect();
-    if !errors.is_empty() {
-        return Err(SupervisorError::BadRequest(format!(
-            "Workflow `{}` failed validation: {}",
-            workflow.name,
-            errors.join("; ")
-        )));
-    }
-    Ok(())
+    let validation_snap = WorkspaceSnapshot::from_runtime(RuntimeSnapshotInputs {
+        workspace_dir: ws_path,
+        marklet_home,
+        tools_file: &tools_file,
+        connections_file: &connections_file,
+        actors_file: &snapshot.actors_file,
+        models: &snapshot.models,
+        default_model: snapshot.default_model.as_deref(),
+        configured_networks,
+        workflows,
+        dynamic_tools,
+    });
+    validation_snap
+        .check_workflow(workflow)
+        .ensure_runnable(&workflow.name)
+        .map_err(SupervisorError::BadRequest)
 }
 
 async fn load_disk_snapshot_with_tools(

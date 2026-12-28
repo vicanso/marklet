@@ -14,6 +14,7 @@ use marklet_core::config::schedules::{
     load_schedules_file, migrate_scheduled_jobs, SchedulesYamlFile,
 };
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+use marklet_core::config::snapshot::{RuntimeSnapshotInputs, WorkflowDirCache, WorkspaceSnapshot};
 use marklet_core::config::tools::{load_tools_for_workspace, McpTransport, ToolsYamlFile};
 use marklet_core::config::workflow::ParsedWorkflow;
 use marklet_core::config::workspace::{load_workspace_config, WorkspaceConfig};
@@ -215,6 +216,31 @@ impl WorkspaceRuntime {
             .map(|p| p.name.clone())
             .collect()
     }
+
+    /// Builds a synchronous validation snapshot backed by cached `Workflow`s and 1-lock dynamic tools.
+    pub async fn validation_snapshot_with(
+        &self,
+        wf_cache: &WorkflowDirCache,
+        marklet_home: &Path,
+        configured_networks: HashSet<String>,
+        actors_override: Option<&ActorsYamlFile>,
+    ) -> WorkspaceSnapshot {
+        let ws_path = Path::new(&self.workspace.path);
+        let workflows = wf_cache.load(&ws_path.join("workflows"));
+        let dynamic_tools = self.registry.dynamic_tool_overlay().await;
+        WorkspaceSnapshot::from_runtime(RuntimeSnapshotInputs {
+            workspace_dir: ws_path,
+            marklet_home: Some(marklet_home),
+            tools_file: &self.tools_file,
+            connections_file: &self.connections_file,
+            actors_file: actors_override.unwrap_or(&self.actors_file),
+            models: &self.models,
+            default_model: self.default_model.as_deref(),
+            configured_networks,
+            workflows,
+            dynamic_tools,
+        })
+    }
 }
 
 const EVENT_BROADCAST_CAPACITY: usize = 128;
@@ -279,7 +305,7 @@ impl DaemonState {
                 mcp_refresh_interval: Arc::new(RwLock::new(default_mcp_refresh_interval_override())),
                 in_process_router: std::sync::Mutex::new(None),
                 gateway_in_process_router: std::sync::Mutex::new(None),
-                workflow_dir_cache: RwLock::new(HashMap::new()),
+                workflow_cache: WorkflowDirCache::new(),
                 self_config_write_until: RwLock::new(HashMap::new()),
                 self_panel_write_until: RwLock::new(HashMap::new()),
                 prefs_lock: tokio::sync::Mutex::new(()),
@@ -714,8 +740,7 @@ impl DaemonState {
         });
         if touches_global_cfg || touches_global_prompts {
             if touches_global_prompts {
-                let mut cache = self.workflow_dir_cache.write().await;
-                cache.clear();
+                self.workflow_cache.clear();
             }
             for ws in &workspaces {
                 if touches_global_cfg {
@@ -751,9 +776,9 @@ impl DaemonState {
                         || p.starts_with(&workflows_dir)
                         || p.extension().and_then(|x| x.to_str()) == Some("md")
                 }) {
-                    let mut cache = self.workflow_dir_cache.write().await;
-                    cache.remove(&ws_path.join("workflows"));
-                    cache.remove(&Path::new(&ws.path).join("workflows"));
+                    self.workflow_cache.invalidate(&ws_path.join("workflows"));
+                    self.workflow_cache
+                        .invalidate(&Path::new(&ws.path).join("workflows"));
                 }
                 let touches_config_or_scripts = relevant_paths
                     .iter()

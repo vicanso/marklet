@@ -22,7 +22,7 @@ mod triggers_and_scheduler;
 mod types;
 mod workspace_runtime;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -41,7 +41,6 @@ use marklet_core::config::identity::{
     NodeIdentity, PkiAgentEntry, PkiDirectorySnapshot, PkiKeyStatus, ReplayJtiCache,
 };
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-use marklet_core::config::workflow::ParsedWorkflow;
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::RunEvent;
 use marklet_core::store::turso::TursoStore;
@@ -68,14 +67,6 @@ pub use types::{
     WorkflowDetail, WorkflowSummary, DEFAULT_DAEMON_PORT, DEFAULT_DEV_DAEMON_PORT,
 };
 pub use workspace_runtime::WorkspaceRuntime;
-
-pub(crate) struct CachedWorkflowDir {
-    pub fingerprint: Vec<(String, u64, Option<SystemTime>)>,
-    pub workflows: Vec<Arc<ParsedWorkflow>>,
-    pub resolved_names: Vec<String>,
-    pub avail_names: HashSet<String>,
-    pub contracts: HashMap<String, ParsedWorkflow>,
-}
 
 #[derive(Default)]
 pub struct CachedPkiDirectory {
@@ -111,7 +102,7 @@ pub struct DaemonState {
     pub mcp_refresh_interval: Arc<RwLock<Option<Duration>>>,
     pub(crate) in_process_router: std::sync::Mutex<Option<axum::Router>>,
     pub(crate) gateway_in_process_router: std::sync::Mutex<Option<axum::Router>>,
-    pub(crate) workflow_dir_cache: RwLock<HashMap<PathBuf, Arc<CachedWorkflowDir>>>,
+    pub workflow_cache: marklet_core::config::snapshot::WorkflowDirCache,
     pub(crate) self_config_write_until: RwLock<HashMap<String, Instant>>,
     pub(crate) self_panel_write_until: RwLock<HashMap<(String, String), Instant>>,
     pub(crate) prefs_lock: tokio::sync::Mutex<()>,

@@ -195,7 +195,7 @@ impl DaemonState {
         }
 
         for (ws_id, wf_dir) in ws_paths {
-            let cached = self.get_cached_workspace_workflows(&wf_dir).await;
+            let cached = self.workflow_cache.load(&wf_dir);
             for parsed in &cached.workflows {
                 if let Some(title) = parsed
                     .title

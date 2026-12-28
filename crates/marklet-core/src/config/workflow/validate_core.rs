@@ -22,7 +22,7 @@ use super::validate_published::validate_published_workflow;
 use super::validate_steps::validate_steps_matrix_and_targets;
 
 #[derive(Default, Clone, Copy)]
-pub struct WorkflowValidationOptions<'a> {
+pub(crate) struct WorkflowValidationOptions<'a> {
     pub registered_tools: Option<&'a HashSet<String>>,
     pub approval_gated_tools: Option<&'a HashSet<String>>,
     pub unapproved_host_side_effect_tools: Option<&'a HashSet<String>>,
@@ -104,60 +104,7 @@ pub fn resolve_case_map<'a>(
     None
 }
 
-pub fn validate_workflow(
-    wf: &ParsedWorkflow,
-    registered_tools: Option<&HashSet<String>>,
-    registered_models: Option<&HashSet<String>>,
-) -> Vec<WorkflowDiagnostic> {
-    validate_workflow_with_workflows(wf, registered_tools, registered_models, None)
-}
-
-pub fn validate_workflow_with_workflows(
-    wf: &ParsedWorkflow,
-    registered_tools: Option<&HashSet<String>>,
-    registered_models: Option<&HashSet<String>>,
-    available_workflows: Option<&HashSet<String>>,
-) -> Vec<WorkflowDiagnostic> {
-    validate_workflow_with_context(
-        wf,
-        registered_tools,
-        registered_models,
-        available_workflows,
-        None,
-    )
-}
-
-pub fn validate_workflow_with_context(
-    wf: &ParsedWorkflow,
-    registered_tools: Option<&HashSet<String>>,
-    registered_models: Option<&HashSet<String>>,
-    available_workflows: Option<&HashSet<String>>,
-    configured_mcp_servers: Option<&HashSet<String>>,
-) -> Vec<WorkflowDiagnostic> {
-    validate_workflow_with_options(
-        wf,
-        &WorkflowValidationOptions {
-            registered_tools,
-            approval_gated_tools: None,
-            unapproved_host_side_effect_tools: None,
-            registered_models,
-            model_configs: None,
-            default_model: None,
-            available_workflows,
-            configured_mcp_servers,
-            configured_a2a_peers: None,
-            workflow_contracts: None,
-            tool_output_schemas: None,
-            workspace_dir: None,
-            marklet_home: None,
-            connections: None,
-            actors: None,
-            configured_networks: None,
-        },
-    )
-}
-
-pub fn validate_workflow_with_options(
+pub(crate) fn validate_workflow_with_options(
     wf: &ParsedWorkflow,
     opts: &WorkflowValidationOptions<'_>,
 ) -> Vec<WorkflowDiagnostic> {

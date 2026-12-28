@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 
+use marklet_core::config::snapshot::WorkspaceSnapshot;
 use marklet_core::config::workflow::{
-    parse_workflow_markdown, validate_workflow_with_options, DiagnosticQuickFix,
-    DiagnosticSeverity, DiagnosticTarget, WorkflowDiagnostic, WorkflowValidationOptions,
+    parse_workflow_markdown, DiagnosticQuickFix, DiagnosticSeverity, DiagnosticTarget,
+    WorkflowDiagnostic,
 };
 
 fn assert_diag<'a>(
@@ -47,13 +48,9 @@ Orphaned prompt body.
     let wf = parse_workflow_markdown(orphan_md).expect("valid YAML should parse");
     let mut reg_models = HashSet::new();
     reg_models.insert("mock-smart".to_string());
-    let diags = validate_workflow_with_options(
-        &wf,
-        &WorkflowValidationOptions {
-            registered_models: Some(&reg_models),
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_models(reg_models)
+        .check_workflow(&wf);
     let unused = assert_diag(&diags, "UNUSED_PROMPT_SECTION");
     assert_eq!(unused.target, DiagnosticTarget::Source);
     assert_eq!(unused.field, None);
@@ -130,13 +127,9 @@ Plain reply.
     let wf = parse_workflow_markdown(md).expect("frontmatter parses even with domain errors");
     let mut reg_models = HashSet::new();
     reg_models.insert("mock-smart".to_string());
-    let diags = validate_workflow_with_options(
-        &wf,
-        &WorkflowValidationOptions {
-            registered_models: Some(&reg_models),
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_models(reg_models.iter().cloned())
+        .check_workflow(&wf);
 
     // Workflow target diagnostics
     let unknown_model = assert_diag(&diags, "UNKNOWN_MODEL");
@@ -200,13 +193,9 @@ steps:
 Hi
 "#;
     let wf2 = parse_workflow_markdown(pub_no_actors_md).unwrap();
-    let d2 = validate_workflow_with_options(
-        &wf2,
-        &WorkflowValidationOptions {
-            registered_models: Some(&reg_models),
-            ..Default::default()
-        },
-    );
+    let d2 = WorkspaceSnapshot::in_memory()
+        .with_models(reg_models)
+        .check_workflow(&wf2);
     let missing_actors = assert_diag(&d2, "PUBLISHED_WORKFLOW_MISSING_ACTORS");
     assert_eq!(missing_actors.target, DiagnosticTarget::Workflow);
     assert_eq!(missing_actors.field.as_deref(), Some("published"));
@@ -250,19 +239,15 @@ Check {{context.ghost_step}} before replying.
     let wf = parse_workflow_markdown(md).expect("valid workflow syntax");
     let mut reg_models = HashSet::new();
     reg_models.insert("mock-smart".to_string());
-    let reg_tools = HashSet::new();
+    let reg_tools = HashSet::<String>::new();
     let mut mcp_servers = HashSet::new();
     mcp_servers.insert("crm".to_string());
 
-    let diags = validate_workflow_with_options(
-        &wf,
-        &WorkflowValidationOptions {
-            registered_models: Some(&reg_models),
-            registered_tools: Some(&reg_tools),
-            configured_mcp_servers: Some(&mcp_servers),
-            ..Default::default()
-        },
-    );
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_models(reg_models)
+        .with_tools(reg_tools)
+        .with_mcp_servers(mcp_servers)
+        .check_workflow(&wf);
 
     let disallowed = assert_diag(&diags, "STEP_FIELD_NOT_ALLOWED");
     assert_eq!(

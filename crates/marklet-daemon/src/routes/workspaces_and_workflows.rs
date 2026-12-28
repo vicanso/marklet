@@ -193,8 +193,7 @@ pub(super) async fn delete_workspace(
     state.services.remove_workspace_services(&id).await;
     state.dispose_panels(Some(&id)).await;
     if let Some(dir) = ws_path {
-        let mut cache = state.workflow_dir_cache.write().await;
-        cache.remove(&dir.join("workflows"));
+        state.workflow_cache.invalidate(&dir.join("workflows"));
     }
     {
         let mut guard = state.active_panel_workbench.write().await;

@@ -421,7 +421,8 @@ pub fn list_builtin_workflows() -> Vec<ParsedWorkflow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::workflow::{validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions};
+    use crate::config::snapshot::WorkspaceSnapshot;
+    use crate::config::workflow::DiagnosticSeverity;
 
     #[test]
     fn builtin_evolve_workflow_parses_and_passes_structural_validation() {
@@ -436,13 +437,11 @@ mod tests {
             assert_eq!(wf.name, expected_name);
             assert!(is_builtin_workflow_name(&wf.name));
 
-            let diags = validate_workflow_with_options(
-                &wf,
-                &WorkflowValidationOptions {
-                    default_model,
-                    ..Default::default()
-                },
-            );
+            let snap = match default_model {
+                Some(dm) => WorkspaceSnapshot::in_memory().with_default_model(dm),
+                None => WorkspaceSnapshot::in_memory(),
+            };
+            let diags = snap.check_workflow(&wf);
             let errs_or_warns: Vec<_> = diags
                 .iter()
                 .filter(|d| matches!(d.severity, DiagnosticSeverity::Error | DiagnosticSeverity::Warning))
