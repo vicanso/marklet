@@ -20,10 +20,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::actors::Actor;
 use crate::config::connections::{ConnectionAccess, ConnectionConfig, ConnectionKind};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
-use crate::engine::events::RunOrigin;
 
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -143,76 +141,6 @@ impl SourceScope {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct RunTaskState {
-    pub source_scope: SourceScope,
-    pub run_sources: Option<Arc<Mutex<Vec<SourceRecord>>>>,
-    pub allowed_search_urls: Option<Arc<Mutex<HashSet<String>>>>,
-    pub run_timezone: String,
-    pub run_now: String,
-    pub run_id: String,
-    pub workspace_id: String,
-    pub workflow_name: String,
-    pub origin: Option<RunOrigin>,
-    pub actor: Option<Actor>,
-    pub conversation: Option<crate::engine::conversation::ConversationContext>,
-    pub test_mode: bool,
-    pub deferred_trace_steps: Option<Arc<Mutex<Vec<crate::engine::events::StepExecutionRecord>>>>,
-}
-
-tokio::task_local! {
-    pub static ACTIVE_RUN_STATE: RunTaskState;
-    pub static ACTIVE_RUN_STORE: Arc<crate::store::turso::TursoStore>;
-    pub static ACTIVE_CALL_SOURCES: Arc<Mutex<Vec<SourceRecord>>>;
-    pub static ACTIVE_CONNECTION_CALLS: Arc<Mutex<Vec<ConnectionCallRecord>>>;
-    pub static ACTIVE_STEP_EXEC_META: StepExecMeta;
-    pub static ACTIVE_A2A_TASK_ID: Option<String>;
-}
-
-pub fn current_run_store() -> Option<Arc<crate::store::turso::TursoStore>> {
-    ACTIVE_RUN_STORE.try_with(Clone::clone).ok()
-}
-
-pub fn current_a2a_task_id() -> Option<String> {
-    ACTIVE_A2A_TASK_ID
-        .try_with(|v| v.clone())
-        .ok()
-        .flatten()
-}
-
-pub fn current_step_timeout_ms() -> Option<u64> {
-    ACTIVE_STEP_EXEC_META
-        .try_with(|m| m.step_timeout_ms)
-        .ok()
-        .flatten()
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct StepExecMeta {
-    pub trace_id: String,
-    pub session_id: String,
-    pub step_id: String,
-    pub attempt: u32,
-    pub cancel_token: Option<tokio_util::sync::CancellationToken>,
-    pub events_tx: Option<tokio::sync::broadcast::Sender<crate::engine::events::RunEvent>>,
-    pub step_timeout_ms: Option<u64>,
-}
-
-pub fn current_step_exec_meta() -> Option<StepExecMeta> {
-    ACTIVE_STEP_EXEC_META.try_with(Clone::clone).ok()
-}
-
-pub fn current_run_time() -> Option<(String, String)> {
-    ACTIVE_RUN_STATE
-        .try_with(|s| (s.run_timezone.clone(), s.run_now.clone()))
-        .ok()
-        .filter(|(tz, now)| !tz.is_empty() && !now.is_empty())
-}
-
-pub fn current_run_state() -> Option<RunTaskState> {
-    ACTIVE_RUN_STATE.try_with(Clone::clone).ok()
-}
-
 /// Normalizes an http/https URL (stripping any `#fragment`) for same-run `web_fetch` allowlisting.
 pub fn normalize_search_allowlist_url(raw: &str) -> Option<String> {
     let mut url = reqwest::Url::parse(raw.trim()).ok()?;
@@ -223,150 +151,242 @@ pub fn normalize_search_allowlist_url(raw: &str) -> Option<String> {
     Some(url.to_string())
 }
 
-/// Records a `builtin.web_search` result URL into the active run's exact-URL allowlist.
-pub fn record_run_search_url(raw: &str) {
-    let Some(norm) = normalize_search_allowlist_url(raw) else {
-        return;
-    };
-    let _ = ACTIVE_RUN_STATE.try_with(|state| {
-        if let Some(urls) = &state.allowed_search_urls
-            && let Ok(mut guard) = urls.lock()
-        {
-            guard.insert(norm);
-        }
-    });
+/// Explicit per-`Run` (or multi-call test) `Source` numbering and `builtin.web_search` URL allowlist.
+#[derive(Debug, Clone)]
+pub struct RunSourceSession {
+    scope: SourceScope,
+    root_sources: Arc<Mutex<Vec<SourceRecord>>>,
+    allowed_search_urls: Arc<Mutex<HashSet<String>>>,
 }
 
-/// Returns `true` iff `raw` matches an exact URL returned earlier by `builtin.web_search` in this run.
-pub fn is_run_search_url_allowed(raw: &str) -> bool {
-    let Some(norm) = normalize_search_allowlist_url(raw) else {
-        return false;
-    };
-    ACTIVE_RUN_STATE
-        .try_with(|state| {
-            state
-                .allowed_search_urls
-                .as_ref()
-                .and_then(|urls| urls.lock().ok())
-                .is_some_and(|guard| guard.contains(&norm))
-        })
-        .unwrap_or(false)
-}
-
-pub fn current_call_sources_handle() -> Option<Arc<Mutex<Vec<SourceRecord>>>> {
-    ACTIVE_CALL_SOURCES.try_with(Clone::clone).ok()
-}
-
-pub fn current_connection_calls_handle() -> Option<Arc<Mutex<Vec<ConnectionCallRecord>>>> {
-    ACTIVE_CONNECTION_CALLS.try_with(Clone::clone).ok()
-}
-
-pub fn is_run_state_active() -> bool {
-    ACTIVE_RUN_STATE.try_with(|_| ()).is_ok()
-}
-
-pub fn with_buffered_source_scope<F>(
-    buf: Arc<BufferedSourceRecorder>,
-    fut: F,
-) -> impl std::future::Future<Output = F::Output>
-where
-    F: std::future::Future,
-{
-    let mut state = current_run_state().unwrap_or_default();
-    state.source_scope = SourceScope::Buffered(buf);
-    ACTIVE_RUN_STATE.scope(state, Box::pin(fut))
-}
-
-pub fn emit_connection_call_with_handle(
-    handle: Option<&Arc<Mutex<Vec<ConnectionCallRecord>>>>,
-    record: ConnectionCallRecord,
-) {
-    if let Some(list) = handle {
-        if let Ok(mut guard) = list.lock() {
-            guard.push(record);
-        }
-        return;
+impl Default for RunSourceSession {
+    fn default() -> Self {
+        Self::new_root()
     }
-    let _ = ACTIVE_CONNECTION_CALLS.try_with(|list| {
-        if let Ok(mut guard) = list.lock() {
-            guard.push(record);
-        }
-    });
 }
 
-pub fn emit_source_with_state(
-    mut record: SourceRecord,
-    run_state: Option<&RunTaskState>,
-    call_sources: Option<&Arc<Mutex<Vec<SourceRecord>>>>,
-) -> String {
-    if record.retrieved_at.trim().is_empty() {
-        record.retrieved_at = jiff::Timestamp::now().to_string();
+impl RunSourceSession {
+    pub fn new_root() -> Self {
+        Self {
+            scope: SourceScope::new_root(),
+            root_sources: Arc::new(Mutex::new(Vec::new())),
+            allowed_search_urls: Arc::new(Mutex::new(HashSet::new())),
+        }
     }
-    let (id, record_root_source) = match run_state {
-        Some(state) => match &state.source_scope {
+
+    /// Forks a buffered child session sharing `root_sources` and `allowed_search_urls` for concurrent branches.
+    pub fn fork_buffered(&self) -> (Self, BufferedSourceCommit) {
+        let recorder = Arc::new(BufferedSourceRecorder::new());
+        let child = Self {
+            scope: SourceScope::Buffered(recorder.clone()),
+            root_sources: self.root_sources.clone(),
+            allowed_search_urls: self.allowed_search_urls.clone(),
+        };
+        let commit = BufferedSourceCommit {
+            parent: self.clone(),
+            recorder,
+        };
+        (child, commit)
+    }
+
+    fn assign_and_record(&self, mut record: SourceRecord) -> SourceRecord {
+        if record.retrieved_at.trim().is_empty() {
+            record.retrieved_at = jiff::Timestamp::now().to_string();
+        }
+        let (id, is_direct) = match &self.scope {
             SourceScope::Direct(counter) => (
                 format!("S{}", counter.fetch_add(1, Ordering::SeqCst)),
                 true,
             ),
             SourceScope::Buffered(buf) => (buf.record_placeholder(&mut record), false),
-        },
-        None => {
-            let fallback_seq = call_sources
-                .and_then(|list| list.lock().map(|g| g.len() + 1).ok())
-                .unwrap_or(1);
-            (format!("S{fallback_seq}"), false)
-        }
-    };
-    record.id = id.clone();
-    if record_root_source
-        && let Some(state) = run_state
-        && let Some(root_list) = &state.run_sources
-        && let Ok(mut guard) = root_list.lock()
-    {
-        guard.push(record.clone());
-    }
-    if let Some(list) = call_sources
-        && let Ok(mut guard) = list.lock()
-    {
-        guard.push(record);
-    }
-    id
-}
-
-pub fn emit_source(record: SourceRecord) -> String {
-    let state = current_run_state();
-    let sources = current_call_sources_handle();
-    emit_source_with_state(record, state.as_ref(), sources.as_ref())
-}
-
-pub fn commit_buffered_sources(buf: &BufferedSourceRecorder) -> Vec<(String, String)> {
-    let entries = buf.take_entries();
-    if entries.is_empty() {
-        return Vec::new();
-    }
-    let mut replacements = Vec::with_capacity(entries.len());
-    for (placeholder, mut rec) in entries {
-        let new_id = match ACTIVE_RUN_STATE.try_with(|state| match &state.source_scope {
-            SourceScope::Direct(counter) => {
-                let assigned = format!("S{}", counter.fetch_add(1, Ordering::SeqCst));
-                rec.id = assigned.clone();
-                if let Some(root_list) = &state.run_sources
-                    && let Ok(mut guard) = root_list.lock()
-                {
-                    guard.push(rec.clone());
-                }
-                assigned
-            }
-            SourceScope::Buffered(parent) => parent.record_placeholder(&mut rec),
-        }) {
-            Ok(id) => id,
-            Err(_) => {
-                format!("S{}", replacements.len() + 1)
-            }
         };
-        replacements.push((placeholder, new_id));
+        record.id = id;
+        if is_direct
+            && let Ok(mut guard) = self.root_sources.lock()
+        {
+            guard.push(record.clone());
+        }
+        record
     }
-    replacements
+
+    pub fn emit_run_source(&self, record: SourceRecord) -> String {
+        self.assign_and_record(record).id
+    }
+
+    /// Re-registers `SourceRecord`s replayed from `Run Journal` so downstream calls & citations match IDs.
+    pub fn replay_recorded_sources(&self, sources: &[SourceRecord]) {
+        if sources.is_empty() {
+            return;
+        }
+        match &self.scope {
+            SourceScope::Direct(counter) => {
+                for src in sources {
+                    if let Some(n) = src
+                        .id
+                        .strip_prefix('S')
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        counter.fetch_max(n.saturating_add(1), Ordering::SeqCst);
+                    } else {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if let Ok(mut guard) = self.root_sources.lock() {
+                        guard.push(src.clone());
+                    }
+                }
+            }
+            SourceScope::Buffered(buf) => {
+                for src in sources {
+                    buf.record_replayed(src.clone());
+                }
+            }
+        }
+    }
+
+    pub fn record_search_url(&self, raw: &str) {
+        let Some(norm) = normalize_search_allowlist_url(raw) else {
+            return;
+        };
+        if let Ok(mut guard) = self.allowed_search_urls.lock() {
+            guard.insert(norm);
+        }
+    }
+
+    pub fn is_search_url_allowed(&self, raw: &str) -> bool {
+        let Some(norm) = normalize_search_allowlist_url(raw) else {
+            return false;
+        };
+        self.allowed_search_urls
+            .lock()
+            .is_ok_and(|guard| guard.contains(&norm))
+    }
+
+    pub fn recorded_sources(&self) -> Vec<SourceRecord> {
+        self.root_sources
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Guard committing buffered branch `SourceRecord`s into their parent `RunSourceSession` in deterministic order.
+pub struct BufferedSourceCommit {
+    parent: RunSourceSession,
+    recorder: Arc<BufferedSourceRecorder>,
+}
+
+impl BufferedSourceCommit {
+    pub fn commit(self) -> Vec<(String, String)> {
+        let entries = self.recorder.take_entries();
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let mut replacements = Vec::with_capacity(entries.len());
+        for (placeholder, mut rec) in entries {
+            let new_id = match &self.parent.scope {
+                SourceScope::Direct(counter) => {
+                    let assigned = format!("S{}", counter.fetch_add(1, Ordering::SeqCst));
+                    rec.id = assigned.clone();
+                    if let Ok(mut guard) = self.parent.root_sources.lock() {
+                        guard.push(rec.clone());
+                    }
+                    assigned
+                }
+                SourceScope::Buffered(parent_buf) => parent_buf.record_placeholder(&mut rec),
+            };
+            replacements.push((placeholder, new_id));
+        }
+        replacements
+    }
+}
+
+/// Per-tool-call collector owning local `sources` and `connection_calls` and optionally bridging
+/// into a shared `RunSourceSession`.
+#[derive(Debug, Default)]
+pub struct ToolCallCollector {
+    source_session: Option<RunSourceSession>,
+    local_next_seq: AtomicUsize,
+    call_sources: Mutex<Vec<SourceRecord>>,
+    connection_calls: Mutex<Vec<ConnectionCallRecord>>,
+}
+
+impl ToolCallCollector {
+    pub fn new(source_session: Option<RunSourceSession>) -> Self {
+        Self {
+            source_session,
+            local_next_seq: AtomicUsize::new(1),
+            call_sources: Mutex::new(Vec::new()),
+            connection_calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn standalone() -> Self {
+        Self::new(None)
+    }
+
+    pub fn emit_source(&self, mut record: SourceRecord) -> String {
+        if record.retrieved_at.trim().is_empty() {
+            record.retrieved_at = jiff::Timestamp::now().to_string();
+        }
+        let assigned = if let Some(session) = &self.source_session {
+            session.assign_and_record(record)
+        } else {
+            let seq = self.local_next_seq.fetch_add(1, Ordering::SeqCst);
+            record.id = format!("S{seq}");
+            record
+        };
+        let id = assigned.id.clone();
+        if let Ok(mut guard) = self.call_sources.lock() {
+            guard.push(assigned);
+        }
+        id
+    }
+
+    pub fn record_connection_call(&self, call: ConnectionCallRecord) {
+        if let Ok(mut guard) = self.connection_calls.lock() {
+            guard.push(call);
+        }
+    }
+
+    pub fn record_search_url(&self, raw: &str) {
+        if let Some(session) = &self.source_session {
+            session.record_search_url(raw);
+        }
+    }
+
+    pub fn is_search_url_allowed(&self, raw: &str) -> bool {
+        self.source_session
+            .as_ref()
+            .is_some_and(|session| session.is_search_url_allowed(raw))
+    }
+
+    pub fn sources_snapshot(&self) -> Vec<SourceRecord> {
+        self.call_sources
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn connection_calls_snapshot(&self) -> Vec<ConnectionCallRecord> {
+        self.connection_calls
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn take_parts(&self) -> (Vec<SourceRecord>, Vec<ConnectionCallRecord>) {
+        let sources = self
+            .call_sources
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let calls = self
+            .connection_calls
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        (sources, calls)
+    }
 }
 
 pub fn rewrite_source_ids_in_str(text: &str, replacements: &[(String, String)]) -> String {

@@ -10,6 +10,7 @@ mod html_to_md;
 pub mod http;
 pub mod mcp;
 pub mod mcp_demo;
+pub mod ports;
 pub mod ts;
 pub mod ts_conn;
 pub(crate) mod ts_conn_knowledge;
@@ -31,11 +32,12 @@ pub mod ts_types;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::connections::{
     load_connections_yaml, ConnectionAccess, ConnectionKind, ConnectionsYamlFile,
@@ -47,29 +49,32 @@ use crate::config::tools::{A2aPeerConfig, ToolConfig, ToolsYamlFile, TsRuntime};
 use crate::config::workspace::{load_workspace_config, WorkspaceConfig};
 
 use self::a2a::{A2aPeerPool, A2aPeerStatus, A2aRegisteredToolKind};
-use self::bash::{
-    execute_bash_tool_with_stream, validate_tool_args, SubprocessStreamSink, ToolExecOutcome,
-};
+use self::bash::{execute_bash_tool_with_stream, validate_tool_args, ToolExecOutcome};
 use self::builtins::{execute_builtin_tool_with_context, BuiltinExecContext};
 use self::catalog::{build_registered_map, RegisteredTool, ToolHandler};
 use self::connections::{
-    current_a2a_task_id, current_run_state, current_step_exec_meta, current_step_timeout_ms,
     test_connection_with_models, ConnectionCallRecord, ConnectionToolOp, SourceRecord,
-    ACTIVE_CALL_SOURCES, ACTIVE_CONNECTION_CALLS,
+    ToolCallCollector,
 };
 use self::http::execute_http_tool;
 use self::mcp::{McpPool, McpServerState, McpServerStatus};
-use self::ts::{execute_ts_tool_with_context, TsExecContext};
-use crate::engine::runner::{current_eval_sandbox, current_test_sandbox};
-use crate::evolution::tools::{
-    execute_evolution_tool, is_candidate_primitive, BUILTIN_APPROVAL_NAME, BUILTIN_EVOLVE_NAME,
-    FORBIDDEN_BUILTIN_APPROVAL_ERR, FORBIDDEN_BUILTIN_EVOLVE_ERR, FORBIDDEN_CANDIDATE_PRIMITIVE_ERR,
+use self::ports::{
+    evolution_tool_outside_run_error, is_candidate_primitive,
+    step_references_candidate_primitives, workflow_references_candidate_primitives,
+    BUILTIN_APPROVAL_NAME, BUILTIN_EVOLVE_NAME, FORBIDDEN_BUILTIN_APPROVAL_ERR,
+    FORBIDDEN_BUILTIN_EVOLVE_ERR, FORBIDDEN_CANDIDATE_PRIMITIVE_ERR,
 };
+use self::ts::{execute_ts_tool_with_context, TsExecContext};
 use crate::store::starter::default_marklet_home;
 use crate::store::turso::TursoStore;
 
 pub use self::catalog::register_connection_secrets;
+pub use self::connections::{BufferedSourceCommit, RunSourceSession};
 pub use self::mcp::McpRefreshOutcome;
+pub use self::ports::{
+    DiscoveryPolicy, EvolutionToolKind, EvolutionToolPort, ToolCallContext, ToolConversationMeta,
+    ToolRunMeta, ToolRunOrigin, ToolSandboxPort, ToolStreamSink,
+};
 pub use self::ts_sandbox::{evict_all_sandbox_runtimes, evict_idle_sandbox_runtimes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -126,10 +131,76 @@ pub struct ToolDetailedResult {
     pub sql_trace: Option<connections::sql_adhoc::SqlCallTraceMeta>,
 }
 
+/// Atomic builder for constructing a fully initialized `ToolRegistry`.
+pub struct ToolRegistryBuilder {
+    workspace_dir: PathBuf,
+    workspace_id: Option<String>,
+    marklet_home: Option<PathBuf>,
+    store: Option<Arc<TursoStore>>,
+    models: BTreeMap<String, ModelConfig>,
+}
+
+impl ToolRegistryBuilder {
+    pub fn marklet_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.marklet_home = Some(home.into());
+        self
+    }
+
+    pub fn workspace_id(mut self, id: impl Into<String>) -> Self {
+        let trimmed = id.into();
+        if !trimmed.trim().is_empty() {
+            self.workspace_id = Some(trimmed);
+        }
+        self
+    }
+
+    /// Atomically binds `workspace_id` and persistent `TursoStore` together.
+    pub fn store(mut self, workspace_id: impl Into<String>, store: Arc<TursoStore>) -> Self {
+        let id = workspace_id.into();
+        if !id.trim().is_empty() {
+            self.workspace_id = Some(id);
+        }
+        self.store = Some(store);
+        self
+    }
+
+    pub fn models(mut self, models: BTreeMap<String, ModelConfig>) -> Self {
+        self.models = models;
+        self
+    }
+
+    pub fn build(self) -> ToolRegistry {
+        crate::ensure_tls_provider();
+        let workspace_id = self
+            .workspace_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| ToolRegistry::deterministic_workspace_id(&self.workspace_dir));
+        let marklet_home = self.marklet_home.unwrap_or_else(default_marklet_home);
+        let initial_tools = build_registered_map(&[], &[], Vec::new(), Vec::new());
+        ToolRegistry {
+            workspace_dir: self.workspace_dir,
+            workspace_id,
+            marklet_home: marklet_home.clone(),
+            store: self.store,
+            models: RwLock::new(self.models),
+            local_tools: RwLock::new(Vec::new()),
+            tools: RwLock::new(initial_tools),
+            connections: RwLock::new(ConnectionsYamlFile::default()),
+            workspace_config: RwLock::new(WorkspaceConfig::default()),
+            sandbox_allowed_hosts: RwLock::new(Vec::new()),
+            mcp_pool: Arc::new(McpPool::new()),
+            a2a_pool: Arc::new(A2aPeerPool::new(marklet_home)),
+            http_client: ts_http::shared_http_client(),
+            rebuild_lock: AsyncMutex::new(()),
+        }
+    }
+}
+
 pub struct ToolRegistry {
-    workspace_dir: RwLock<PathBuf>,
-    workspace_id: RwLock<String>,
-    marklet_home: RwLock<Option<PathBuf>>,
+    workspace_dir: PathBuf,
+    workspace_id: String,
+    marklet_home: PathBuf,
+    store: Option<Arc<TursoStore>>,
     models: RwLock<BTreeMap<String, ModelConfig>>,
     local_tools: RwLock<Vec<ToolConfig>>,
     tools: RwLock<BTreeMap<String, RegisteredTool>>,
@@ -139,51 +210,44 @@ pub struct ToolRegistry {
     mcp_pool: Arc<McpPool>,
     a2a_pool: Arc<A2aPeerPool>,
     http_client: reqwest::Client,
-    store: RwLock<Option<Arc<TursoStore>>>,
     rebuild_lock: AsyncMutex<()>,
 }
 
 impl ToolRegistry {
-    pub fn new(workspace_dir: PathBuf) -> Self {
-        crate::ensure_tls_provider();
-        Self {
-            workspace_dir: RwLock::new(workspace_dir),
-            workspace_id: RwLock::new(String::new()),
-            marklet_home: RwLock::new(None),
-            models: RwLock::new(BTreeMap::new()),
-            local_tools: RwLock::new(Vec::new()),
-            tools: RwLock::new(BTreeMap::new()),
-            connections: RwLock::new(ConnectionsYamlFile::default()),
-            workspace_config: RwLock::new(WorkspaceConfig::default()),
-            sandbox_allowed_hosts: RwLock::new(Vec::new()),
-            mcp_pool: Arc::new(McpPool::new()),
-            a2a_pool: Arc::new(A2aPeerPool::new(default_marklet_home())),
-            http_client: ts_http::shared_http_client(),
-            store: RwLock::new(None),
-            rebuild_lock: AsyncMutex::new(()),
+    /// Zero-ceremony atomic constructor for standalone callers and tests (`store: None`).
+    pub fn standalone(workspace_dir: impl Into<PathBuf>) -> Self {
+        Self::builder(workspace_dir).build()
+    }
+
+    /// Builder for daemon runtimes, CLI hosts, and store-backed tests.
+    pub fn builder(workspace_dir: impl Into<PathBuf>) -> ToolRegistryBuilder {
+        ToolRegistryBuilder {
+            workspace_dir: workspace_dir.into(),
+            workspace_id: None,
+            marklet_home: None,
+            store: None,
+            models: BTreeMap::new(),
         }
     }
 
-    pub async fn attach_store(&self, workspace_id: String, store: Arc<TursoStore>) {
-        *self.workspace_id.write().await = workspace_id;
-        *self.store.write().await = Some(store);
+    pub fn workspace_dir(&self) -> &Path {
+        &self.workspace_dir
     }
 
-    pub async fn attach_marklet_home(&self, marklet_home: PathBuf) {
-        *self.marklet_home.write().await = Some(marklet_home.clone());
-        self.a2a_pool.client().set_marklet_home(marklet_home).await;
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
     }
 
-    pub async fn attach_models(&self, models: BTreeMap<String, ModelConfig>) {
+    pub fn marklet_home(&self) -> &Path {
+        &self.marklet_home
+    }
+
+    pub fn store(&self) -> Option<&Arc<TursoStore>> {
+        self.store.as_ref()
+    }
+
+    pub async fn set_models(&self, models: BTreeMap<String, ModelConfig>) {
         *self.models.write().await = models;
-    }
-
-    async fn effective_marklet_home(&self) -> PathBuf {
-        self.marklet_home
-            .read()
-            .await
-            .clone()
-            .unwrap_or_else(default_marklet_home)
     }
 
     pub fn deterministic_workspace_id(ws: &Path) -> String {
@@ -196,21 +260,12 @@ impl ToolRegistry {
         )
     }
 
-    async fn effective_workspace_id(&self, ws: &Path) -> String {
-        let existing = self.workspace_id.read().await.clone();
-        if !existing.trim().is_empty() {
-            return existing;
-        }
-        Self::deterministic_workspace_id(ws)
-    }
-
     async fn effective_models(&self, ws: &Path) -> BTreeMap<String, ModelConfig> {
         let cached = self.models.read().await.clone();
         if !cached.is_empty() {
             return cached;
         }
-        let home = self.effective_marklet_home().await;
-        load_models_for_workspace(&home, Some(ws)).unwrap_or_default()
+        load_models_for_workspace(&self.marklet_home, Some(ws)).unwrap_or_default()
     }
 
     pub fn mcp_pool(&self) -> Arc<McpPool> {
@@ -233,10 +288,6 @@ impl ToolRegistry {
     pub async fn load_local_and_seed_mcp(&self, workspace_dir: &Path, tools_file: &ToolsYamlFile) {
         let connections = load_connections_yaml(workspace_dir).unwrap_or_default();
         let ws_cfg = load_workspace_config(workspace_dir).unwrap_or_default();
-        {
-            let mut ws = self.workspace_dir.write().await;
-            *ws = workspace_dir.to_path_buf();
-        }
         self.mcp_pool
             .seed_connecting_servers(tools_file.mcp_servers.clone(), workspace_dir)
             .await;
@@ -285,10 +336,6 @@ impl ToolRegistry {
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
     ) {
-        {
-            let mut ws = self.workspace_dir.write().await;
-            *ws = workspace_dir.to_path_buf();
-        }
         register_connection_secrets(&connections.connections, resolver, redactor);
         self.mcp_pool
             .reload_servers(tools_file.mcp_servers.clone(), workspace_dir, resolver, redactor)
@@ -297,8 +344,7 @@ impl ToolRegistry {
             .sync_with_configs(&tools_file.a2a_peers, resolver, redactor)
             .await;
 
-        let marklet_home = self.effective_marklet_home().await;
-        if let Ok(loaded_models) = load_models_for_workspace(&marklet_home, Some(workspace_dir)) {
+        if let Ok(loaded_models) = load_models_for_workspace(&self.marklet_home, Some(workspace_dir)) {
             *self.models.write().await = loaded_models;
         }
         let _guard = self.rebuild_lock.lock().await;
@@ -326,10 +372,6 @@ impl ToolRegistry {
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
     ) {
-        {
-            let mut ws = self.workspace_dir.write().await;
-            *ws = workspace_dir.to_path_buf();
-        }
         register_connection_secrets(&connections.connections, resolver, redactor);
         {
             // Publish updated local tools & connections before awaiting slow MCP handshakes so
@@ -425,9 +467,7 @@ impl ToolRegistry {
         step: &crate::config::workflow::StepDefinition,
         is_builtin_workflow: bool,
     ) -> Result<(), String> {
-        if !is_builtin_workflow
-            && crate::evolution::tools::step_references_candidate_primitives(step)
-        {
+        if !is_builtin_workflow && step_references_candidate_primitives(step) {
             return Err(FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string());
         }
         Ok(())
@@ -437,7 +477,7 @@ impl ToolRegistry {
         &self,
         wf: &crate::config::workflow::ParsedWorkflow,
     ) -> Result<(), String> {
-        if !wf.is_builtin && crate::evolution::tools::workflow_references_candidate_primitives(wf) {
+        if !wf.is_builtin && workflow_references_candidate_primitives(wf) {
             return Err(FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string());
         }
         Ok(())
@@ -636,13 +676,14 @@ impl ToolRegistry {
     async fn ensure_mcp_tool_registered(
         &self,
         name: &str,
+        discovery: DiscoveryPolicy,
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
     ) -> Option<RegisteredTool> {
         if let Some(existing) = self.tools.read().await.get(name).cloned() {
             return Some(existing);
         }
-        if current_test_sandbox().is_some() {
+        if discovery == DiscoveryPolicy::CachedOnly {
             return None;
         }
         let (prefix, _) = name.split_once('.')?;
@@ -678,7 +719,7 @@ impl ToolRegistry {
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
     ) -> Option<UnifiedToolInfo> {
-        self.ensure_mcp_tool_registered(name, resolver, redactor)
+        self.ensure_mcp_tool_registered(name, DiscoveryPolicy::LazyConnect, resolver, redactor)
             .await
             .filter(|t| t.visibility != ToolVisibility::BuiltinWorkflowOnly)
             .map(|t| t.info)
@@ -688,12 +729,13 @@ impl ToolRegistry {
         &self,
         name: &str,
         is_builtin_workflow: bool,
+        discovery: DiscoveryPolicy,
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
     ) -> Result<Option<UnifiedToolInfo>, String> {
         self.check_tool_visibility_for_workflow(name, is_builtin_workflow)?;
         let info = self
-            .ensure_mcp_tool_registered(name.trim(), resolver, redactor)
+            .ensure_mcp_tool_registered(name.trim(), discovery, resolver, redactor)
             .await
             .map(|t| t.info);
         if info.is_none() && is_builtin_workflow && is_candidate_primitive(name) {
@@ -708,10 +750,11 @@ impl ToolRegistry {
     pub async fn ensure_mcp_servers_for_patterns(
         &self,
         patterns: &[String],
+        discovery: DiscoveryPolicy,
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
     ) {
-        if patterns.is_empty() || current_test_sandbox().is_some() {
+        if patterns.is_empty() || discovery == DiscoveryPolicy::CachedOnly {
             return;
         }
         let servers = self.mcp_pool.server_names().await;
@@ -800,93 +843,6 @@ impl ToolRegistry {
         self.a2a_pool.statuses().await
     }
 
-    pub async fn recover_a2a_tool_call(
-        &self,
-        name: &str,
-        task_id: &str,
-        args: &Value,
-        resolver: &SecretResolver,
-        redactor: &SecretRedactor,
-        cancel_token: Option<tokio_util::sync::CancellationToken>,
-        allowed_secret_keys: Option<&BTreeSet<String>>,
-    ) -> Result<ToolDetailedResult, String> {
-        let t0 = std::time::Instant::now();
-        let reg = self.tools.read().await.get(name).cloned();
-        let (peer_name, kind, params_schema) = match reg {
-            Some(tool) => match tool.handler {
-                ToolHandler::A2a {
-                    peer_name,
-                    kind,
-                    parameters,
-                } => (peer_name, kind, Some(parameters)),
-                _ => return Err(format!("Tool `{name}` is not an A2A tool")),
-            },
-            None => {
-                let Some((peer_name, kind)) =
-                    self.a2a_pool.infer_peer_and_kind_from_tool_name(name).await
-                else {
-                    return Err(format!("A2A tool `{name}` is not configured"));
-                };
-                (peer_name, kind, None)
-            }
-        };
-
-        let resolved_args = if let Some(ref schema) = params_schema {
-            match resolve_secret_marked_args(schema, args, resolver, redactor, allowed_secret_keys) {
-                Ok(v) => v,
-                Err(msg) => {
-                    return Ok(ToolDetailedResult {
-                        outcome: ToolExecOutcome::ValidationError(msg),
-                        sources: Vec::new(),
-                        logs: Vec::new(),
-                        connection_calls: Vec::new(),
-                        duration_ms: 0,
-                        sql_trace: None,
-                    });
-                }
-            }
-        } else {
-            args.clone()
-        };
-
-        let cancel = cancel_token.unwrap_or_else(tokio_util::sync::CancellationToken::new);
-        let step_timeout = current_step_timeout_ms();
-        match self
-            .a2a_pool
-            .execute_tool(
-                &peer_name,
-                &kind,
-                name,
-                &resolved_args,
-                resolver,
-                redactor,
-                cancel,
-                Some(task_id),
-                step_timeout,
-                true,
-            )
-            .await
-        {
-            Ok((outcome, _transport)) => Ok(ToolDetailedResult {
-                outcome,
-                sources: Vec::new(),
-                logs: Vec::new(),
-                connection_calls: Vec::new(),
-                duration_ms: t0.elapsed().as_millis() as u64,
-                sql_trace: None,
-            }),
-            Err(err) if err.starts_with("interrupted_side_effect_unknown:") => Err(err),
-            Err(err) => Ok(ToolDetailedResult {
-                outcome: ToolExecOutcome::Error(err),
-                sources: Vec::new(),
-                logs: Vec::new(),
-                connection_calls: Vec::new(),
-                duration_ms: t0.elapsed().as_millis() as u64,
-                sql_trace: None,
-            }),
-        }
-    }
-
     pub fn mcp_list_changed_notify(&self) -> Arc<tokio::sync::Notify> {
         self.mcp_pool.list_changed_notify()
     }
@@ -951,6 +907,7 @@ impl ToolRegistry {
         Ok(status)
     }
 
+    /// Tests a single named connection using the workspace's immutable directory and configured models.
     pub async fn test_connection_by_name(
         &self,
         name: &str,
@@ -962,10 +919,9 @@ impl ToolRegistry {
             guard.connections.iter().find(|c| c.name == name).cloned()
         }
         .ok_or_else(|| format!("unknown_connection: connection '{name}' does not exist"))?;
-        let ws = self.workspace_dir.read().await.clone();
-        let models = self.effective_models(&ws).await;
-        test_connection_with_models(&ws, &self.http_client, &conn, &models, resolver, redactor)
-            .await
+        let ws = &self.workspace_dir;
+        let models = self.effective_models(ws).await;
+        test_connection_with_models(ws, &self.http_client, &conn, &models, resolver, redactor).await
     }
 
     pub async fn introspect_connection_by_name(
@@ -979,9 +935,32 @@ impl ToolRegistry {
             guard.connections.iter().find(|c| c.name == name).cloned()
         }
         .ok_or_else(|| format!("unknown_connection: connection '{name}' does not exist"))?;
-        let ws = self.workspace_dir.read().await.clone();
-        connections::sql_adhoc::introspect_live_sql_schema(&conn, None, &ws, resolver, redactor)
-            .await
+        connections::sql_adhoc::introspect_live_sql_schema(
+            &conn,
+            None,
+            &self.workspace_dir,
+            resolver,
+            redactor,
+        )
+        .await
+    }
+
+    /// Creates a scoped invocation builder for executing a tool (standalone by default).
+    pub fn call<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a Value,
+        resolver: &'a SecretResolver,
+        redactor: &'a SecretRedactor,
+    ) -> ToolCall<'a> {
+        ToolCall {
+            registry: self,
+            name,
+            args,
+            resolver,
+            redactor,
+            ctx: ToolCallContext::standalone(),
+        }
     }
 
     pub async fn execute(
@@ -991,9 +970,7 @@ impl ToolRegistry {
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
     ) -> ToolExecOutcome {
-        self.execute_with_sources(name, args, resolver, redactor)
-            .await
-            .0
+        self.call(name, args, resolver, redactor).outcome().await
     }
 
     pub async fn execute_with_sources(
@@ -1003,111 +980,33 @@ impl ToolRegistry {
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
     ) -> (ToolExecOutcome, Vec<SourceRecord>) {
-        let detailed = self
-            .execute_tool_detailed(name, args, resolver, redactor, None)
-            .await;
-        (detailed.outcome, detailed.sources)
-    }
-
-    pub async fn execute_tool_detailed(
-        &self,
-        name: &str,
-        args: &Value,
-        resolver: &SecretResolver,
-        redactor: &SecretRedactor,
-        cancel_token: Option<tokio_util::sync::CancellationToken>,
-    ) -> ToolDetailedResult {
-        self.execute_tool_detailed_with_secret_scope(
-            name,
-            args,
-            resolver,
-            redactor,
-            cancel_token,
-            None,
-        )
-        .await
-    }
-
-    pub async fn execute_tool_detailed_with_secret_scope(
-        &self,
-        name: &str,
-        args: &Value,
-        resolver: &SecretResolver,
-        redactor: &SecretRedactor,
-        cancel_token: Option<tokio_util::sync::CancellationToken>,
-        allowed_secret_keys: Option<&BTreeSet<String>>,
-    ) -> ToolDetailedResult {
-        self.execute_tool_detailed_with_secret_scope_boxed(
-            name,
-            false,
-            args,
-            resolver,
-            redactor,
-            cancel_token,
-            allowed_secret_keys,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn execute_tool_detailed_for_workflow(
-        &self,
-        name: &str,
-        is_builtin_workflow: bool,
-        args: &Value,
-        resolver: &SecretResolver,
-        redactor: &SecretRedactor,
-        cancel_token: Option<tokio_util::sync::CancellationToken>,
-        allowed_secret_keys: Option<&BTreeSet<String>>,
-    ) -> ToolDetailedResult {
-        self.execute_tool_detailed_with_secret_scope_boxed(
-            name,
-            is_builtin_workflow,
-            args,
-            resolver,
-            redactor,
-            cancel_token,
-            allowed_secret_keys,
-        )
-        .await
+        self.call(name, args, resolver, redactor)
+            .with_sources()
+            .await
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn execute_tool_detailed_with_secret_scope_boxed<'a>(
+    fn execute_call_boxed<'a>(
         &'a self,
         name: &'a str,
-        is_builtin_workflow: bool,
         args: &'a Value,
         resolver: &'a SecretResolver,
         redactor: &'a SecretRedactor,
-        cancel_token: Option<tokio_util::sync::CancellationToken>,
-        allowed_secret_keys: Option<&'a BTreeSet<String>>,
+        ctx: ToolCallContext<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolDetailedResult> + Send + 'a>> {
-        Box::pin(self.execute_tool_detailed_with_secret_scope_inner(
-            name,
-            is_builtin_workflow,
-            args,
-            resolver,
-            redactor,
-            cancel_token,
-            allowed_secret_keys,
-        ))
+        Box::pin(self.execute_call_inner(name, args, resolver, redactor, ctx))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_tool_detailed_with_secret_scope_inner(
+    async fn execute_call_inner(
         &self,
         name: &str,
-        is_builtin_workflow: bool,
         args: &Value,
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
-        cancel_token: Option<tokio_util::sync::CancellationToken>,
-        allowed_secret_keys: Option<&BTreeSet<String>>,
+        ctx: ToolCallContext<'_>,
     ) -> ToolDetailedResult {
         let t0 = std::time::Instant::now();
-        if let Err(err) = self.check_tool_visibility_for_workflow(name, is_builtin_workflow) {
+        if let Err(err) = self.check_tool_visibility_for_workflow(name, ctx.is_builtin_workflow) {
             return ToolDetailedResult {
                 outcome: ToolExecOutcome::ValidationError(err),
                 sources: Vec::new(),
@@ -1117,11 +1016,16 @@ impl ToolRegistry {
                 sql_trace: None,
             };
         }
+        let discovery = if ctx.sandbox.as_ref().is_some_and(|s| s.is_test_case()) {
+            DiscoveryPolicy::CachedOnly
+        } else {
+            DiscoveryPolicy::LazyConnect
+        };
         let registered = self
-            .ensure_mcp_tool_registered(name.trim(), resolver, redactor)
+            .ensure_mcp_tool_registered(name.trim(), discovery, resolver, redactor)
             .await;
         let Some(tool) = registered else {
-            let msg = if is_builtin_workflow && is_candidate_primitive(name) {
+            let msg = if ctx.is_builtin_workflow && is_candidate_primitive(name) {
                 format!(
                     "unknown_candidate_primitive: unknown candidate primitive `{}`",
                     name.trim()
@@ -1130,7 +1034,7 @@ impl ToolRegistry {
                 format!("tool `{name}` is not registered")
             };
             return ToolDetailedResult {
-                outcome: if is_builtin_workflow && is_candidate_primitive(name) {
+                outcome: if ctx.is_builtin_workflow && is_candidate_primitive(name) {
                     ToolExecOutcome::ValidationError(msg)
                 } else {
                     ToolExecOutcome::Error(msg)
@@ -1147,7 +1051,7 @@ impl ToolRegistry {
             args,
             resolver,
             redactor,
-            allowed_secret_keys,
+            ctx.allowed_secret_keys,
         ) {
             Ok(v) => v,
             Err(msg) => {
@@ -1168,279 +1072,270 @@ impl ToolRegistry {
         };
         let args = &resolved_args;
         if let ToolHandler::Evolution(kind) = tool.handler {
-            return execute_evolution_tool(kind, args).await;
+            return match ctx.evolution {
+                Some(port) => port.execute_evolution_tool(kind, args).await,
+                None => evolution_tool_outside_run_error(kind, t0.elapsed().as_millis() as u64),
+            };
         }
-        let ws = self.workspace_dir.read().await.clone();
-        let call_sources = Arc::new(Mutex::new(Vec::new()));
-        let call_conns = Arc::new(Mutex::new(Vec::new()));
-        let ts_logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let sql_trace_ref: Arc<Mutex<Option<connections::sql_adhoc::SqlCallTraceMeta>>> =
-            Arc::new(Mutex::new(None));
-        let sql_trace_capture = sql_trace_ref.clone();
-        let ts_logs_ref = ts_logs.clone();
-        let sources_ref = call_sources.clone();
-        let conns_ref = call_conns.clone();
 
-        let step_meta = current_step_exec_meta();
-        let outcome = ACTIVE_CALL_SOURCES
-            .scope(
-                sources_ref.clone(),
-                ACTIVE_CONNECTION_CALLS.scope(conns_ref.clone(), async move {
-                    match tool.handler {
-                        ToolHandler::Bash(cfg) => {
-                            let stream_sink = SubprocessStreamSink::from_step_meta(step_meta.as_ref());
-                            let effective_cancel = cancel_token
-                                .or_else(|| step_meta.as_ref().and_then(|m| m.cancel_token.clone()));
-                            execute_bash_tool_with_stream(
-                                &cfg,
-                                args,
-                                &ws,
-                                resolver,
-                                redactor,
-                                stream_sink,
-                                effective_cancel,
-                            )
-                            .await
-                        }
-                        ToolHandler::Http(cfg) => {
-                            if let Some(conn_name) = cfg.connection.as_deref() {
-                                let conn = {
-                                    let guard = self.connections.read().await;
-                                    guard
-                                        .connections
-                                        .iter()
-                                        .find(|c| c.name == conn_name)
-                                        .cloned()
-                                };
-                                connections::http::execute_connection_http_tool(
-                                    &self.http_client,
-                                    &cfg,
-                                    conn.as_ref(),
-                                    args,
-                                    resolver,
-                                    redactor,
-                                )
-                                .await
-                            } else {
-                                execute_http_tool(&self.http_client, &cfg, args, resolver, redactor)
-                                    .await
-                            }
-                        }
-                        ToolHandler::Sql(cfg) => {
-                            let conn_name = cfg.connection.as_deref().unwrap_or("");
-                            let conn = {
-                                let guard = self.connections.read().await;
-                                guard
-                                    .connections
-                                    .iter()
-                                    .find(|c| c.name == conn_name)
-                                    .cloned()
-                            };
-                            let (out, meta) = connections::sql::execute_sql_tool_detailed(
-                                &cfg,
-                                conn.as_ref(),
-                                args,
-                                &ws,
-                                resolver,
-                                redactor,
-                            )
-                            .await;
-                            if let Ok(mut g) = sql_trace_capture.lock() {
-                                *g = meta;
-                            }
-                            out
-                        }
-                        ToolHandler::ConnectionDerived(derived) => match derived.op {
-                            ConnectionToolOp::HttpRequest => {
-                                connections::http::execute_derived_http_request(
-                                    &self.http_client,
-                                    &derived.connection,
-                                    &derived.parameters,
-                                    args,
-                                    resolver,
-                                    redactor,
-                                )
-                                .await
-                            }
-                            ConnectionToolOp::FilesList
-                            | ConnectionToolOp::FilesRead
-                            | ConnectionToolOp::FilesWrite
-                            | ConnectionToolOp::FilesAppend
-                            | ConnectionToolOp::FilesMove
-                            | ConnectionToolOp::FilesDelete => connections::files::execute_files_tool(
-                                derived.op,
-                                &derived.connection,
-                                &derived.parameters,
-                                args,
-                                &ws,
-                                resolver,
-                                redactor,
-                            ),
-                            ConnectionToolOp::SqlDescribe => {
-                                connections::sql_adhoc::execute_adhoc_describe(
-                                    &derived.connection,
-                                    args,
-                                    &ws,
-                                    resolver,
-                                    redactor,
-                                )
-                                .await
-                            }
-                            ConnectionToolOp::SqlQuery => {
-                                let (out, meta) = connections::sql_adhoc::execute_adhoc_query(
-                                    &derived.connection,
-                                    args,
-                                    &ws,
-                                    resolver,
-                                    redactor,
-                                )
-                                .await;
-                                if let Ok(mut g) = sql_trace_capture.lock() {
-                                    *g = meta;
-                                }
-                                out
-                            }
-                            ConnectionToolOp::KnowledgeSearch
-                            | ConnectionToolOp::KnowledgeUpsert
-                            | ConnectionToolOp::KnowledgeDelete => {
-                                let marklet_home = self.effective_marklet_home().await;
-                                let ws_id = self.effective_workspace_id(&ws).await;
-                                let models = self.effective_models(&ws).await;
-                                connections::knowledge::execute_knowledge_tool(
-                                    &derived.op,
-                                    &derived.connection,
-                                    args.clone(),
-                                    &marklet_home,
-                                    &ws_id,
-                                    &ws,
-                                    &models,
-                                    resolver,
-                                    redactor,
-                                )
-                                .await
-                            }
-                        },
-                        ToolHandler::Builtin {
-                            name: bname,
-                            parameters,
-                        } => {
-                            let ws_cfg = self.workspace_config.read().await.clone();
-                            let ws_allowed = self.sandbox_allowed_hosts.read().await.clone();
-                            let store = self.store.read().await.clone();
-                            let ws_id = self.effective_workspace_id(&ws).await;
-                            let marklet_home = self.effective_marklet_home().await;
-                            let ctx = BuiltinExecContext {
-                                ws_config: &ws_cfg,
-                                workspace_allowed_hosts: &ws_allowed,
-                                marklet_home: &marklet_home,
-                                resolver,
-                                redactor,
-                                store,
-                                fallback_workspace_id: &ws_id,
-                            };
-                            execute_builtin_tool_with_context(bname, &parameters, args, &ctx).await
-                        }
-                        ToolHandler::Evolution(_) => unreachable!("handled before scope setup"),
-                        ToolHandler::Ts(cfg) => {
-                            let ws_allowed_hosts = self.sandbox_allowed_hosts.read().await.clone();
-                            let ws_cfg = self.workspace_config.read().await.clone();
-                            let ws_id = self.effective_workspace_id(&ws).await;
-                            let marklet_home = self.effective_marklet_home().await;
-                            let models = self.effective_models(&ws).await;
-                            let store = self.store.read().await.clone();
-                            let conn_map = self
-                                .connections
-                                .read()
-                                .await
-                                .connections
-                                .iter()
-                                .map(|c| (c.name.clone(), c.clone()))
-                                .collect();
-                            let effective_cancel = cancel_token
-                                .or_else(|| step_meta.as_ref().and_then(|m| m.cancel_token.clone()));
-                            let res = execute_ts_tool_with_context(
-                                &cfg,
-                                args,
-                                &ws,
-                                resolver,
-                                redactor,
-                                &ws_allowed_hosts,
-                                None,
-                                TsExecContext {
-                                    workspace_id: ws_id,
-                                    marklet_home: Some(marklet_home),
-                                    models,
-                                    workspace_config: ws_cfg,
-                                    connections: conn_map,
-                                    store,
-                                    test_sandbox: current_test_sandbox(),
-                                    eval_sandbox: current_eval_sandbox(),
-                                    run_state: current_run_state(),
-                                    step_meta,
-                                    call_sources: Some(sources_ref),
-                                    connection_calls: Some(conns_ref),
-                                    cancel_token: effective_cancel,
-                                },
-                            )
-                            .await;
-                            if let Ok(mut g) = ts_logs_ref.lock() {
-                                *g = res.logs;
-                            }
-                            res.outcome
-                        }
-                        ToolHandler::Mcp {
-                            server_name,
-                            tool_name,
-                            parameters,
-                        } => {
-                            if let Err(err) = validate_tool_args(&parameters, args) {
-                                return ToolExecOutcome::ValidationError(err);
-                            }
-                            self.mcp_pool
-                                .call_tool(&server_name, &tool_name, args, resolver, redactor)
-                                .await
-                        }
-                        ToolHandler::A2a {
-                            peer_name,
-                            kind,
-                            parameters,
-                        } => {
-                            if let Err(err) = validate_tool_args(&parameters, args) {
-                                return ToolExecOutcome::ValidationError(err);
-                            }
-                            let cancel = cancel_token
-                                .unwrap_or_else(tokio_util::sync::CancellationToken::new);
-                            let task_id_override = current_a2a_task_id();
-                            let step_timeout = current_step_timeout_ms();
-                            match self
-                                .a2a_pool
-                                .execute_tool(
-                                    &peer_name,
-                                    &kind,
-                                    name,
-                                    args,
-                                    resolver,
-                                    redactor,
-                                    cancel,
-                                    task_id_override.as_deref(),
-                                    step_timeout,
-                                    false,
-                                )
-                                .await
-                            {
-                                Ok((outcome, _transport)) => outcome,
-                                Err(err) => ToolExecOutcome::Error(err),
-                            }
-                        }
-                    }
-                }),
-            )
-            .await;
+        let ws = &self.workspace_dir;
+        let effective_store = ctx.store_override.or_else(|| self.store.clone());
+        let effective_ws_id = ctx
+            .run_meta
+            .as_ref()
+            .map(|m| m.workspace_id.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.workspace_id)
+            .to_string();
+        let collector = Arc::new(ToolCallCollector::new(ctx.source_session));
+        let mut logs = Vec::new();
+        let mut sql_trace = None;
 
-        let sources = call_sources.lock().map(|g| g.clone()).unwrap_or_default();
-        let connection_calls = call_conns.lock().map(|g| g.clone()).unwrap_or_default();
-        let logs = ts_logs.lock().map(|g| g.clone()).unwrap_or_default();
-        let sql_trace = sql_trace_ref.lock().ok().and_then(|mut g| g.take());
+        let outcome = match tool.handler {
+            ToolHandler::Bash(cfg) => {
+                execute_bash_tool_with_stream(
+                    &cfg,
+                    args,
+                    ws,
+                    resolver,
+                    redactor,
+                    ctx.stream_sink.clone(),
+                    ctx.cancel_token.clone(),
+                )
+                .await
+            }
+            ToolHandler::Http(cfg) => {
+                if let Some(conn_name) = cfg.connection.as_deref() {
+                    let conn = {
+                        let guard = self.connections.read().await;
+                        guard
+                            .connections
+                            .iter()
+                            .find(|c| c.name == conn_name)
+                            .cloned()
+                    };
+                    connections::http::execute_connection_http_tool(
+                        &self.http_client,
+                        &cfg,
+                        conn.as_ref(),
+                        args,
+                        resolver,
+                        redactor,
+                        &collector,
+                    )
+                    .await
+                } else {
+                    execute_http_tool(&self.http_client, &cfg, args, resolver, redactor).await
+                }
+            }
+            ToolHandler::Sql(cfg) => {
+                let conn_name = cfg.connection.as_deref().unwrap_or("");
+                let conn = {
+                    let guard = self.connections.read().await;
+                    guard
+                        .connections
+                        .iter()
+                        .find(|c| c.name == conn_name)
+                        .cloned()
+                };
+                let (out, meta) = connections::sql::execute_sql_tool_detailed(
+                    &cfg,
+                    conn.as_ref(),
+                    args,
+                    ws,
+                    resolver,
+                    redactor,
+                    Some(&collector),
+                )
+                .await;
+                sql_trace = meta;
+                out
+            }
+            ToolHandler::ConnectionDerived(derived) => match derived.op {
+                ConnectionToolOp::HttpRequest => {
+                    connections::http::execute_derived_http_request(
+                        &self.http_client,
+                        &derived.connection,
+                        &derived.parameters,
+                        args,
+                        resolver,
+                        redactor,
+                        &collector,
+                    )
+                    .await
+                }
+                ConnectionToolOp::FilesList
+                | ConnectionToolOp::FilesRead
+                | ConnectionToolOp::FilesWrite
+                | ConnectionToolOp::FilesAppend
+                | ConnectionToolOp::FilesMove
+                | ConnectionToolOp::FilesDelete => connections::files::execute_files_tool(
+                    derived.op,
+                    &derived.connection,
+                    &derived.parameters,
+                    args,
+                    ws,
+                    resolver,
+                    redactor,
+                    &collector,
+                ),
+                ConnectionToolOp::SqlDescribe => connections::sql_adhoc::execute_adhoc_describe(
+                    &derived.connection,
+                    args,
+                    ws,
+                    resolver,
+                    redactor,
+                )
+                .await,
+                ConnectionToolOp::SqlQuery => {
+                    let (out, meta) = connections::sql_adhoc::execute_adhoc_query(
+                        &derived.connection,
+                        args,
+                        ws,
+                        resolver,
+                        redactor,
+                        &collector,
+                    )
+                    .await;
+                    sql_trace = meta;
+                    out
+                }
+                ConnectionToolOp::KnowledgeSearch
+                | ConnectionToolOp::KnowledgeUpsert
+                | ConnectionToolOp::KnowledgeDelete => {
+                    let models = self.effective_models(ws).await;
+                    connections::knowledge::execute_knowledge_tool(
+                        &derived.op,
+                        &derived.connection,
+                        args.clone(),
+                        &self.marklet_home,
+                        &effective_ws_id,
+                        ws,
+                        &models,
+                        resolver,
+                        redactor,
+                        &collector,
+                    )
+                    .await
+                }
+            },
+            ToolHandler::Builtin {
+                name: bname,
+                parameters,
+            } => {
+                let ws_cfg = self.workspace_config.read().await.clone();
+                let ws_allowed = self.sandbox_allowed_hosts.read().await.clone();
+                let bctx = BuiltinExecContext {
+                    ws_config: &ws_cfg,
+                    workspace_allowed_hosts: &ws_allowed,
+                    marklet_home: &self.marklet_home,
+                    resolver,
+                    redactor,
+                    store: effective_store,
+                    fallback_workspace_id: &effective_ws_id,
+                    collector: Some(&collector),
+                    run_meta: ctx.run_meta.as_ref(),
+                    sandbox: ctx.sandbox.as_deref(),
+                };
+                execute_builtin_tool_with_context(bname, &parameters, args, &bctx).await
+            }
+            ToolHandler::Evolution(_) => unreachable!("handled before dispatch"),
+            ToolHandler::Ts(cfg) => {
+                let ws_allowed_hosts = self.sandbox_allowed_hosts.read().await.clone();
+                let ws_cfg = self.workspace_config.read().await.clone();
+                let models = self.effective_models(ws).await;
+                let conn_map = self
+                    .connections
+                    .read()
+                    .await
+                    .connections
+                    .iter()
+                    .map(|c| (c.name.clone(), c.clone()))
+                    .collect();
+                let res = execute_ts_tool_with_context(
+                    &cfg,
+                    args,
+                    ws,
+                    resolver,
+                    redactor,
+                    &ws_allowed_hosts,
+                    None,
+                    TsExecContext {
+                        workspace_id: effective_ws_id,
+                        marklet_home: Some(self.marklet_home.clone()),
+                        models,
+                        workspace_config: ws_cfg,
+                        connections: conn_map,
+                        store: effective_store,
+                        sandbox: ctx.sandbox,
+                        run_meta: ctx.run_meta,
+                        collector: collector.clone(),
+                        stream_sink: ctx.stream_sink,
+                        cancel_token: ctx.cancel_token,
+                    },
+                )
+                .await;
+                logs = res.logs;
+                res.outcome
+            }
+            ToolHandler::Mcp {
+                server_name,
+                tool_name,
+                parameters,
+            } => {
+                if let Err(err) = validate_tool_args(&parameters, args) {
+                    return ToolDetailedResult {
+                        outcome: ToolExecOutcome::ValidationError(err),
+                        sources: Vec::new(),
+                        logs: Vec::new(),
+                        connection_calls: Vec::new(),
+                        duration_ms: t0.elapsed().as_millis() as u64,
+                        sql_trace: None,
+                    };
+                }
+                self.mcp_pool
+                    .call_tool(&server_name, &tool_name, args, resolver, redactor)
+                    .await
+            }
+            ToolHandler::A2a {
+                peer_name,
+                kind,
+                parameters,
+            } => {
+                if let Err(err) = validate_tool_args(&parameters, args) {
+                    return ToolDetailedResult {
+                        outcome: ToolExecOutcome::ValidationError(err),
+                        sources: Vec::new(),
+                        logs: Vec::new(),
+                        connection_calls: Vec::new(),
+                        duration_ms: t0.elapsed().as_millis() as u64,
+                        sql_trace: None,
+                    };
+                }
+                let cancel = ctx.cancel_token.unwrap_or_else(CancellationToken::new);
+                match self
+                    .a2a_pool
+                    .execute_tool(
+                        &peer_name,
+                        &kind,
+                        name,
+                        args,
+                        resolver,
+                        redactor,
+                        cancel,
+                        ctx.a2a_task_id,
+                        ctx.step_timeout_ms,
+                        false,
+                    )
+                    .await
+                {
+                    Ok((outcome, _transport)) => outcome,
+                    Err(err) => ToolExecOutcome::Error(err),
+                }
+            }
+        };
+
+        let (sources, connection_calls) = collector.take_parts();
         ToolDetailedResult {
             outcome,
             sources,
@@ -1449,6 +1344,163 @@ impl ToolRegistry {
             duration_ms: t0.elapsed().as_millis() as u64,
             sql_trace,
         }
+    }
+
+    async fn recover_a2a_inner(
+        &self,
+        name: &str,
+        task_id: &str,
+        args: &Value,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+        ctx: ToolCallContext<'_>,
+    ) -> Result<ToolDetailedResult, String> {
+        let t0 = std::time::Instant::now();
+        let reg = self.tools.read().await.get(name).cloned();
+        let (peer_name, kind, params_schema) = match reg {
+            Some(tool) => match tool.handler {
+                ToolHandler::A2a {
+                    peer_name,
+                    kind,
+                    parameters,
+                } => (peer_name, kind, Some(parameters)),
+                _ => return Err(format!("Tool `{name}` is not an A2A tool")),
+            },
+            None => {
+                let Some((peer_name, kind)) =
+                    self.a2a_pool.infer_peer_and_kind_from_tool_name(name).await
+                else {
+                    return Err(format!("A2A tool `{name}` is not configured"));
+                };
+                (peer_name, kind, None)
+            }
+        };
+
+        let resolved_args = if let Some(ref schema) = params_schema {
+            match resolve_secret_marked_args(
+                schema,
+                args,
+                resolver,
+                redactor,
+                ctx.allowed_secret_keys,
+            ) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return Ok(ToolDetailedResult {
+                        outcome: ToolExecOutcome::ValidationError(msg),
+                        sources: Vec::new(),
+                        logs: Vec::new(),
+                        connection_calls: Vec::new(),
+                        duration_ms: 0,
+                        sql_trace: None,
+                    });
+                }
+            }
+        } else {
+            args.clone()
+        };
+
+        let cancel = ctx.cancel_token.unwrap_or_else(CancellationToken::new);
+        match self
+            .a2a_pool
+            .execute_tool(
+                &peer_name,
+                &kind,
+                name,
+                &resolved_args,
+                resolver,
+                redactor,
+                cancel,
+                Some(task_id),
+                ctx.step_timeout_ms,
+                true,
+            )
+            .await
+        {
+            Ok((outcome, _transport)) => Ok(ToolDetailedResult {
+                outcome,
+                sources: Vec::new(),
+                logs: Vec::new(),
+                connection_calls: Vec::new(),
+                duration_ms: t0.elapsed().as_millis() as u64,
+                sql_trace: None,
+            }),
+            Err(err) if err.starts_with("interrupted_side_effect_unknown:") => Err(err),
+            Err(err) => Ok(ToolDetailedResult {
+                outcome: ToolExecOutcome::Error(err),
+                sources: Vec::new(),
+                logs: Vec::new(),
+                connection_calls: Vec::new(),
+                duration_ms: t0.elapsed().as_millis() as u64,
+                sql_trace: None,
+            }),
+        }
+    }
+}
+
+/// Fluent scoped tool invocation handle created by `ToolRegistry::call(...)`.
+pub struct ToolCall<'a> {
+    registry: &'a ToolRegistry,
+    name: &'a str,
+    args: &'a Value,
+    resolver: &'a SecretResolver,
+    redactor: &'a SecretRedactor,
+    ctx: ToolCallContext<'a>,
+}
+
+impl<'a> ToolCall<'a> {
+    pub fn cancel_token(mut self, token: CancellationToken) -> Self {
+        self.ctx.cancel_token = Some(token);
+        self
+    }
+
+    pub fn maybe_cancel_token(mut self, token: Option<CancellationToken>) -> Self {
+        self.ctx.cancel_token = token;
+        self
+    }
+
+    pub fn source_session(mut self, session: RunSourceSession) -> Self {
+        self.ctx.source_session = Some(session);
+        self
+    }
+
+    pub fn with_context(mut self, mut ctx: ToolCallContext<'a>) -> Self {
+        if ctx.cancel_token.is_none() {
+            ctx.cancel_token = self.ctx.cancel_token.take();
+        }
+        if ctx.source_session.is_none() {
+            ctx.source_session = self.ctx.source_session.take();
+        }
+        self.ctx = ctx;
+        self
+    }
+
+    pub async fn detailed(self) -> ToolDetailedResult {
+        self.registry
+            .execute_call_boxed(self.name, self.args, self.resolver, self.redactor, self.ctx)
+            .await
+    }
+
+    pub async fn outcome(self) -> ToolExecOutcome {
+        self.detailed().await.outcome
+    }
+
+    pub async fn with_sources(self) -> (ToolExecOutcome, Vec<SourceRecord>) {
+        let detailed = self.detailed().await;
+        (detailed.outcome, detailed.sources)
+    }
+
+    pub async fn recover_a2a(self, task_id: &'a str) -> Result<ToolDetailedResult, String> {
+        self.registry
+            .recover_a2a_inner(
+                self.name,
+                task_id,
+                self.args,
+                self.resolver,
+                self.redactor,
+                self.ctx,
+            )
+            .await
     }
 }
 

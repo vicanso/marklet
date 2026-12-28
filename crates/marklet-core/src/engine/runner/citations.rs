@@ -5,7 +5,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::config::workflow::{CitationMode, StepDefinition};
-use crate::registry::connections::{current_run_state, SourceRecord};
+use crate::registry::connections::{RunSourceSession, SourceRecord};
 
 use super::super::events::{CitationRecord, ToolCallTrace};
 
@@ -61,25 +61,21 @@ pub(super) fn extract_citation_ids(
     out
 }
 
-/// Validates extracted `[S<n>]` citation markers against the current root run's recorded `SourceRecord`s.
+/// Validates extracted `[S<n>]` citation markers against the current run's `RunSourceSession`.
 pub(super) fn verify_step_citations(
     step_def: &StepDefinition,
     output_text: &str,
     parsed_json: Option<&Value>,
     local_tool_calls: &[ToolCallTrace],
+    source_session: &RunSourceSession,
 ) -> Result<Vec<CitationRecord>, (String, Vec<CitationRecord>)> {
     let Some(mode) = step_def.citations else {
         return Ok(Vec::new());
     };
 
     let mut known: HashMap<String, SourceRecord> = HashMap::new();
-    if let Some(state) = current_run_state()
-        && let Some(root_list) = state.run_sources
-        && let Ok(guard) = root_list.lock()
-    {
-        for src in guard.iter() {
-            known.insert(src.id.clone(), src.clone());
-        }
+    for src in source_session.recorded_sources() {
+        known.insert(src.id.clone(), src);
     }
     for tc in local_tool_calls {
         for src in &tc.sources {

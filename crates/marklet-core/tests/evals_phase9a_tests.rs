@@ -213,11 +213,14 @@ async fn build_registry(
     let tools_file = load_tools_file(ws_path).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.to_path_buf(), Some(ws_path)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_path.to_path_buf()));
-    registry.attach_store(ws_id.to_string(), store).await;
-    registry.attach_marklet_home(home.to_path_buf()).await;
+    let registry = Arc::new(
+        ToolRegistry::builder(ws_path.to_path_buf())
+            .store(ws_id.to_string(), store)
+            .marklet_home(home.to_path_buf())
+            .models(models)
+            .build(),
+    );
     registry.reload(ws_path, &tools_file, &resolver, &redactor).await;
-    registry.attach_models(models).await;
     (registry, resolver, redactor)
 }
 

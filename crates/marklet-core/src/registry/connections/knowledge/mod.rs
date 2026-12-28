@@ -20,7 +20,7 @@ use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::llm::build_active_provider;
 use crate::registry::ToolExecOutcome;
 
-use super::{emit_source, ConnectionToolOp, SourceRecord};
+use super::{ConnectionToolOp, SourceRecord, ToolCallCollector};
 use index::{
     index_dir_for, index_lock_for, load_cached_index, reindex_connection_locked,
 };
@@ -105,7 +105,7 @@ pub async fn search_knowledge(
     query: &str,
     top_k: Option<usize>,
     path_prefix: Option<&str>,
-    emit_sources: bool,
+    source_collector: Option<&ToolCallCollector>,
 ) -> Result<KnowledgeSearchResult, String> {
     let trimmed_query = query.trim();
     let k = top_k.unwrap_or(5).clamp(1, 20);
@@ -173,8 +173,8 @@ pub async fn search_knowledge(
         let title = redactor.redact_str(&item.chunk.title);
         let snippet = redactor.redact_str(&item.snippet);
         let score = (item.score * 1_000_000.0).round() / 1_000_000.0;
-        let source_id = if emit_sources {
-            emit_source(SourceRecord {
+        let source_id = if let Some(collector) = source_collector {
+            collector.emit_source(SourceRecord {
                 kind: "knowledge".to_string(),
                 connection: Some(conn.name.clone()),
                 doc_id: Some(item.chunk.doc_id.clone()),
@@ -216,6 +216,7 @@ pub async fn execute_knowledge_tool(
     models: &BTreeMap<String, ModelConfig>,
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
+    collector: &ToolCallCollector,
 ) -> ToolExecOutcome {
     match op {
         ConnectionToolOp::KnowledgeSearch => {
@@ -238,7 +239,7 @@ pub async fn execute_knowledge_tool(
                 query,
                 top_k,
                 path_prefix,
-                true,
+                Some(collector),
             )
             .await
             {

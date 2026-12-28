@@ -12,7 +12,7 @@ use crate::registry::bash::{validate_tool_args, ToolExecOutcome};
 use super::files_formats::{
     read_delimited_table, read_json_file, read_pdf_file, read_spreadsheet, read_text_file,
 };
-use super::{emit_source, resolve_connection_secret_str, SourceRecord};
+use super::{resolve_connection_secret_str, SourceRecord, ToolCallCollector};
 
 const DEFAULT_TEXT_READ_MAX_CHARS: usize = 50_000;
 
@@ -135,6 +135,7 @@ fn norm_rel_str(rel: &Path) -> String {
         .join("/")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn execute_files_tool(
     tool_op: super::ConnectionToolOp,
     conn: &ConnectionConfig,
@@ -143,6 +144,7 @@ pub fn execute_files_tool(
     workspace_dir: &Path,
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
+    collector: &ToolCallCollector,
 ) -> ToolExecOutcome {
     if let Err(err) = validate_tool_args(parameters_schema, args) {
         return ToolExecOutcome::ValidationError(err);
@@ -159,7 +161,7 @@ pub fn execute_files_tool(
     match tool_op {
         super::ConnectionToolOp::FilesList => exec_list(&canon_root, &include_set, conn, args),
         super::ConnectionToolOp::FilesRead => {
-            exec_read(&canon_root, &include_set, conn, args, redactor)
+            exec_read(&canon_root, &include_set, conn, args, redactor, collector)
         }
         super::ConnectionToolOp::FilesWrite => {
             exec_write(&canon_root, &include_set, conn, args)
@@ -731,6 +733,7 @@ fn exec_read(
     conn: &ConnectionConfig,
     args: &Value,
     redactor: &SecretRedactor,
+    collector: &ToolCallCollector,
 ) -> ToolExecOutcome {
     let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let sheet_arg = args.get("sheet").and_then(|v| v.as_str());
@@ -755,7 +758,7 @@ fn exec_read(
         Ok(v) => v,
         Err(e) => return outcome_from_raw_err(e),
     };
-    let source_id = emit_source(SourceRecord {
+    let source_id = collector.emit_source(SourceRecord {
         kind: "file".to_string(),
         connection: Some(conn.name.clone()),
         path: Some(rel_str),

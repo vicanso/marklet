@@ -17,6 +17,7 @@ use crate::llm::TokenUsage;
 use super::super::events::{BranchDecision, CitationRecord, RunRecord, RunStatus, ToolCallTrace};
 use super::super::journal::{RunJournalSession, StepPositionContext};
 use super::budget_and_input::{current_eval_sandbox, is_cancelled, ExecuteRunParams};
+use super::call_exit::RunCallScope;
 use super::control_and_state::{
     eval_optional_checkpoint, eval_set_state_entries, resolve_foreach_items, step_type_label,
     AttemptOutcome,
@@ -76,6 +77,7 @@ impl ForeachItemOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn execute_foreach_item(
     params: &ExecuteRunParams,
+    run_scope: &RunCallScope,
     run_seed: &RunRecord,
     step_def: &StepDefinition,
     ctx_snapshot: &RunContext,
@@ -147,6 +149,7 @@ async fn execute_foreach_item(
     };
     let (outcome, item_attempts, calls, _citations, usage, run_delta) = execute_action_with_retry(
         params,
+        run_scope,
         run_seed,
         step_def,
         &item_scope,
@@ -329,6 +332,7 @@ async fn apply_step_transform(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_action_step_core(
     params: &ExecuteRunParams,
+    run_scope: &RunCallScope,
     run_seed: &RunRecord,
     step_def: &StepDefinition,
     ctx_snapshot: &RunContext,
@@ -419,6 +423,7 @@ pub(super) async fn execute_action_step_core(
                         for (idx, item_val) in items.iter().enumerate() {
                             let item_res = execute_foreach_item(
                                 params,
+                                run_scope,
                                 run_seed,
                                 step_def,
                                 ctx_snapshot,
@@ -456,57 +461,52 @@ pub(super) async fn execute_action_step_core(
                         let outer_cancel_ref = &params.cancel_token;
                         let futs = items.iter().enumerate().map(|(idx, item_val)| {
                             async move {
-                                let buf = std::sync::Arc::new(
-                                    crate::registry::connections::BufferedSourceRecorder::new(),
-                                );
-                                let res = crate::registry::connections::with_buffered_source_scope(
-                                    buf.clone(),
-                                    async move {
-                                        let _permit = tokio::select! {
-                                            _ = fc_ref.cancelled() => {
-                                                return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Cancelled by sibling abort");
-                                            }
-                                            p = sem_ref.acquire() => match p {
-                                                Ok(p) => p,
-                                                Err(_) => {
-                                                    return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Semaphore closed");
-                                                }
-                                            }
-                                        };
-                                        if is_cancelled(outer_cancel_ref) || fc_ref.is_cancelled() {
-                                            return ForeachItemOutcome::aborted(
-                                                RunStatus::Cancelled,
-                                                "Cancelled",
-                                            );
+                                let (forked_scope, commit) = run_scope.fork_buffered_sources();
+                                let res = async {
+                                    let _permit = tokio::select! {
+                                        _ = fc_ref.cancelled() => {
+                                            return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Cancelled by sibling abort");
                                         }
-                                        let res = execute_foreach_item(
-                                            fanout_params_ref,
-                                            run_seed,
-                                            step_def,
-                                            ctx_snapshot,
-                                            model_name,
-                                            step_idx,
-                                            idx,
-                                            item_var_ref,
-                                            item_val,
-                                            journal,
-                                            pos_ctx,
-                                        )
-                                        .await;
-                                        if res.aborted.is_some() {
-                                            fc_ref.cancel();
+                                        p = sem_ref.acquire() => match p {
+                                            Ok(p) => p,
+                                            Err(_) => {
+                                                return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Semaphore closed");
+                                            }
                                         }
-                                        res
-                                    },
-                                )
+                                    };
+                                    if is_cancelled(outer_cancel_ref) || fc_ref.is_cancelled() {
+                                        return ForeachItemOutcome::aborted(
+                                            RunStatus::Cancelled,
+                                            "Cancelled",
+                                        );
+                                    }
+                                    let res = execute_foreach_item(
+                                        fanout_params_ref,
+                                        &forked_scope,
+                                        run_seed,
+                                        step_def,
+                                        ctx_snapshot,
+                                        model_name,
+                                        step_idx,
+                                        idx,
+                                        item_var_ref,
+                                        item_val,
+                                        journal,
+                                        pos_ctx,
+                                    )
+                                    .await;
+                                    if res.aborted.is_some() {
+                                        fc_ref.cancel();
+                                    }
+                                    res
+                                }
                                 .await;
-                                (res, buf)
+                                (res, commit)
                             }
                         });
                         let buffered = join_all(futs).await;
-                        for (mut item_res, buf) in buffered {
-                            let replacements =
-                                crate::registry::connections::commit_buffered_sources(&buf);
+                        for (mut item_res, commit) in buffered {
+                            let replacements = commit.commit();
                             if !replacements.is_empty() {
                                 rewrite_tool_calls_sources(&mut item_res.tool_calls, &replacements);
                                 crate::registry::connections::rewrite_source_ids_in_value(
@@ -705,6 +705,7 @@ pub(super) async fn execute_action_step_core(
                 let call_id = format!("step_{step_idx}");
                 let (outcome, attempts_used, calls, step_citations, usage, run_delta) = execute_action_with_retry(
                     params,
+                    run_scope,
                     run_seed,
                     step_def,
                     &base_scope,

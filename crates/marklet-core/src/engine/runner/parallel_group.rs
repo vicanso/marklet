@@ -17,6 +17,7 @@ use super::action_dispatch::execute_action_step_core;
 use super::budget_and_input::{
     current_eval_sandbox, is_cancelled, resolve_step_llm_model, ExecuteRunParams,
 };
+use super::call_exit::RunCallScope;
 use super::control_and_state::{
     apply_action_outcome_to_record, build_initial_step_record, handle_loop_budget_exceeded,
     record_and_publish_step_finish, resolve_on_error_routing, LoopBudgetDisposition,
@@ -32,6 +33,7 @@ pub(super) enum ParallelGroupDisposition {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_parallel_group_step(
     params: &ExecuteRunParams,
+    run_scope: &RunCallScope,
     run: &mut RunRecord,
     ws_path: &Path,
     ctx: &mut RunContext,
@@ -112,6 +114,7 @@ pub(super) async fn execute_parallel_group_step(
                 max_visits,
                 step_timer,
                 &mut step_record,
+                run_scope.deferred_trace_steps(),
             )
             .await?
             {
@@ -210,31 +213,23 @@ pub(super) async fn execute_parallel_group_step(
             item_idx: None,
         };
         async move {
-            let buf = std::sync::Arc::new(
-                crate::registry::connections::BufferedSourceRecorder::new(),
-            );
-            let out = crate::registry::connections::with_buffered_source_scope(
-                buf.clone(),
-                async move {
-                    let out = Box::pin(execute_action_step_core(
-                        group_params_ref,
-                        run_ref,
-                        m_def,
-                        ctx_ref,
-                        model_opt,
-                        s_idx,
-                        journal,
-                        &pos_ctx,
-                    ))
-                    .await;
-                    if out.aborted.is_some() {
-                        group_cancel_ref.cancel();
-                    }
-                    out
-                },
-            )
+            let (forked_scope, commit) = run_scope.fork_buffered_sources();
+            let out = Box::pin(execute_action_step_core(
+                group_params_ref,
+                &forked_scope,
+                run_ref,
+                m_def,
+                ctx_ref,
+                model_opt,
+                s_idx,
+                journal,
+                &pos_ctx,
+            ))
             .await;
-            (out, buf)
+            if out.aborted.is_some() {
+                group_cancel_ref.cancel();
+            }
+            (out, commit)
         }
     });
     let outcomes = join_all(member_futs).await;
@@ -242,10 +237,10 @@ pub(super) async fn execute_parallel_group_step(
     let mut aborted_group: Option<(RunStatus, Option<String>)> = None;
     let mut first_failed: Option<(&StepDefinition, RunStatus, Option<String>)> = None;
 
-    for ((_, m_def, m_visit, _, mut rec, skip_store_and_events), (mut out, buf)) in
+    for ((_, m_def, m_visit, _, mut rec, skip_store_and_events), (mut out, commit)) in
         records.into_iter().zip(outcomes.into_iter())
     {
-        let replacements = crate::registry::connections::commit_buffered_sources(&buf);
+        let replacements = commit.commit();
         if !replacements.is_empty() {
             super::action_dispatch::rewrite_action_outcome_sources(&mut out, &replacements);
         }
@@ -276,6 +271,7 @@ pub(super) async fn execute_parallel_group_step(
             &m_def.id,
             &rec,
             child_meta.as_ref(),
+            run_scope.deferred_trace_steps(),
             skip_store_and_events,
         )
         .await?;

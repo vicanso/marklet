@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use rquickjs::{Ctx, Function, Result as QjsResult};
@@ -14,11 +14,9 @@ use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::sql_check::{validate_sql_ast, SqlAstError};
 use crate::config::workflow::parse_kv_ttl_ms;
 use crate::config::workspace::WorkspaceConfig;
-use crate::evals::EvalSandbox;
 use crate::store::kv_engine::{kv_engine_delete, kv_engine_get, kv_engine_set};
 use crate::store::turso::tool_kv::{serialize_kv_value, validate_kv_key, KvScope, KvSetOptions};
 use crate::store::turso::TursoStore;
-use crate::testing::TestSandbox;
 
 use super::connections::files::{
     files_append_raw, files_delete_raw, files_list_raw, files_move_raw, files_read_raw,
@@ -26,10 +24,8 @@ use super::connections::files::{
 };
 use super::connections::http::execute_http_raw;
 use super::connections::sql::execute_sql_raw;
-use super::connections::{
-    emit_connection_call_with_handle, emit_source_with_state, ConnectionCallRecord, RunTaskState,
-    SourceRecord,
-};
+use super::connections::{ConnectionCallRecord, SourceRecord, ToolCallCollector};
+use super::ports::ToolSandboxPort;
 use super::ts_conn_knowledge::handle_knowledge_conn_call;
 
 #[derive(Clone)]
@@ -48,11 +44,8 @@ pub struct SandboxBridgeDeps {
     pub resolver: SecretResolver,
     pub redactor: SecretRedactor,
     pub store: Option<Arc<TursoStore>>,
-    pub test_sandbox: Option<Arc<TestSandbox>>,
-    pub eval_sandbox: Option<Arc<EvalSandbox>>,
-    pub run_state: Option<RunTaskState>,
-    pub call_sources: Option<Arc<Mutex<Vec<SourceRecord>>>>,
-    pub connection_calls: Option<Arc<Mutex<Vec<ConnectionCallRecord>>>>,
+    pub sandbox: Option<Arc<dyn ToolSandboxPort>>,
+    pub collector: Arc<ToolCallCollector>,
     pub rt_handle: tokio::runtime::Handle,
 }
 
@@ -75,10 +68,11 @@ fn check_files_write_gate(
             "panel_read_only_connection: Workspace Panel files connections are read-only",
         ));
     }
-    if let Some(eb) = &deps.eval_sandbox {
+    if let Some(sb) = &deps.sandbox {
         let redacted_args = deps.redactor.redact_json(req);
-        eb.record_intercepted_call(format!("{conn_name}.{op_name}"), redacted_args);
-        return Some(ok_json(json!({ "marklet_eval_blocked": true })));
+        if sb.intercept_connection_write(format!("{conn_name}.{op_name}"), redacted_args) {
+            return Some(ok_json(json!({ "marklet_eval_blocked": true })));
+        }
     }
     None
 }
@@ -134,15 +128,16 @@ pub(crate) fn handle_conn_call(
                     "panel_read_only_connection: Workspace Panel HTTP connections only allow GET, HEAD, or OPTIONS",
                 );
             }
-            if let Some(eb) = &deps.eval_sandbox
+            if let Some(sb) = &deps.sandbox
                 && !matches!(
                     method.trim().to_ascii_uppercase().as_str(),
                     "GET" | "HEAD" | "OPTIONS"
                 )
             {
                 let redacted_args = deps.redactor.redact_json(&req);
-                eb.record_intercepted_call(format!("{name}.request"), redacted_args);
-                return ok_json(json!({ "marklet_eval_blocked": true }));
+                if sb.intercept_connection_write(format!("{name}.request"), redacted_args) {
+                    return ok_json(json!({ "marklet_eval_blocked": true }));
+                }
             }
             let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let query = req.get("query").and_then(|v| v.as_object());
@@ -163,28 +158,21 @@ pub(crate) fn handle_conn_call(
                 Ok(r) => r,
                 Err(e) => return err_json(&deps.redactor.redact_str(&e)),
             };
-            let source_id = emit_source_with_state(
-                SourceRecord {
-                    kind: "http".to_string(),
-                    connection: Some(conn.name.clone()),
-                    method: Some(raw.method.clone()),
-                    url: Some(raw.redacted_url.clone()),
-                    status: Some(raw.status),
-                    ..Default::default()
-                },
-                deps.run_state.as_ref(),
-                deps.call_sources.as_ref(),
-            );
-            emit_connection_call_with_handle(
-                deps.connection_calls.as_ref(),
-                ConnectionCallRecord {
-                    connection: conn.name.clone(),
-                    operation: "http.request".to_string(),
-                    detail: Some(format!("{} {}", raw.method, raw.redacted_url)),
-                    source_id: Some(source_id.clone()),
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                },
-            );
+            let source_id = deps.collector.emit_source(SourceRecord {
+                kind: "http".to_string(),
+                connection: Some(conn.name.clone()),
+                method: Some(raw.method.clone()),
+                url: Some(raw.redacted_url.clone()),
+                status: Some(raw.status),
+                ..Default::default()
+            });
+            deps.collector.record_connection_call(ConnectionCallRecord {
+                connection: conn.name.clone(),
+                operation: "http.request".to_string(),
+                detail: Some(format!("{} {}", raw.method, raw.redacted_url)),
+                source_id: Some(source_id.clone()),
+                duration_ms: t0.elapsed().as_millis() as u64,
+            });
             let mut obj = Map::new();
             obj.insert("status".to_string(), Value::from(raw.status));
             let hdr_map: Map<String, Value> = raw
@@ -202,7 +190,7 @@ pub(crate) fn handle_conn_call(
         }
         (ConnectionKind::Sql, "query") => {
             let raw_sql = req.get("sql").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(eb) = &deps.eval_sandbox
+            if let Some(sb) = &deps.sandbox
                 && conn.access == ConnectionAccess::ReadWrite
                 && let Some(driver) = conn.driver
                 && matches!(
@@ -211,8 +199,9 @@ pub(crate) fn handle_conn_call(
                 )
             {
                 let redacted_args = deps.redactor.redact_json(&req);
-                eb.record_intercepted_call(format!("{name}.query"), redacted_args);
-                return ok_json(json!({ "marklet_eval_blocked": true }));
+                if sb.intercept_connection_write(format!("{name}.query"), redacted_args) {
+                    return ok_json(json!({ "marklet_eval_blocked": true }));
+                }
             }
             let params_val = req.get("params").cloned().unwrap_or(Value::Null);
             let mut effective_conn = conn.clone();
@@ -232,34 +221,27 @@ pub(crate) fn handle_conn_call(
                 Ok(o) => o,
                 Err(e) => return err_json(&deps.redactor.redact_str(&e)),
             };
-            let source_id = emit_source_with_state(
-                SourceRecord {
-                    kind: "sql".to_string(),
-                    connection: Some(conn.name.clone()),
-                    statement: Some(out.redacted_statement.clone()),
-                    params: Some(out.redacted_params),
-                    row_count: Some(out.row_count),
-                    truncated: Some(out.truncated),
-                    limit_applied: Some(out.truncated),
-                    ..Default::default()
-                },
-                deps.run_state.as_ref(),
-                deps.call_sources.as_ref(),
-            );
-            emit_connection_call_with_handle(
-                deps.connection_calls.as_ref(),
-                ConnectionCallRecord {
-                    connection: conn.name.clone(),
-                    operation: "sql.query".to_string(),
-                    detail: Some(out.redacted_statement),
-                    source_id: Some(source_id.clone()),
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                },
-            );
-            if let Some(eb) = &deps.eval_sandbox
+            let source_id = deps.collector.emit_source(SourceRecord {
+                kind: "sql".to_string(),
+                connection: Some(conn.name.clone()),
+                statement: Some(out.redacted_statement.clone()),
+                params: Some(out.redacted_params),
+                row_count: Some(out.row_count),
+                truncated: Some(out.truncated),
+                limit_applied: Some(out.truncated),
+                ..Default::default()
+            });
+            deps.collector.record_connection_call(ConnectionCallRecord {
+                connection: conn.name.clone(),
+                operation: "sql.query".to_string(),
+                detail: Some(out.redacted_statement),
+                source_id: Some(source_id.clone()),
+                duration_ms: t0.elapsed().as_millis() as u64,
+            });
+            if let Some(sb) = &deps.sandbox
                 && let Some(rows_arr) = out.rows.as_array()
             {
-                eb.record_sql_rows(conn.name.clone(), rows_arr.clone());
+                sb.record_sql_rows(&conn.name, rows_arr);
             }
             ok_json(json!({
                 "columns": out.columns,
@@ -281,16 +263,13 @@ pub(crate) fn handle_conn_call(
                 Ok(e) => e,
                 Err(e) => return err_json(&deps.redactor.redact_str(&e)),
             };
-            emit_connection_call_with_handle(
-                deps.connection_calls.as_ref(),
-                ConnectionCallRecord {
-                    connection: conn.name.clone(),
-                    operation: "files.list".to_string(),
-                    detail: glob_opt.map(str::to_string),
-                    source_id: None,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                },
-            );
+            deps.collector.record_connection_call(ConnectionCallRecord {
+                connection: conn.name.clone(),
+                operation: "files.list".to_string(),
+                detail: glob_opt.map(str::to_string),
+                source_id: None,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            });
             let items: Vec<Value> = entries
                 .into_iter()
                 .map(|(path, size, modified_at)| {
@@ -323,27 +302,20 @@ pub(crate) fn handle_conn_call(
                 Ok(v) => v,
                 Err(e) => return err_json(&deps.redactor.redact_str(&e)),
             };
-            let source_id = emit_source_with_state(
-                SourceRecord {
-                    kind: "file".to_string(),
-                    connection: Some(conn.name.clone()),
-                    path: Some(rel_str.clone()),
-                    sheet,
-                    ..Default::default()
-                },
-                deps.run_state.as_ref(),
-                deps.call_sources.as_ref(),
-            );
-            emit_connection_call_with_handle(
-                deps.connection_calls.as_ref(),
-                ConnectionCallRecord {
-                    connection: conn.name.clone(),
-                    operation: "files.read".to_string(),
-                    detail: Some(rel_str),
-                    source_id: Some(source_id.clone()),
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                },
-            );
+            let source_id = deps.collector.emit_source(SourceRecord {
+                kind: "file".to_string(),
+                connection: Some(conn.name.clone()),
+                path: Some(rel_str.clone()),
+                sheet,
+                ..Default::default()
+            });
+            deps.collector.record_connection_call(ConnectionCallRecord {
+                connection: conn.name.clone(),
+                operation: "files.read".to_string(),
+                detail: Some(rel_str),
+                source_id: Some(source_id.clone()),
+                duration_ms: t0.elapsed().as_millis() as u64,
+            });
             if let Some(obj) = payload.as_object_mut() {
                 if let Some(rc) = obj.remove("row_count") {
                     obj.insert("rowCount".to_string(), rc);
@@ -380,16 +352,13 @@ pub(crate) fn handle_conn_call(
                 Ok(v) => v,
                 Err(e) => return err_json(&deps.redactor.redact_str(&e)),
             };
-            emit_connection_call_with_handle(
-                deps.connection_calls.as_ref(),
-                ConnectionCallRecord {
-                    connection: conn.name.clone(),
-                    operation: "files.write".to_string(),
-                    detail: Some(rel_str),
-                    source_id: None,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                },
-            );
+            deps.collector.record_connection_call(ConnectionCallRecord {
+                connection: conn.name.clone(),
+                operation: "files.write".to_string(),
+                detail: Some(rel_str),
+                source_id: None,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            });
             ok_json(json!({ "bytesWritten": bytes_written }))
         }
         (ConnectionKind::Files, "append") => {
@@ -416,16 +385,13 @@ pub(crate) fn handle_conn_call(
                 Ok(v) => v,
                 Err(e) => return err_json(&deps.redactor.redact_str(&e)),
             };
-            emit_connection_call_with_handle(
-                deps.connection_calls.as_ref(),
-                ConnectionCallRecord {
-                    connection: conn.name.clone(),
-                    operation: "files.append".to_string(),
-                    detail: Some(rel_str.clone()),
-                    source_id: None,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                },
-            );
+            deps.collector.record_connection_call(ConnectionCallRecord {
+                connection: conn.name.clone(),
+                operation: "files.append".to_string(),
+                detail: Some(rel_str.clone()),
+                source_id: None,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            });
             ok_json(json!({ "path": rel_str, "bytesWritten": bytes_written, "created": created }))
         }
         (ConnectionKind::Files, "move") => {
@@ -450,16 +416,13 @@ pub(crate) fn handle_conn_call(
                 Ok(v) => v,
                 Err(e) => return err_json(&deps.redactor.redact_str(&e)),
             };
-            emit_connection_call_with_handle(
-                deps.connection_calls.as_ref(),
-                ConnectionCallRecord {
-                    connection: conn.name.clone(),
-                    operation: "files.move".to_string(),
-                    detail: Some(format!("{from_rel} -> {to_rel}")),
-                    source_id: None,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                },
-            );
+            deps.collector.record_connection_call(ConnectionCallRecord {
+                connection: conn.name.clone(),
+                operation: "files.move".to_string(),
+                detail: Some(format!("{from_rel} -> {to_rel}")),
+                source_id: None,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            });
             ok_json(json!({ "from": from_rel, "to": to_rel, "overwritten": overwritten }))
         }
         (ConnectionKind::Files, "delete") => {
@@ -486,16 +449,13 @@ pub(crate) fn handle_conn_call(
                 Ok(v) => v,
                 Err(e) => return err_json(&deps.redactor.redact_str(&e)),
             };
-            emit_connection_call_with_handle(
-                deps.connection_calls.as_ref(),
-                ConnectionCallRecord {
-                    connection: conn.name.clone(),
-                    operation: "files.delete".to_string(),
-                    detail: Some(rel_str.clone()),
-                    source_id: None,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                },
-            );
+            deps.collector.record_connection_call(ConnectionCallRecord {
+                connection: conn.name.clone(),
+                operation: "files.delete".to_string(),
+                detail: Some(rel_str.clone()),
+                source_id: None,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            });
             ok_json(json!({ "path": rel_str, "deleted": true }))
         }
         (ConnectionKind::Knowledge, method) => {
@@ -539,10 +499,8 @@ pub(crate) fn handle_kv_get(deps: &SandboxBridgeDeps, key: &str, scope_raw: &str
         Ok(s) => s,
         Err(e) => return err_json(&e),
     };
-    let res = if let Some(sb) = &deps.test_sandbox {
-        sb.kv_get_scoped(&deps.tool_name, scope, key)
-    } else if let Some(eb) = &deps.eval_sandbox {
-        eb.kv_get_scoped(&deps.tool_name, scope, key)
+    let res = if let Some(sb) = &deps.sandbox {
+        sb.kv_get(&deps.tool_name, scope, key)
     } else {
         let cfg = effective_kv_config(deps);
         deps.rt_handle.block_on(kv_engine_get(
@@ -598,10 +556,8 @@ pub(crate) fn handle_kv_set(
         nx: parsed_opts.nx,
         memory_only: parsed_opts.memory_only,
     };
-    let res = if let Some(sb) = &deps.test_sandbox {
-        sb.kv_set_scoped(&deps.tool_name, key, &val, opts)
-    } else if let Some(eb) = &deps.eval_sandbox {
-        eb.kv_set_scoped(&deps.tool_name, key, &val, opts)
+    let res = if let Some(sb) = &deps.sandbox {
+        sb.kv_set(&deps.tool_name, key, &val, opts)
     } else {
         let cfg = effective_kv_config(deps);
         deps.rt_handle.block_on(kv_engine_set(
@@ -630,10 +586,8 @@ pub(crate) fn handle_kv_delete(deps: &SandboxBridgeDeps, key: &str, scope_raw: &
         Ok(s) => s,
         Err(e) => return err_json(&e),
     };
-    let res = if let Some(sb) = &deps.test_sandbox {
-        sb.kv_delete_scoped(&deps.tool_name, scope, key)
-    } else if let Some(eb) = &deps.eval_sandbox {
-        eb.kv_delete_scoped(&deps.tool_name, scope, key)
+    let res = if let Some(sb) = &deps.sandbox {
+        sb.kv_delete(&deps.tool_name, scope, key)
     } else {
         let cfg = effective_kv_config(deps);
         deps.rt_handle.block_on(kv_engine_delete(

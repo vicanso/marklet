@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use marklet_core::config::preferences::{save_preferences, UserPreferencesFile};
@@ -15,9 +15,7 @@ use marklet_core::registry::builtins::{
     builtin_tool_defs, execute_builtin_tool_with_context, BuiltinExecContext, BUILTIN_WEB_FETCH,
     BUILTIN_WEB_SEARCH,
 };
-use marklet_core::registry::connections::{
-    current_run_state, is_run_search_url_allowed, RunTaskState, SourceScope, ACTIVE_RUN_STATE,
-};
+use marklet_core::registry::connections::{RunSourceSession, ToolCallCollector};
 use marklet_core::registry::ts_http::{
     check_url_allowed_with_exact_bypass, validate_public_search_fetch_target, SandboxHttpError,
 };
@@ -267,189 +265,186 @@ async fn web_search_adapters_emit_sources_and_enforce_same_run_allowlist_and_ssr
     let search_def = defs.iter().find(|d| d.name == BUILTIN_WEB_SEARCH).unwrap();
     let fetch_def = defs.iter().find(|d| d.name == BUILTIN_WEB_FETCH).unwrap();
 
-    let run_state = RunTaskState {
-        source_scope: SourceScope::new_root(),
-        run_sources: Some(Arc::new(Mutex::new(Vec::new()))),
-        allowed_search_urls: Some(Arc::new(Mutex::new(HashSet::new()))),
-        ..Default::default()
-    };
+    let source_session = RunSourceSession::new_root();
+    let collector = ToolCallCollector::new(Some(source_session.clone()));
 
-    ACTIVE_RUN_STATE
-        .scope(run_state, async {
-            // 1. Tavily with domain filter including 93.184.216.34 & 127.0.0.1
-            let mut prefs = UserPreferencesFile::default();
-            prefs.web_search = GlobalWebSearchConfig {
-                provider: Some(WebSearchProviderKind::Tavily),
-                api_key: Some("${TAVILY_KEY_TEST}".to_string()),
-                base_url: Some(mock_base.clone()),
-                max_results: 5,
-            };
-            save_preferences(home.path(), &prefs).unwrap();
+    {
+        // 1. Tavily with domain filter including 93.184.216.34 & 127.0.0.1
+        let mut prefs = UserPreferencesFile::default();
+        prefs.web_search = GlobalWebSearchConfig {
+            provider: Some(WebSearchProviderKind::Tavily),
+            api_key: Some("${TAVILY_KEY_TEST}".to_string()),
+            base_url: Some(mock_base.clone()),
+            max_results: 5,
+        };
+        save_preferences(home.path(), &prefs).unwrap();
 
-            let ws_cfg = WorkspaceConfig::default();
-            let ctx = BuiltinExecContext {
-                ws_config: &ws_cfg,
-                workspace_allowed_hosts: &[],
-                marklet_home: home.path(),
-                resolver: &resolver,
-                redactor: &redactor,
-                store: None,
-                fallback_workspace_id: "ws_test",
-            };
+        let ws_cfg = WorkspaceConfig::default();
+        let ctx = BuiltinExecContext {
+            ws_config: &ws_cfg,
+            workspace_allowed_hosts: &[],
+            marklet_home: home.path(),
+            resolver: &resolver,
+            redactor: &redactor,
+            store: None,
+            fallback_workspace_id: "ws_test",
+            collector: Some(&collector),
+            run_meta: None,
+            sandbox: None,
+        };
 
-            let out = execute_builtin_tool_with_context(
-                BUILTIN_WEB_SEARCH,
-                &search_def.parameters,
-                &json!({
-                    "query": "rust async",
-                    "max_results": 2,
-                    "recency_days": 7,
-                    "domains": ["93.184.216.34", "127.0.0.1"]
-                }),
-                &ctx,
-            )
-            .await;
-            let raw = match out {
-                marklet_core::registry::bash::ToolExecOutcome::Success(s) => s,
-                other => panic!("expected tavily success, got {other:?}"),
-            };
-            let val: Value = serde_json::from_str(&raw).unwrap();
-            assert_eq!(val["provider"], "tavily");
-            assert_eq!(val["count"], 2, "{val}");
-            assert_eq!(val["results"][0]["source_id"], "S1");
-            assert_eq!(val["results"][1]["source_id"], "S2");
-            assert!(!raw.contains("tvly-test-secret-abc123"));
-
-            // Verify same-run exact URL allowlist + URL mutation rejection + SSRF protection
-            let exact_public = "https://93.184.216.34/docs/guide?q=rust";
-            assert!(is_run_search_url_allowed(exact_public));
-            assert!(is_run_search_url_allowed(
-                "https://93.184.216.34/docs/guide?q=rust#section-1"
-            ));
-            assert!(!is_run_search_url_allowed("https://93.184.216.34/docs/other"));
-
-            assert!(check_url_allowed_with_exact_bypass(
-                exact_public,
-                &[],
-                &[],
-                |u| is_run_search_url_allowed(u.as_str()),
-            )
-            .await
-            .is_ok());
-
-            let err_mutated = check_url_allowed_with_exact_bypass(
-                "https://93.184.216.34/docs/other",
-                &[],
-                &[],
-                |u| is_run_search_url_allowed(u.as_str()),
-            )
-            .await
-            .unwrap_err();
-            assert!(err_mutated.is_access_denied(), "{err_mutated:?}");
-
-            // Loopback URL returned in search results is recorded in allowlist, yet MUST still fail SSRF check in builtin.web_fetch!
-            let loopback_url = format!("http://127.0.0.1:{port}/internal");
-            assert!(is_run_search_url_allowed(&loopback_url));
-            let fetch_ssrf = execute_builtin_tool_with_context(
-                BUILTIN_WEB_FETCH,
-                &fetch_def.parameters,
-                &json!({ "url": loopback_url }),
-                &ctx,
-            )
-            .await;
-            match fetch_ssrf {
-                marklet_core::registry::bash::ToolExecOutcome::Error(msg) => {
-                    assert!(
-                        msg.contains("web_fetch_host_not_allowed") && msg.contains("SSRF blocked"),
-                        "{msg}"
-                    );
-                }
-                other => panic!("expected SSRF rejection, got {other:?}"),
-            }
-
-            // 2. Brave adapter
-            prefs.web_search = GlobalWebSearchConfig {
-                provider: Some(WebSearchProviderKind::Brave),
-                api_key: Some("${BRAVE_KEY_TEST}".to_string()),
-                base_url: Some(mock_base.clone()),
-                max_results: 5,
-            };
-            save_preferences(home.path(), &prefs).unwrap();
-            let brave_out = execute_builtin_tool_with_context(
-                BUILTIN_WEB_SEARCH,
-                &search_def.parameters,
-                &json!({ "query": "brave test", "recency_days": 30 }),
-                &ctx,
-            )
-            .await;
-            let brave_val: Value = match brave_out {
-                marklet_core::registry::bash::ToolExecOutcome::Success(s) => {
-                    serde_json::from_str(&s).unwrap()
-                }
-                other => panic!("expected brave success, got {other:?}"),
-            };
-            assert_eq!(brave_val["results"][0]["source_id"], "S3");
-            assert_eq!(
-                brave_val["results"][0]["url"],
-                "https://93.184.216.34/brave/article"
-            );
-
-            // 3. Serper adapter
-            prefs.web_search = GlobalWebSearchConfig {
-                provider: Some(WebSearchProviderKind::Serper),
-                api_key: Some("${SERPER_KEY_TEST}".to_string()),
-                base_url: Some(mock_base.clone()),
-                max_results: 5,
-            };
-            save_preferences(home.path(), &prefs).unwrap();
-            let serper_out = execute_builtin_tool_with_context(
-                BUILTIN_WEB_SEARCH,
-                &search_def.parameters,
-                &json!({ "query": "serper test" }),
-                &ctx,
-            )
-            .await;
-            let serper_val: Value = match serper_out {
-                marklet_core::registry::bash::ToolExecOutcome::Success(s) => {
-                    serde_json::from_str(&s).unwrap()
-                }
-                other => panic!("expected serper success, got {other:?}"),
-            };
-            assert_eq!(serper_val["results"][0]["source_id"], "S4");
-
-            // 4. SearXNG adapter (no api_key required)
-            prefs.web_search = GlobalWebSearchConfig {
-                provider: Some(WebSearchProviderKind::Searxng),
-                api_key: None,
-                base_url: Some(mock_base.clone()),
-                max_results: 5,
-            };
-            save_preferences(home.path(), &prefs).unwrap();
-            let searx_out = execute_builtin_tool_with_context(
-                BUILTIN_WEB_SEARCH,
-                &search_def.parameters,
-                &json!({ "query": "searx test" }),
-                &ctx,
-            )
-            .await;
-            let searx_val: Value = match searx_out {
-                marklet_core::registry::bash::ToolExecOutcome::Success(s) => {
-                    serde_json::from_str(&s).unwrap()
-                }
-                other => panic!("expected searxng success, got {other:?}"),
-            };
-            assert_eq!(searx_val["results"][0]["source_id"], "S5");
-
-            // Verify all 5 emitted sources recorded on ACTIVE_RUN_STATE
-            let st = current_run_state().unwrap();
-            let sources = st.run_sources.unwrap().lock().unwrap().clone();
-            assert_eq!(sources.len(), 5);
-            assert_eq!(sources[0].kind, "web_search");
-        })
+        let out = execute_builtin_tool_with_context(
+            BUILTIN_WEB_SEARCH,
+            &search_def.parameters,
+            &json!({
+                "query": "rust async",
+                "max_results": 2,
+                "recency_days": 7,
+                "domains": ["93.184.216.34", "127.0.0.1"]
+            }),
+            &ctx,
+        )
         .await;
+        let raw = match out {
+            marklet_core::registry::bash::ToolExecOutcome::Success(s) => s,
+            other => panic!("expected tavily success, got {other:?}"),
+        };
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["provider"], "tavily");
+        assert_eq!(val["count"], 2, "{val}");
+        assert_eq!(val["results"][0]["source_id"], "S1");
+        assert_eq!(val["results"][1]["source_id"], "S2");
+        assert!(!raw.contains("tvly-test-secret-abc123"));
 
-    // Outside the run scope, URL is no longer in ACTIVE_RUN_STATE
-    assert!(!is_run_search_url_allowed(
+        // Verify same-run exact URL allowlist + URL mutation rejection + SSRF protection
+        let exact_public = "https://93.184.216.34/docs/guide?q=rust";
+        assert!(source_session.is_search_url_allowed(exact_public));
+        assert!(source_session.is_search_url_allowed(
+            "https://93.184.216.34/docs/guide?q=rust#section-1"
+        ));
+        assert!(!source_session.is_search_url_allowed("https://93.184.216.34/docs/other"));
+
+        assert!(check_url_allowed_with_exact_bypass(
+            exact_public,
+            &[],
+            &[],
+            |u| source_session.is_search_url_allowed(u.as_str()),
+        )
+        .await
+        .is_ok());
+
+        let err_mutated = check_url_allowed_with_exact_bypass(
+            "https://93.184.216.34/docs/other",
+            &[],
+            &[],
+            |u| source_session.is_search_url_allowed(u.as_str()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_mutated.is_access_denied(), "{err_mutated:?}");
+
+        // Loopback URL returned in search results is recorded in allowlist, yet MUST still fail SSRF check in builtin.web_fetch!
+        let loopback_url = format!("http://127.0.0.1:{port}/internal");
+        assert!(source_session.is_search_url_allowed(&loopback_url));
+        let fetch_ssrf = execute_builtin_tool_with_context(
+            BUILTIN_WEB_FETCH,
+            &fetch_def.parameters,
+            &json!({ "url": loopback_url }),
+            &ctx,
+        )
+        .await;
+        match fetch_ssrf {
+            marklet_core::registry::bash::ToolExecOutcome::Error(msg) => {
+                assert!(
+                    msg.contains("web_fetch_host_not_allowed") && msg.contains("SSRF blocked"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected SSRF rejection, got {other:?}"),
+        }
+
+        // 2. Brave adapter
+        prefs.web_search = GlobalWebSearchConfig {
+            provider: Some(WebSearchProviderKind::Brave),
+            api_key: Some("${BRAVE_KEY_TEST}".to_string()),
+            base_url: Some(mock_base.clone()),
+            max_results: 5,
+        };
+        save_preferences(home.path(), &prefs).unwrap();
+        let brave_out = execute_builtin_tool_with_context(
+            BUILTIN_WEB_SEARCH,
+            &search_def.parameters,
+            &json!({ "query": "brave test", "recency_days": 30 }),
+            &ctx,
+        )
+        .await;
+        let brave_val: Value = match brave_out {
+            marklet_core::registry::bash::ToolExecOutcome::Success(s) => {
+                serde_json::from_str(&s).unwrap()
+            }
+            other => panic!("expected brave success, got {other:?}"),
+        };
+        assert_eq!(brave_val["results"][0]["source_id"], "S3");
+        assert_eq!(
+            brave_val["results"][0]["url"],
+            "https://93.184.216.34/brave/article"
+        );
+
+        // 3. Serper adapter
+        prefs.web_search = GlobalWebSearchConfig {
+            provider: Some(WebSearchProviderKind::Serper),
+            api_key: Some("${SERPER_KEY_TEST}".to_string()),
+            base_url: Some(mock_base.clone()),
+            max_results: 5,
+        };
+        save_preferences(home.path(), &prefs).unwrap();
+        let serper_out = execute_builtin_tool_with_context(
+            BUILTIN_WEB_SEARCH,
+            &search_def.parameters,
+            &json!({ "query": "serper test" }),
+            &ctx,
+        )
+        .await;
+        let serper_val: Value = match serper_out {
+            marklet_core::registry::bash::ToolExecOutcome::Success(s) => {
+                serde_json::from_str(&s).unwrap()
+            }
+            other => panic!("expected serper success, got {other:?}"),
+        };
+        assert_eq!(serper_val["results"][0]["source_id"], "S4");
+
+        // 4. SearXNG adapter (no api_key required)
+        prefs.web_search = GlobalWebSearchConfig {
+            provider: Some(WebSearchProviderKind::Searxng),
+            api_key: None,
+            base_url: Some(mock_base.clone()),
+            max_results: 5,
+        };
+        save_preferences(home.path(), &prefs).unwrap();
+        let searx_out = execute_builtin_tool_with_context(
+            BUILTIN_WEB_SEARCH,
+            &search_def.parameters,
+            &json!({ "query": "searx test" }),
+            &ctx,
+        )
+        .await;
+        let searx_val: Value = match searx_out {
+            marklet_core::registry::bash::ToolExecOutcome::Success(s) => {
+                serde_json::from_str(&s).unwrap()
+            }
+            other => panic!("expected searxng success, got {other:?}"),
+        };
+        assert_eq!(searx_val["results"][0]["source_id"], "S5");
+
+        // Verify all 5 emitted sources recorded on source_session
+        let sources = source_session.recorded_sources();
+        assert_eq!(sources.len(), 5);
+        assert_eq!(sources[0].kind, "web_search");
+    }
+
+    // A separate RunSourceSession does not see the prior session's search URL allowlist
+    let isolated_session = RunSourceSession::new_root();
+    assert!(!isolated_session.is_search_url_allowed(
         "https://93.184.216.34/docs/guide?q=rust"
     ));
 

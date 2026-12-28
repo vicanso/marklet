@@ -494,9 +494,7 @@ pub(super) async fn execute_ts_sandbox(
     let run_json = serde_json::to_string(&run_ctx_val).unwrap_or_else(|_| "{}".to_string());
 
     crate::ensure_tls_provider();
-    let conn_calls_handle = exec_ctx
-        .connection_calls
-        .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
+    let collector = exec_ctx.collector.clone();
     let bridge_deps = Arc::new(SandboxBridgeDeps {
         tool_name: config.name.clone(),
         tool_require_approval: config.require_approval,
@@ -514,11 +512,8 @@ pub(super) async fn execute_ts_sandbox(
         resolver: resolver.clone(),
         redactor: redactor.clone(),
         store: exec_ctx.store,
-        test_sandbox: exec_ctx.test_sandbox,
-        eval_sandbox: exec_ctx.eval_sandbox,
-        run_state: exec_ctx.run_state,
-        call_sources: exec_ctx.call_sources,
-        connection_calls: Some(conn_calls_handle.clone()),
+        sandbox: exec_ctx.sandbox,
+        collector: collector.clone(),
         rt_handle: tokio::runtime::Handle::current(),
     });
 
@@ -528,9 +523,7 @@ pub(super) async fn execute_ts_sandbox(
     let ws_hosts = workspace_allowed_hosts.to_vec();
     let tool_hosts = config.allowed_hosts.clone();
     let ws_config = exec_ctx.workspace_config;
-    let cancel_token = exec_ctx
-        .cancel_token
-        .or_else(|| exec_ctx.step_meta.and_then(|m| m.cancel_token));
+    let cancel_token = exec_ctx.cancel_token;
     let rt_handle = tokio::runtime::Handle::current();
 
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -551,7 +544,7 @@ pub(super) async fn execute_ts_sandbox(
     });
 
     if let Err(e) = dispatch_res {
-        let calls = conn_calls_handle.lock().map(|g| g.clone()).unwrap_or_default();
+        let calls = collector.connection_calls_snapshot();
         return TsExecResult {
             outcome: ToolExecOutcome::Error(redactor.redact_str(&e)),
             logs: Vec::new(),
@@ -561,7 +554,7 @@ pub(super) async fn execute_ts_sandbox(
     }
 
     let worker_res = reply_rx.await;
-    let calls = conn_calls_handle.lock().map(|g| g.clone()).unwrap_or_default();
+    let calls = collector.connection_calls_snapshot();
     let duration_ms = t0.elapsed().as_millis() as u64;
 
     match worker_res {

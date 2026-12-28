@@ -6,7 +6,7 @@ use crate::config::connections::ConnectionConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::{ToolConfig, ToolType};
 use crate::config::workflow::parse_approval_timeout;
-use crate::evolution::tools::{candidate_tool_defs, evolution_tool_kind, EvolutionToolKind};
+use super::ports::{candidate_tool_defs, evolution_tool_kind, EvolutionToolKind};
 
 use super::a2a::{A2aDiscoveredTool, A2aRegisteredToolKind};
 use super::builtins::{builtin_tool_defs, BUILTIN_APPROVAL, BUILTIN_EVOLVE};

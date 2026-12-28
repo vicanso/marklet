@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -13,9 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::ToolConfig;
 
-use super::bash::{
-    read_pipe_streaming, truncate_chars, SubprocessStreamSink, ToolExecOutcome,
-};
+use super::bash::{read_pipe_streaming, truncate_chars, ToolExecOutcome};
 use super::ts::{
     detect_ts_host_runtime, find_in_effective_path, format_output_value, load_ts_source,
     resolve_tool_env, resolve_ts_host_runtime, TsExecContext, TsExecResult,
@@ -282,16 +280,11 @@ pub(super) async fn execute_ts_host_detailed(
     run_ctx_val: Value,
 ) -> TsExecResult {
     let t0 = std::time::Instant::now();
-    let conn_calls_handle = exec_ctx
-        .connection_calls
-        .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
+    let collector = exec_ctx.collector.clone();
     let finish = |outcome: ToolExecOutcome, logs: Vec<String>| TsExecResult {
         outcome,
         logs,
-        connection_calls: conn_calls_handle
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default(),
+        connection_calls: collector.connection_calls_snapshot(),
         duration_ms: t0.elapsed().as_millis() as u64,
     };
 
@@ -308,10 +301,8 @@ pub(super) async fn execute_ts_host_detailed(
         }
     }
 
-    let cancel_token = exec_ctx
-        .cancel_token
-        .or_else(|| exec_ctx.step_meta.as_ref().and_then(|m| m.cancel_token.clone()));
-    let stream_sink = SubprocessStreamSink::from_step_meta(exec_ctx.step_meta.as_ref());
+    let cancel_token = exec_ctx.cancel_token;
+    let stream_sink = exec_ctx.stream_sink;
 
     let runtime = if host_runtime_override.is_some() {
         resolve_ts_host_runtime(host_runtime_override)
@@ -376,11 +367,8 @@ pub(super) async fn execute_ts_host_detailed(
         resolver: resolver.clone(),
         redactor: redactor.clone(),
         store: exec_ctx.store,
-        test_sandbox: exec_ctx.test_sandbox,
-        eval_sandbox: exec_ctx.eval_sandbox,
-        run_state: exec_ctx.run_state,
-        call_sources: exec_ctx.call_sources,
-        connection_calls: Some(conn_calls_handle.clone()),
+        sandbox: exec_ctx.sandbox,
+        collector: collector.clone(),
         rt_handle: tokio::runtime::Handle::current(),
     });
     let mut conn_kinds_map = Map::new();

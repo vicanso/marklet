@@ -25,7 +25,7 @@ use crate::llm::{
 };
 use crate::registry::bash::truncate_chars;
 use crate::registry::connections::{
-    emit_source, files::read_files_connection_raw_bytes, SourceRecord,
+    files::read_files_connection_raw_bytes, RunSourceSession, SourceRecord,
 };
 
 use super::super::events::{RunEvent, RunRecord, RunStatus, ToolCallTrace};
@@ -35,15 +35,15 @@ use super::budget_and_input::{
     check_workflow_token_budget, current_eval_sandbox, current_test_sandbox, is_cancelled,
     is_test_isolation_error, resolve_step_llm_model, wait_cancelled, ExecuteRunParams,
 };
+use super::call_exit::{build_mocked_llm_attempt_result, RunCallScope, StepCallExit};
 use super::citations::{verify_step_citations, CITATION_SYSTEM_PROMPT};
 use super::control_and_state::{AttemptOutcome, AttemptResult};
-use super::llm_tools::{
-    build_mocked_llm_attempt_result, collect_llm_step_tools, execute_llm_tool_call,
-};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_llm_attempt(
     params: &ExecuteRunParams,
+    run_scope: &RunCallScope,
+    step_exit: &StepCallExit<'_>,
     run_seed: &RunRecord,
     run_token_delta: &mut TokenUsage,
     step_def: &StepDefinition,
@@ -73,7 +73,7 @@ pub(super) async fn execute_llm_attempt(
         .and_then(|expanded| render_string_with_scope(&expanded, scope).map_err(|e| e.to_string()));
 
     let resolved_images_res = if rendered_prompt_res.is_ok() {
-        resolve_step_images(params, run, step_def, scope)
+        resolve_step_images(params, run, step_def, scope, run_scope.source_session())
     } else {
         Ok(Vec::new())
     };
@@ -116,6 +116,7 @@ pub(super) async fn execute_llm_attempt(
                 step_def,
                 summary,
                 &params.redactor,
+                run_scope.source_session(),
             );
         }
         if !sb.allow_real_llm {
@@ -225,8 +226,8 @@ pub(super) async fn execute_llm_attempt(
         }
     };
 
-    let (allowed_tools, wf_tool_map) = match collect_llm_step_tools(params, step_def).await {
-        Ok(pair) => pair,
+    let catalog = match step_exit.prepare_llm_callables().await {
+        Ok(cat) => cat,
         Err(err) => {
             return AttemptResult {
                 outcome: AttemptOutcome::FatalFailure {
@@ -304,7 +305,7 @@ pub(super) async fn execute_llm_attempt(
         let active_tools = if step_def.output_schema.is_some() {
             Vec::new()
         } else {
-            allowed_tools.clone()
+            catalog.tools.clone()
         };
 
         let (compacted_msgs, did_compact) =
@@ -479,49 +480,39 @@ pub(super) async fn execute_llm_attempt(
                     tool_call_id: None,
                 });
 
+                let round_exit = step_exit.llm_round(&catalog, round);
                 let futs = resp.tool_calls.iter().enumerate().map(|(tc_idx, tc)| {
-                    execute_llm_tool_call(
-                        params,
-                        run,
-                        step_def,
-                        &wf_tool_map,
-                        attempt_cancel,
-                        journal,
-                        pos_ctx,
-                        attempt_prefix,
-                        round,
-                        tc_idx,
-                        step_timer,
-                        tc.clone(),
-                    )
+                    round_exit.invoke_tool_call(run, tc_idx, tc.clone())
                 });
-
-                let results_opt = tokio::select! {
-                    _ = wait_cancelled(attempt_cancel) => None,
-                    r = join_all(futs) => Some(r),
-                };
-                let Some(results) = results_opt else {
+                let results = join_all(futs).await;
+                for outcome in results {
+                    run.total_tokens.add(&outcome.wf_tokens);
+                    run_token_delta.add(&outcome.wf_tokens);
+                    if let Some(trace_entry) = outcome.trace_entry {
+                        attempt_tool_calls.push(trace_entry);
+                    }
+                    messages.push(ChatMessage::tool(outcome.call_id, outcome.content));
+                    if aborted_outcome.is_none()
+                        && let Some(ab) = outcome.aborted
+                    {
+                        aborted_outcome = Some((ab.status, ab.error));
+                    }
+                }
+                if is_cancelled(attempt_cancel) {
                     let _ = params
                         .store
                         .update_run_status(&run.trace_id, RunStatus::Running)
                         .await;
                     params.approval_broker.cancel_for_trace(&run.trace_id).await;
-                    step_cancelled = true;
-                    break;
-                };
-                for (call_id, content, trace_entry, wf_tokens, aborted) in results {
-                    run.total_tokens.add(&wf_tokens);
-                    run_token_delta.add(&wf_tokens);
-                    attempt_tool_calls.push(trace_entry);
-                    messages.push(ChatMessage::tool(call_id, content));
-                    if aborted_outcome.is_none() && aborted.is_some() {
-                        aborted_outcome = aborted;
+                    if aborted_outcome.is_none() {
+                        step_cancelled = true;
                     }
+                    break;
                 }
                 if aborted_outcome.is_some() {
                     break;
                 }
-                if round + 1 == max_rounds && !allowed_tools.is_empty() {
+                if round + 1 == max_rounds && !catalog.tools.is_empty() {
                     messages.push(ChatMessage::user(format!(
                         "已达到当前步骤的最大工具调用轮数上限（{max_rounds} 轮）。请停止继续调用任何工具，直接基于上述已获取的工具结果进行完整、准确的总结输出；如有未覆盖到的部分请明确说明。"
                     )));
@@ -600,6 +591,7 @@ pub(super) async fn execute_llm_attempt(
             &final_text,
             parsed_json.as_ref(),
             &attempt_tool_calls,
+            run_scope.source_session(),
         ) {
             Ok(cits) => {
                 step_citations = cits;
@@ -650,6 +642,7 @@ fn resolve_step_images(
     run: &RunRecord,
     step_def: &StepDefinition,
     scope: &TemplateScope<'_>,
+    source_session: &RunSourceSession,
 ) -> Result<Vec<ImageAttachment>, String> {
     if step_def.images.is_empty() {
         return Ok(Vec::new());
@@ -711,7 +704,7 @@ fn resolve_step_images(
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(|s| s.to_string());
-                let _ = emit_source(SourceRecord {
+                let _ = source_session.emit_run_source(SourceRecord {
                     kind: "files".to_string(),
                     connection: Some(conn.name.clone()),
                     path: Some(rel_str),

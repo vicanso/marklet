@@ -393,9 +393,12 @@ async fn runner_delivers_multimodal_images_emits_files_source_and_enforces_webho
     store.upsert_workspace(&ws).await.unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(ws_dir.path())));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.path().to_path_buf()));
-    registry.attach_store(ws.id.clone(), store.clone()).await;
-    registry.attach_marklet_home(home.path().to_path_buf()).await;
+    let registry = Arc::new(
+        ToolRegistry::builder(ws_dir.path().to_path_buf())
+            .store(ws.id.clone(), store.clone())
+            .marklet_home(home.path().to_path_buf())
+            .build(),
+    );
     let tools_file = load_tools_file(ws_dir.path()).unwrap();
     registry.reload(ws_dir.path(), &tools_file, &resolver, &redactor).await;
 

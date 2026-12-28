@@ -19,12 +19,11 @@ use super::super::journal::{
 };
 use super::super::recovery::{ActiveTimerPauseGuard, PausableActiveTimer};
 use super::budget_and_input::{
-    current_ancestor_timers, current_eval_sandbox, current_test_sandbox, is_cancelled,
-    wait_cancelled, ExecuteRunParams,
+    current_eval_sandbox, current_test_sandbox, is_cancelled, wait_cancelled, ExecuteRunParams,
 };
+use super::call_exit::RunCallScope;
 use super::control_and_state::AttemptOutcome;
 use super::llm_exec::execute_llm_attempt;
-use super::tool_and_subworkflow::{execute_tool_attempt, execute_workflow_attempt};
 
 fn validate_sandbox_input_value(
     form_schema: &serde_json::Value,
@@ -76,6 +75,7 @@ fn validate_sandbox_input_value(
 
 async fn execute_input_step(
     params: &ExecuteRunParams,
+    run_scope: &RunCallScope,
     run_seed: &RunRecord,
     step_def: &StepDefinition,
     scope: &TemplateScope<'_>,
@@ -232,7 +232,7 @@ async fn execute_input_step(
             let _pause_guard = ActiveTimerPauseGuard::new(
                 Some(journal.workflow_timer.clone()),
                 None,
-                current_ancestor_timers(),
+                run_scope.ancestor_timers().to_vec(),
             );
             let _ = params
                 .store
@@ -267,7 +267,7 @@ async fn execute_input_step(
             let _pause_guard = ActiveTimerPauseGuard::new(
                 Some(journal.workflow_timer.clone()),
                 None,
-                current_ancestor_timers(),
+                run_scope.ancestor_timers().to_vec(),
             );
             let _ = params
                 .store
@@ -352,8 +352,10 @@ async fn execute_input_step(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_action_with_retry(
     params: &ExecuteRunParams,
+    run_scope: &RunCallScope,
     run_seed: &RunRecord,
     step_def: &StepDefinition,
     scope: &TemplateScope<'_>,
@@ -370,7 +372,9 @@ pub(super) async fn execute_action_with_retry(
     TokenUsage,
 ) {
     if step_def.step_type == StepType::Input {
-        let outcome = execute_input_step(params, run_seed, step_def, scope, journal, pos_ctx).await;
+        let outcome =
+            execute_input_step(params, run_scope, run_seed, step_def, scope, journal, pos_ctx)
+                .await;
         return (
             outcome,
             1,
@@ -447,70 +451,46 @@ pub(super) async fn execute_action_with_retry(
             call_id_prefix.to_string()
         };
 
-        let step_exec_meta = crate::registry::connections::StepExecMeta {
-            trace_id: run_seed.trace_id.clone(),
-            session_id: run_seed.session_id.clone(),
-            step_id: step_def.id.clone(),
-            attempt,
-            cancel_token: attempt_cancel_opt.clone(),
-            events_tx: Some(params.events_tx.clone()),
-            step_timeout_ms: timeout_ms_opt,
-        };
         let mut attempt_run_delta = TokenUsage::default();
-        let res = crate::registry::connections::ACTIVE_STEP_EXEC_META
-            .scope(step_exec_meta, async {
-                match step_def.step_type {
-                    StepType::Tool => {
-                        Box::pin(execute_tool_attempt(
-                            params,
-                            run_seed,
-                            step_def,
-                            scope,
-                            attempt_call_id,
-                            &attempt_cancel_opt,
-                            journal,
-                            pos_ctx,
-                            &attempt_prefix,
-                            Some(&step_active_timer),
-                        ))
-                        .await
-                    }
-                    StepType::Llm => {
-                        Box::pin(execute_llm_attempt(
-                            params,
-                            run_seed,
-                            &mut attempt_run_delta,
-                            step_def,
-                            scope,
-                            model_name,
-                            &attempt_cancel_opt,
-                            journal,
-                            pos_ctx,
-                            &attempt_prefix,
-                            Some(&step_active_timer),
-                        ))
-                        .await
-                    }
-                    StepType::Workflow => {
-                        Box::pin(execute_workflow_attempt(
-                            params,
-                            run_seed,
-                            step_def,
-                            scope,
-                            &attempt_cancel_opt,
-                            journal,
-                            pos_ctx,
-                            &attempt_prefix,
-                            Some(&step_active_timer),
-                        ))
-                        .await
-                    }
-                    StepType::Input | StepType::Branch | StepType::End => {
-                        unreachable!("non-retryable step types handled before retry loop")
-                    }
-                }
-            })
-            .await;
+        let step_exit = run_scope.step_attempt(
+            params,
+            step_def,
+            pos_ctx,
+            attempt,
+            &attempt_prefix,
+            timeout_ms_opt,
+            Some(&step_active_timer),
+            &attempt_cancel_opt,
+        );
+        let res = match step_def.step_type {
+            StepType::Tool => {
+                Box::pin(step_exit.execute_tool_step(run_seed, scope, attempt_call_id)).await
+            }
+            StepType::Llm => {
+                Box::pin(execute_llm_attempt(
+                    params,
+                    run_scope,
+                    &step_exit,
+                    run_seed,
+                    &mut attempt_run_delta,
+                    step_def,
+                    scope,
+                    model_name,
+                    &attempt_cancel_opt,
+                    journal,
+                    pos_ctx,
+                    &attempt_prefix,
+                    Some(&step_active_timer),
+                ))
+                .await
+            }
+            StepType::Workflow => {
+                Box::pin(step_exit.execute_workflow_step(run_seed, scope)).await
+            }
+            StepType::Input | StepType::Branch | StepType::End => {
+                unreachable!("non-retryable step types handled before retry loop")
+            }
+        };
 
         if let Some(handle) = timeout_handle {
             handle.abort();

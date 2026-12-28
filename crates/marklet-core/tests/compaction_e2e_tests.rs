@@ -246,7 +246,7 @@ Diagnose the failing trace: {{input.question}}
     let tools_file = load_tools_file(ws_dir.path()).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(ws_dir.path())));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.path().to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.path().to_path_buf()));
     registry
         .reload(ws_dir.path(), &tools_file, &resolver, &redactor)
         .await;
@@ -361,7 +361,7 @@ LAST_IN={{input.msg}}
     };
     store.upsert_workspace(&ws).await.unwrap();
 
-    let registry = Arc::new(ToolRegistry::new(ws_dir.path().to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.path().to_path_buf()));
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(ws_dir.path())));
     let redactor = Arc::new(SecretRedactor::new());
     let (events_tx, _) = broadcast::channel(64);

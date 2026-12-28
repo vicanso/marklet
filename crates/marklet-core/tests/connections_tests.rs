@@ -211,7 +211,7 @@ async fn run_wf(
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.to_path_buf()));
     registry.reload(ws_dir, &tools_file, &resolver, &redactor).await;
     let models = load_models_for_workspace(home.path(), Some(ws_dir)).unwrap();
     let wf = parse_workflow_markdown(wf_md).unwrap();
@@ -635,7 +635,7 @@ async fn sql_sqlite_execution_truncation_readonly_and_timeout() {
 
     let resolver = SecretResolver::new(ws.to_path_buf(), Some(ws));
     let redactor = SecretRedactor::new();
-    let registry = ToolRegistry::new(ws.to_path_buf());
+    let registry = ToolRegistry::standalone(ws.to_path_buf());
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
 
     let (res, sources) = registry
@@ -782,7 +782,7 @@ async fn connection_http_and_derived_request_enforce_methods_size_headers_and_re
 
     let resolver = SecretResolver::new(ws.to_path_buf(), Some(ws));
     let redactor = SecretRedactor::new();
-    let registry = ToolRegistry::new(ws.to_path_buf());
+    let registry = ToolRegistry::standalone(ws.to_path_buf());
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
 
     // 1. Declarative HTTP tool bound to connection joins /v1 + /customers/42, injects auth, and redacts leaked secret
@@ -941,7 +941,7 @@ async fn connection_http_pagination_enforces_host_isolation_and_emits_page_sourc
 
     let resolver = SecretResolver::new(ws.to_path_buf(), Some(ws));
     let redactor = SecretRedactor::new();
-    let registry = ToolRegistry::new(ws.to_path_buf());
+    let registry = ToolRegistry::standalone(ws.to_path_buf());
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
 
     let (ok_out, sources) = registry
@@ -998,7 +998,7 @@ async fn files_connection_containment_symlinks_csv_xlsx_and_write() {
 
     let resolver = SecretResolver::new(ws.clone(), Some(&ws));
     let redactor = SecretRedactor::new();
-    let registry = ToolRegistry::new(ws.clone());
+    let registry = ToolRegistry::standalone(ws.clone());
     registry
         .reload(&ws, &load_tools_file(&ws).unwrap(), &resolver, &redactor)
         .await;
@@ -1090,7 +1090,7 @@ async fn files_connection_containment_symlinks_csv_xlsx_and_write() {
         serde_yaml::to_string(&conns_with_tilde).unwrap(),
     )
     .unwrap();
-    let tilde_reg = ToolRegistry::new(ws.clone());
+    let tilde_reg = ToolRegistry::standalone(ws.clone());
     tilde_reg
         .reload(&ws, &load_tools_file(&ws).unwrap(), &resolver, &redactor)
         .await;
@@ -1158,7 +1158,7 @@ async fn builtin_tools_and_web_fetch_allowlist_and_wire_names() {
     .unwrap();
     let resolver = SecretResolver::new(ws.to_path_buf(), Some(ws));
     let redactor = SecretRedactor::new();
-    let registry = ToolRegistry::new(ws.to_path_buf());
+    let registry = ToolRegistry::standalone(ws.to_path_buf());
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
 
     // 1. builtin.now + §4.7.3 range keywords
@@ -1431,7 +1431,7 @@ async fn test_sandbox_honors_readonly_builtins_vs_write_connection() {
 
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &load_tools_file(&ws_dir).unwrap(), &resolver, &redactor)
         .await;
@@ -1700,9 +1700,12 @@ async fn builtin_kv_and_notify_work_in_workflows_and_sandboxes() {
     redactor.register("top_secret_token");
 
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
-    registry.attach_store(ws.id.clone(), store.clone()).await;
-    registry.attach_marklet_home(home.path().to_path_buf()).await;
+    let registry = Arc::new(
+        ToolRegistry::builder(ws_dir.clone())
+            .store(ws.id.clone(), store.clone())
+            .marklet_home(home.path().to_path_buf())
+            .build(),
+    );
     registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
 
     // 1. Direct builtin.kv set / get / dedup / delete / validation
@@ -1859,7 +1862,7 @@ steps:
 "#;
     let wf = parse_workflow_markdown(wf_md).unwrap();
     let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
-    registry.attach_models(models.clone()).await;
+    registry.set_models(models.clone()).await;
 
     let test_yaml = r#"
 name: scriptless_notify_case
@@ -2098,10 +2101,11 @@ async fn files_connection_pdf_append_move_delete_and_ts_sandbox() {
     let resolver = SecretResolver::new(home.clone(), Some(&ws));
     let redactor = SecretRedactor::new();
     let store = Arc::new(TursoStore::open(&home.join("state.db")).await.unwrap());
-    let registry = Arc::new(ToolRegistry::new(ws.clone()));
-    registry
-        .attach_store("ws_files_eval".to_string(), store.clone())
-        .await;
+    let registry = Arc::new(
+        ToolRegistry::builder(ws.clone())
+            .store("ws_files_eval".to_string(), store.clone())
+            .build(),
+    );
     registry
         .reload(&ws, &load_tools_file(&ws).unwrap(), &resolver, &redactor)
         .await;
@@ -2264,7 +2268,8 @@ async fn files_connection_pdf_append_move_delete_and_ts_sandbox() {
     assert!(dts.contains("delete(path: string)"), "{dts}");
 
     let ts_pdf = registry
-        .execute_tool_detailed("ts_files_unapproved", &json!({ "mode": "pdf" }), &resolver, &redactor, None)
+        .call("ts_files_unapproved", &json!({ "mode": "pdf" }), &resolver, &redactor)
+        .detailed()
         .await;
     assert!(ts_pdf.outcome.is_ok(), "{:?}", ts_pdf.outcome);
     let ts_pdf_v: Value = serde_json::from_str(&ts_pdf.outcome.into_tool_content()).unwrap();
@@ -2272,20 +2277,21 @@ async fn files_connection_pdf_append_move_delete_and_ts_sandbox() {
     assert_eq!(ts_pdf_v["pageCount"], 1);
 
     let ts_rw = registry
-        .execute_tool_detailed(
+        .call(
             "ts_files_unapproved",
             &json!({ "mode": "append_and_move" }),
             &resolver,
             &redactor,
-            None,
         )
+        .detailed()
         .await;
     assert!(ts_rw.outcome.is_ok(), "{:?}", ts_rw.outcome);
     assert_eq!(std::fs::read_to_string(root.join("ts/moved.txt")).unwrap(), "alpha\nbeta");
 
     // Unapproved TS tool cannot invoke ctx.conn().delete without allow_unapproved_delete
     let ts_del_blocked = registry
-        .execute_tool_detailed("ts_files_unapproved", &json!({ "mode": "delete" }), &resolver, &redactor, None)
+        .call("ts_files_unapproved", &json!({ "mode": "delete" }), &resolver, &redactor)
+        .detailed()
         .await;
     assert!(!ts_del_blocked.outcome.is_ok());
     assert!(
@@ -2295,7 +2301,8 @@ async fn files_connection_pdf_append_move_delete_and_ts_sandbox() {
 
     // Approved TS tool CAN delete
     let ts_del_ok = registry
-        .execute_tool_detailed("ts_files_approved", &json!({ "mode": "delete" }), &resolver, &redactor, None)
+        .call("ts_files_approved", &json!({ "mode": "delete" }), &resolver, &redactor)
+        .detailed()
         .await;
     assert!(ts_del_ok.outcome.is_ok(), "{:?}", ts_del_ok.outcome);
     assert!(!root.join("ts/moved.txt").exists());

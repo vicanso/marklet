@@ -415,7 +415,7 @@ async fn verify_candidate_inner(
         }
     };
 
-    let cand_registry = Arc::new(ToolRegistry::new(cand_dir.clone()));
+    let cand_registry = Arc::new(ToolRegistry::standalone(cand_dir.clone()));
     if let Some(ref tf) = effective_tools_file {
         cand_registry.load_local_and_seed_mcp(&cand_dir, tf).await;
     }
@@ -727,19 +727,18 @@ async fn verify_candidate_inner(
         path: cand_dir.to_string_lossy().to_string(),
         created_at: workspace.created_at.clone(),
     };
-    let live_registry = Arc::new(ToolRegistry::new(cand_dir.clone()));
-    live_registry
-        .attach_store(workspace.id.clone(), ephemeral_store.clone())
-        .await;
-    live_registry
-        .attach_marklet_home(marklet_home.to_path_buf())
-        .await;
+    let live_registry = Arc::new(
+        ToolRegistry::builder(cand_dir.clone())
+            .store(workspace.id.clone(), ephemeral_store.clone())
+            .marklet_home(marklet_home.to_path_buf())
+            .models(effective_models.clone())
+            .build(),
+    );
     if let Some(ref tf) = effective_tools_file {
         live_registry
             .reload(&cand_dir, tf, resolver, redactor)
             .await;
     }
-    live_registry.attach_models(effective_models.clone()).await;
 
     let resolver_arc = Arc::new(resolver.clone());
     let redactor_arc = Arc::new(redactor.clone());

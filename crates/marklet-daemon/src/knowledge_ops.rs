@@ -142,7 +142,7 @@ impl DaemonState {
             query,
             top_k,
             path_prefix,
-            false,
+            None,
         )
         .await
         .map_err(map_knowledge_err)

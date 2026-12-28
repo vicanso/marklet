@@ -605,21 +605,26 @@ async fn ctx_conn_security_sources_and_kv_persistence_and_test_isolation() {
     .unwrap();
     let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
-    registry.attach_store(ws_rec.id.clone(), store.clone()).await;
-    registry.attach_marklet_home(ws.to_path_buf()).await;
+    let registry = Arc::new(
+        ToolRegistry::builder(ws.to_path_buf())
+            .store(ws_rec.id.clone(), store.clone())
+            .marklet_home(ws.to_path_buf())
+            .build(),
+    );
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
 
     // 1. Undeclared ctx.conn rejects
     let und = registry
-        .execute_tool_detailed("undeclared_conn", &json!({}), &resolver, &redactor, None)
+        .call("undeclared_conn", &json!({}), &resolver, &redactor)
+        .detailed()
         .await;
     assert!(!und.outcome.is_ok());
     assert!(und.outcome.into_tool_content().contains("connection_not_declared"));
 
     // 2. Write SQL on read connection rejects
     let ro_wr = registry
-        .execute_tool_detailed("ro_sql_write", &json!({}), &resolver, &redactor, None)
+        .call("ro_sql_write", &json!({}), &resolver, &redactor)
+        .detailed()
         .await;
     assert!(!ro_wr.outcome.is_ok());
     assert!(ro_wr
@@ -629,26 +634,26 @@ async fn ctx_conn_security_sources_and_kv_persistence_and_test_isolation() {
 
     // 3. Path traversal + symlink escape on FilesConn
     let esc1 = registry
-        .execute_tool_detailed(
+        .call(
             "path_escape",
             &json!({"path": "../outside_secret.txt"}),
             &resolver,
             &redactor,
-            None,
         )
+        .detailed()
         .await;
     assert!(!esc1.outcome.is_ok());
     assert!(esc1.outcome.into_tool_content().contains("path_outside_root"));
     #[cfg(unix)]
     {
         let esc2 = registry
-            .execute_tool_detailed(
+            .call(
                 "path_escape",
                 &json!({"path": "escape_link.txt"}),
                 &resolver,
                 &redactor,
-                None,
             )
+            .detailed()
             .await;
         assert!(!esc2.outcome.is_ok());
         assert!(esc2.outcome.into_tool_content().contains("path_outside_root"));
@@ -656,32 +661,33 @@ async fn ctx_conn_security_sources_and_kv_persistence_and_test_isolation() {
 
     // 4. KV validation errors
     let no_ttl = registry
-        .execute_tool_detailed(
+        .call(
             "kv_and_conn",
             &json!({"mode": "no_ttl"}),
             &resolver,
             &redactor,
-            None,
         )
+        .detailed()
         .await;
     assert!(!no_ttl.outcome.is_ok());
     assert!(no_ttl.outcome.into_tool_content().contains("kv_ttl_required"));
 
     let bad_ttl = registry
-        .execute_tool_detailed(
+        .call(
             "kv_and_conn",
             &json!({"mode": "bad_ttl"}),
             &resolver,
             &redactor,
-            None,
         )
+        .detailed()
         .await;
     assert!(!bad_ttl.outcome.is_ok());
     assert!(bad_ttl.outcome.into_tool_content().contains("kv_invalid_ttl"));
 
     // 5. Production persistence across two calls + sources & connection_calls
     let run1 = registry
-        .execute_tool_detailed("kv_and_conn", &json!({}), &resolver, &redactor, None)
+        .call("kv_and_conn", &json!({}), &resolver, &redactor)
+        .detailed()
         .await;
     assert!(run1.outcome.is_ok(), "{}", run1.outcome.clone().into_tool_content());
     let v1: Value = serde_json::from_str(&run1.outcome.into_tool_content()).unwrap();
@@ -693,7 +699,8 @@ async fn ctx_conn_security_sources_and_kv_persistence_and_test_isolation() {
     assert_eq!(run1.logs, vec!["kv_next 1".to_string()]);
 
     let run2 = registry
-        .execute_tool_detailed("kv_and_conn", &json!({}), &resolver, &redactor, None)
+        .call("kv_and_conn", &json!({}), &resolver, &redactor)
+        .detailed()
         .await;
     let v2: Value = serde_json::from_str(&run2.outcome.into_tool_content()).unwrap();
     assert_eq!(v2["before"], 1);
@@ -834,7 +841,7 @@ async fn ctx_signal_abort_grace_and_host_scope() {
     let resolver = SecretResolver::new(ws.to_path_buf(), Some(ws));
     let redactor = SecretRedactor::new();
 
-    let registry = ToolRegistry::new(ws.to_path_buf());
+    let registry = ToolRegistry::standalone(ws.to_path_buf());
     let tools = ToolsYamlFile {
         sandbox_network: Default::default(),
         tools: vec![make_ts_tool(
@@ -864,7 +871,9 @@ export default async function (_input, ctx) {
         tok_fire.cancel();
     });
     let det = registry
-        .execute_tool_detailed("graceful_abort", &json!({}), &resolver, &redactor, Some(token))
+        .call("graceful_abort", &json!({}), &resolver, &redactor)
+        .cancel_token(token)
+        .detailed()
         .await;
     assert!(det.outcome.is_ok(), "{}", det.outcome.into_tool_content());
     let val: Value = serde_json::from_str(&det.outcome.into_tool_content()).unwrap();
@@ -1001,15 +1010,19 @@ async fn ctx_kv_nx_workspace_scope_and_eval_sandbox_isolation() {
     let tools_file = load_tools_file(ws).unwrap();
     let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
-    registry.attach_store(ws_rec.id.clone(), store.clone()).await;
-    registry.attach_marklet_home(ws.to_path_buf()).await;
     let models = load_models_for_workspace(ws, Some(ws)).unwrap();
-    registry.attach_models(models.clone()).await;
+    let registry = Arc::new(
+        ToolRegistry::builder(ws.to_path_buf())
+            .store(ws_rec.id.clone(), store.clone())
+            .marklet_home(ws.to_path_buf())
+            .models(models.clone())
+            .build(),
+    );
     registry.load_local_and_seed_mcp(ws, &tools_file).await;
 
     let w_res = registry
-        .execute_tool_detailed("kv_writer", &json!({}), &resolver, &redactor, None)
+        .call("kv_writer", &json!({}), &resolver, &redactor)
+        .detailed()
         .await;
     assert!(w_res.outcome.is_ok(), "{}", w_res.outcome.into_tool_content());
     let wv: Value = serde_json::from_str(&w_res.outcome.into_tool_content()).unwrap();
@@ -1017,7 +1030,8 @@ async fn ctx_kv_nx_workspace_scope_and_eval_sandbox_isolation() {
     assert_eq!(wv["second"], json!(false));
 
     let r_res = registry
-        .execute_tool_detailed("kv_reader", &json!({}), &resolver, &redactor, None)
+        .call("kv_reader", &json!({}), &resolver, &redactor)
+        .detailed()
         .await;
     assert!(r_res.outcome.is_ok(), "{}", r_res.outcome.into_tool_content());
     let rv: Value = serde_json::from_str(&r_res.outcome.into_tool_content()).unwrap();
@@ -1222,15 +1236,17 @@ async fn host_ts_tool_bridges_ctx_kv_and_ctx_conn_and_validates_requires_bins() 
 
     let resolver = SecretResolver::new(home.clone(), Some(&ws));
     let redactor = SecretRedactor::new();
-    let registry = ToolRegistry::new(ws.clone());
-    registry.attach_store(ws_rec.id.clone(), store.clone()).await;
-    registry.attach_marklet_home(home.clone()).await;
+    let registry = ToolRegistry::builder(ws.clone())
+        .store(ws_rec.id.clone(), store.clone())
+        .marklet_home(home.clone())
+        .build();
     registry
         .reload_with_connections(&ws, &tools, conns.clone(), Default::default(), &resolver, &redactor)
         .await;
 
     let res = registry
-        .execute_tool_detailed("host_bridge_probe", &json!({}), &resolver, &redactor, None)
+        .call("host_bridge_probe", &json!({}), &resolver, &redactor)
+        .detailed()
         .await;
     srv.abort();
     assert!(res.outcome.is_ok(), "{res:?}");
@@ -1247,13 +1263,13 @@ async fn host_ts_tool_bridges_ctx_kv_and_ctx_conn_and_validates_requires_bins() 
     assert_eq!(res.connection_calls.len(), 2, "{:?}", res.connection_calls);
 
     let denied = registry
-        .execute_tool_detailed(
+        .call(
             "host_bridge_probe",
             &json!({ "testUndeclared": true }),
             &resolver,
             &redactor,
-            None,
         )
+        .detailed()
         .await;
     assert!(!denied.outcome.is_ok(), "{denied:?}");
     assert!(

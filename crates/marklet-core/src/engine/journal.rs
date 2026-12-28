@@ -1044,39 +1044,4 @@ impl RunJournalSession {
         }
         self.persist_active_exec_ms().await;
     }
-
-    /// Re-registers replayed `SourceRecord`s into the current `RunTaskState` so downstream
-    /// live calls and citation checks see consistent source IDs.
-    pub fn replay_recorded_sources(sources: &[SourceRecord]) {
-        if sources.is_empty() {
-            return;
-        }
-        if let Some(state) = crate::registry::connections::current_run_state() {
-            match &state.source_scope {
-                crate::registry::connections::SourceScope::Direct(counter) => {
-                    for src in sources {
-                        if let Some(n) = src
-                            .id
-                            .strip_prefix('S')
-                            .and_then(|s| s.parse::<usize>().ok())
-                        {
-                            counter.fetch_max(n.saturating_add(1), Ordering::SeqCst);
-                        } else {
-                            counter.fetch_add(1, Ordering::SeqCst);
-                        }
-                        if let Some(root_list) = &state.run_sources {
-                            if let Ok(mut guard) = root_list.lock() {
-                                guard.push(src.clone());
-                            }
-                        }
-                    }
-                }
-                crate::registry::connections::SourceScope::Buffered(buf) => {
-                    for src in sources {
-                        buf.record_replayed(src.clone());
-                    }
-                }
-            }
-        }
-    }
 }

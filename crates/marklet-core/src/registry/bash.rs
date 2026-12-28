@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use regex::Regex;
@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::template::value_to_display_string;
 use crate::config::tools::ToolConfig;
+use crate::registry::ports::ToolStreamSink;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ToolExecOutcome {
@@ -152,62 +153,11 @@ pub fn is_inline_shell_script_arg(
     )
 }
 
-#[derive(Clone)]
-pub(crate) struct SubprocessStreamSink {
-    pub trace_id: String,
-    pub session_id: String,
-    pub step_id: String,
-    pub events_tx: tokio::sync::broadcast::Sender<crate::engine::events::RunEvent>,
-}
-
-impl SubprocessStreamSink {
-    pub(crate) fn from_step_meta(
-        meta: Option<&crate::registry::connections::StepExecMeta>,
-    ) -> Option<Self> {
-        let m = meta?;
-        let tx = m.events_tx.clone()?;
-        if m.trace_id.is_empty() || m.step_id.is_empty() {
-            return None;
-        }
-        Some(Self {
-            trace_id: m.trace_id.clone(),
-            session_id: m.session_id.clone(),
-            step_id: m.step_id.clone(),
-            events_tx: tx,
-        })
-    }
-
-    pub(crate) fn emit(&self, delta: String) {
-        if delta.is_empty() {
-            return;
-        }
-        let _ = self
-            .events_tx
-            .send(crate::engine::events::RunEvent::StepStreamDelta {
-                trace_id: self.trace_id.clone(),
-                session_id: self.session_id.clone(),
-                step_id: self.step_id.clone(),
-                delta,
-            });
-    }
-}
-
-fn suffix_prefix_len(text: &str, marker: &str) -> usize {
-    let max_check = text.len().min(marker.len().saturating_sub(1));
-    for len in (1..=max_check).rev() {
-        let start = text.len() - len;
-        if text.is_char_boundary(start) && marker.starts_with(&text[start..]) {
-            return len;
-        }
-    }
-    0
-}
-
 fn flush_secret_buffered(
     chunk: &str,
     force_eof: bool,
     redactor: Option<&SecretRedactor>,
-    sink: &SubprocessStreamSink,
+    sink: &dyn ToolStreamSink,
     secret_pending: &mut String,
 ) {
     if !chunk.is_empty() {
@@ -222,7 +172,7 @@ fn flush_secret_buffered(
     };
     if force_eof {
         secret_pending.clear();
-        sink.emit(redacted);
+        sink.on_stream_delta(redacted);
         return;
     }
     let hold = redactor
@@ -230,7 +180,7 @@ fn flush_secret_buffered(
         .unwrap_or(0);
     let split_at = redacted.len().saturating_sub(hold);
     if split_at > 0 {
-        sink.emit(redacted[..split_at].to_string());
+        sink.on_stream_delta(redacted[..split_at].to_string());
     }
     *secret_pending = redacted[split_at..].to_string();
 }
@@ -243,7 +193,7 @@ fn push_filtered_text(
     marker_pending: &mut String,
     in_marker_line: &mut bool,
     redactor: Option<&SecretRedactor>,
-    sink: &SubprocessStreamSink,
+    sink: &dyn ToolStreamSink,
     secret_pending: &mut String,
 ) {
     let Some(marker) = suppress_marker else {
@@ -295,10 +245,21 @@ fn push_filtered_text(
     }
 }
 
+fn suffix_prefix_len(text: &str, marker: &str) -> usize {
+    let max_check = text.len().min(marker.len().saturating_sub(1));
+    for len in (1..=max_check).rev() {
+        let start = text.len() - len;
+        if text.is_char_boundary(start) && marker.starts_with(&text[start..]) {
+            return len;
+        }
+    }
+    0
+}
+
 pub(crate) async fn read_pipe_streaming<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     redactor: Option<SecretRedactor>,
-    sink: Option<SubprocessStreamSink>,
+    sink: Option<Arc<dyn ToolStreamSink>>,
     suppress_marker: Option<&'static str>,
 ) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
@@ -332,7 +293,7 @@ pub(crate) async fn read_pipe_streaming<R: tokio::io::AsyncRead + Unpin>(
                                     &mut marker_pending,
                                     &mut in_marker_line,
                                     redactor.as_ref(),
-                                    &sink,
+                                    sink.as_ref(),
                                     &mut secret_pending,
                                 );
                             }
@@ -350,7 +311,7 @@ pub(crate) async fn read_pipe_streaming<R: tokio::io::AsyncRead + Unpin>(
                                         &mut marker_pending,
                                         &mut in_marker_line,
                                         redactor.as_ref(),
-                                        &sink,
+                                        sink.as_ref(),
                                         &mut secret_pending,
                                     );
                                 }
@@ -368,7 +329,7 @@ pub(crate) async fn read_pipe_streaming<R: tokio::io::AsyncRead + Unpin>(
                                         &mut marker_pending,
                                         &mut in_marker_line,
                                         redactor.as_ref(),
-                                        &sink,
+                                        sink.as_ref(),
                                         &mut secret_pending,
                                     );
                                     utf8_pending.drain(..valid_up_to + bad_len);
@@ -390,7 +351,7 @@ pub(crate) async fn read_pipe_streaming<R: tokio::io::AsyncRead + Unpin>(
             &mut marker_pending,
             &mut in_marker_line,
             redactor.as_ref(),
-            &sink,
+            sink.as_ref(),
             &mut secret_pending,
         );
     } else {
@@ -401,7 +362,7 @@ pub(crate) async fn read_pipe_streaming<R: tokio::io::AsyncRead + Unpin>(
             &mut marker_pending,
             &mut in_marker_line,
             redactor.as_ref(),
-            &sink,
+            sink.as_ref(),
             &mut secret_pending,
         );
     }
@@ -424,7 +385,7 @@ pub(crate) async fn execute_bash_tool_with_stream(
     workspace_dir: &Path,
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
-    stream_sink: Option<SubprocessStreamSink>,
+    stream_sink: Option<Arc<dyn ToolStreamSink>>,
     cancel_token: Option<CancellationToken>,
 ) -> ToolExecOutcome {
     let effective_params = config.effective_parameters();
@@ -1101,17 +1062,22 @@ mod tests {
 
     #[tokio::test]
     async fn read_pipe_streaming_handles_split_utf8_secrets_and_ts_marker() {
+        use std::sync::Mutex;
         use tokio::io::AsyncWriteExt;
+
+        struct CollectingSink(Arc<Mutex<String>>);
+        impl ToolStreamSink for CollectingSink {
+            fn on_stream_delta(&self, redacted_delta: String) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push_str(&redacted_delta);
+                }
+            }
+        }
 
         let redactor = SecretRedactor::new();
         redactor.register("sk-split-secret-12345");
-        let (tx, mut rx) = tokio::sync::broadcast::channel(32);
-        let sink = SubprocessStreamSink {
-            trace_id: "trc_pipe".to_string(),
-            session_id: "sess_pipe".to_string(),
-            step_id: "step_pipe".to_string(),
-            events_tx: tx,
-        };
+        let captured = Arc::new(Mutex::new(String::new()));
+        let sink: Arc<dyn ToolStreamSink> = Arc::new(CollectingSink(captured.clone()));
 
         let (mut writer, reader) = tokio::io::duplex(64);
         let task = tokio::spawn(async move {
@@ -1134,12 +1100,7 @@ mod tests {
         let raw = task.await.unwrap();
         assert!(String::from_utf8_lossy(&raw).contains("__MARKLET_TS_RESULT__:"));
 
-        let mut combined = String::new();
-        while let Ok(evt) = rx.try_recv() {
-            if let crate::engine::events::RunEvent::StepStreamDelta { delta, .. } = evt {
-                combined.push_str(&delta);
-            }
-        }
+        let combined = captured.lock().unwrap().clone();
         assert!(combined.contains("中文"), "expected intact CJK: {combined:?}");
         assert!(combined.contains("tok=[REDACTED]! "), "expected redacted secret: {combined:?}");
         assert!(!combined.contains("sk-split-secret-12345"), "secret leaked: {combined:?}");

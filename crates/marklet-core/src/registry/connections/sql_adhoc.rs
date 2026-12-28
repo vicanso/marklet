@@ -15,7 +15,7 @@ use super::sql_drivers::run_driver_query;
 pub use super::sql_introspect::{
     introspect_live_sql_schema, IntrospectedColumn, IntrospectedTable, SqlIntrospectResult,
 };
-use super::{emit_source, redact_json_strings, resolve_connection_secret_str, SourceRecord};
+use super::{redact_json_strings, resolve_connection_secret_str, SourceRecord, ToolCallCollector};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SqlCallTraceMeta {
@@ -207,6 +207,7 @@ pub async fn execute_adhoc_query(
     workspace_dir: &Path,
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
+    collector: &ToolCallCollector,
 ) -> (ToolExecOutcome, Option<SqlCallTraceMeta>) {
     if let Err(err) = validate_tool_args(&query_input_schema(), args) {
         return (ToolExecOutcome::ValidationError(err), None);
@@ -293,7 +294,7 @@ pub async fn execute_adhoc_query(
     let preview = Value::Array(rows_slice.iter().take(20).cloned().collect());
     let redacted_sql = redactor.redact_str(&validated.executed_sql);
 
-    let source_id = emit_source(SourceRecord {
+    let source_id = collector.emit_source(SourceRecord {
         kind: "sql".to_string(),
         connection: Some(conn.name.clone()),
         statement: Some(redacted_sql.clone()),

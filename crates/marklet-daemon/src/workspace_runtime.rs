@@ -910,13 +910,13 @@ impl DaemonState {
             )
             .await;
 
-        let registry = Arc::new(ToolRegistry::new(cfg.ws_dir.clone()));
-        registry
-            .attach_store(workspace_id.to_string(), self.store.clone())
-            .await;
-        registry
-            .attach_marklet_home(self.marklet_home.clone())
-            .await;
+        let registry = Arc::new(
+            ToolRegistry::builder(cfg.ws_dir.clone())
+                .store(workspace_id.to_string(), self.store.clone())
+                .marklet_home(self.marklet_home.clone())
+                .models(cfg.models.clone())
+                .build(),
+        );
         registry
             .a2a_pool()
             .client()
@@ -927,7 +927,6 @@ impl DaemonState {
             .client()
             .set_self_egress_hash(self.self_egress_hash.read().await.clone())
             .await;
-        registry.attach_models(cfg.models.clone()).await;
         registry
             .load_local_and_seed_mcp(&cfg.ws_dir, &cfg.tools_file)
             .await;
@@ -1118,10 +1117,13 @@ impl DaemonState {
         let registry = if let Some(prev) = prev_rt.as_ref() {
             prev.registry.clone()
         } else {
-            let r = Arc::new(ToolRegistry::new(cfg.ws_dir.clone()));
-            r.attach_store(workspace_id.to_string(), self.store.clone())
-                .await;
-            r.attach_marklet_home(self.marklet_home.clone()).await;
+            let r = Arc::new(
+                ToolRegistry::builder(cfg.ws_dir.clone())
+                    .store(workspace_id.to_string(), self.store.clone())
+                    .marklet_home(self.marklet_home.clone())
+                    .models(cfg.models.clone())
+                    .build(),
+            );
             r.a2a_pool()
                 .client()
                 .set_agent_id_override(self.cli_agent_id_override.read().await.clone())
@@ -1143,7 +1145,7 @@ impl DaemonState {
                 &cfg.redactor,
             )
             .await;
-        registry.attach_models(cfg.models.clone()).await;
+        registry.set_models(cfg.models.clone()).await;
 
         let connections_changed = prev_rt
             .as_ref()

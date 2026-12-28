@@ -12,16 +12,13 @@ use crate::config::preferences::load_preferences_with_status;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::workflow::parse_kv_ttl_ms;
 use crate::config::workspace::{resolve_zoned_now, WorkspaceConfig};
-use crate::engine::runner::{current_eval_sandbox, current_test_sandbox};
 use crate::notify::{NativeSystemNotifier, NotifyDispatchOutcome, SystemNotification, SystemNotifier};
 use crate::registry::bash::{validate_tool_args, ToolExecOutcome};
 use crate::registry::builtins_search::exec_builtin_web_search;
 use crate::registry::builtins_table::exec_builtin_render_table;
 use crate::registry::builtins_time::compute_time_range;
-use crate::registry::connections::{
-    current_run_state, current_run_store, current_run_time, emit_source,
-    is_run_search_url_allowed, SourceRecord,
-};
+use crate::registry::connections::{SourceRecord, ToolCallCollector};
+use crate::registry::ports::{ToolRunMeta, ToolSandboxPort};
 use crate::registry::ts_http::{
     execute_sandbox_http_request_with_url_bypass, SandboxHttpError, SandboxHttpRequest,
 };
@@ -428,6 +425,9 @@ pub struct BuiltinExecContext<'a> {
     pub redactor: &'a SecretRedactor,
     pub store: Option<Arc<TursoStore>>,
     pub fallback_workspace_id: &'a str,
+    pub collector: Option<&'a ToolCallCollector>,
+    pub run_meta: Option<&'a ToolRunMeta>,
+    pub sandbox: Option<&'a dyn ToolSandboxPort>,
 }
 
 pub async fn execute_builtin_tool(
@@ -472,6 +472,9 @@ pub async fn execute_builtin_tool_with_store(
         redactor,
         store,
         fallback_workspace_id,
+        collector: None,
+        run_meta: None,
+        sandbox: None,
     };
     execute_builtin_tool_with_context(name, parameters_schema, args, &ctx).await
 }
@@ -486,10 +489,16 @@ pub async fn execute_builtin_tool_with_context(
         return ToolExecOutcome::ValidationError(err);
     }
     match name {
-        BUILTIN_NOW => exec_builtin_now(args, ctx.ws_config),
+        BUILTIN_NOW => exec_builtin_now(args, ctx.ws_config, ctx.run_meta),
         BUILTIN_CALC => exec_builtin_calc(args).await,
         BUILTIN_WEB_FETCH => {
-            exec_builtin_web_fetch(args, ctx.workspace_allowed_hosts, ctx.redactor).await
+            exec_builtin_web_fetch(
+                args,
+                ctx.workspace_allowed_hosts,
+                ctx.redactor,
+                ctx.collector,
+            )
+            .await
         }
         BUILTIN_WEB_SEARCH => exec_builtin_web_search(args, ctx).await,
         BUILTIN_RENDER_TABLE => exec_builtin_render_table(args),
@@ -498,6 +507,7 @@ pub async fn execute_builtin_tool_with_context(
                 args,
                 ctx.store.clone(),
                 ctx.fallback_workspace_id,
+                ctx.run_meta,
                 ctx.redactor,
             ))
             .await
@@ -536,15 +546,21 @@ fn weekday_lower(w: jiff::civil::Weekday) -> &'static str {
     }
 }
 
-fn exec_builtin_now(args: &Value, ws_config: &WorkspaceConfig) -> ToolExecOutcome {
-    let run_tz = current_run_time().map(|(tz, _)| tz);
+fn exec_builtin_now(
+    args: &Value,
+    ws_config: &WorkspaceConfig,
+    run_meta: Option<&ToolRunMeta>,
+) -> ToolExecOutcome {
+    let run_tz = run_meta
+        .map(|m| m.run_timezone.as_str())
+        .filter(|s| !s.is_empty());
     let requested_tz = args
         .get("timezone")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let effective_tz = requested_tz
-        .or(run_tz.as_deref())
+        .or(run_tz)
         .or(Some(ws_config.timezone.as_str()));
 
     let zdt = match resolve_zoned_now(effective_tz) {
@@ -693,6 +709,7 @@ async fn exec_builtin_web_fetch(
     args: &Value,
     workspace_allowed_hosts: &[String],
     redactor: &SecretRedactor,
+    collector: Option<&ToolCallCollector>,
 ) -> ToolExecOutcome {
     let url = args
         .get("url")
@@ -723,7 +740,7 @@ async fn exec_builtin_web_fetch(
         req,
         workspace_allowed_hosts,
         &[],
-        |u| is_run_search_url_allowed(u.as_str()),
+        |u| collector.is_some_and(|c| c.is_search_url_allowed(u.as_str())),
         deadline,
     )
     .await
@@ -779,12 +796,15 @@ async fn exec_builtin_web_fetch(
     };
 
     let final_url = redactor.redact_str(&resp.url);
-    let source_id = emit_source(SourceRecord {
+    let src = SourceRecord {
         kind: "web".to_string(),
         url: Some(final_url.clone()),
         title: Some(title.clone().unwrap_or_default()),
         ..Default::default()
-    });
+    };
+    let source_id = collector
+        .map(|c| c.emit_source(src))
+        .unwrap_or_else(|| "S1".to_string());
 
     let payload = json!({
         "url": final_url,
@@ -801,6 +821,7 @@ async fn exec_builtin_feedback(
     args: &Value,
     store_opt: Option<Arc<TursoStore>>,
     fallback_workspace_id: &str,
+    run_meta: Option<&ToolRunMeta>,
     redactor: &SecretRedactor,
 ) -> ToolExecOutcome {
     let rating = args
@@ -819,7 +840,6 @@ async fn exec_builtin_feedback(
         .map(|s| redactor.redact_str(s.trim()))
         .filter(|s| !s.is_empty());
 
-    let run_state = current_run_state();
     let target_run_id = match args
         .get("run_id")
         .and_then(|v| v.as_str())
@@ -827,14 +847,13 @@ async fn exec_builtin_feedback(
         .filter(|s| !s.is_empty())
     {
         Some(explicit) => explicit.to_string(),
-        None => match run_state
-            .as_ref()
-            .and_then(|s| s.conversation.as_ref())
-            .and_then(|c| c.last_turn())
-            .map(|t| t.run_id.trim().to_string())
+        None => match run_meta
+            .and_then(|m| m.conversation.as_ref())
+            .and_then(|c| c.last_turn_run_id.as_deref())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(rid) => rid,
+            Some(rid) => rid.to_string(),
             None => {
                 return ToolExecOutcome::Error(
                     "feedback_run_unknown: run_id omitted without an active conversation turn"
@@ -844,7 +863,7 @@ async fn exec_builtin_feedback(
         },
     };
 
-    let Some(store) = current_run_store().or(store_opt) else {
+    let Some(store) = store_opt else {
         return ToolExecOutcome::Error(
             "feedback_store_unavailable: active store is unavailable for builtin.feedback"
                 .to_string(),
@@ -859,9 +878,8 @@ async fn exec_builtin_feedback(
 
     let workspace_id = run_record_ws
         .or_else(|| {
-            run_state
-                .as_ref()
-                .map(|s| s.workspace_id.trim().to_string())
+            run_meta
+                .map(|m| m.workspace_id.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| fallback_workspace_id.to_string());
@@ -871,9 +889,8 @@ async fn exec_builtin_feedback(
         );
     }
 
-    let actor = run_state
-        .as_ref()
-        .and_then(|s| s.actor.clone())
+    let actor = run_meta
+        .and_then(|m| m.actor.clone())
         .unwrap_or_else(Actor::local);
 
     match store
@@ -933,9 +950,10 @@ async fn exec_builtin_kv(args: &Value, ctx: &BuiltinExecContext<'_>) -> ToolExec
     let (prefs, _) = load_preferences_with_status(ctx.marklet_home);
     let effective_cfg =
         resolve_effective_kv_cache(&prefs.kv_cache, ctx.ws_config.kv_cache.as_ref());
-    let store = current_run_store().or_else(|| ctx.store.clone());
-    let workspace_id = current_run_state()
-        .map(|s| s.workspace_id)
+    let store = ctx.store.clone();
+    let workspace_id = ctx
+        .run_meta
+        .map(|m| m.workspace_id.clone())
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
             let fb = ctx.fallback_workspace_id.trim();
@@ -945,10 +963,8 @@ async fn exec_builtin_kv(args: &Value, ctx: &BuiltinExecContext<'_>) -> ToolExec
 
     match op {
         "get" => {
-            let res = if let Some(sb) = current_test_sandbox() {
-                sb.kv_get_scoped(BUILTIN_KV, scope, key)
-            } else if let Some(eb) = current_eval_sandbox() {
-                eb.kv_get_scoped(BUILTIN_KV, scope, key)
+            let res = if let Some(sb) = ctx.sandbox {
+                sb.kv_get(BUILTIN_KV, scope, key)
             } else {
                 kv_engine_get(
                     &effective_cfg,
@@ -1016,10 +1032,8 @@ async fn exec_builtin_kv(args: &Value, ctx: &BuiltinExecContext<'_>) -> ToolExec
                 nx,
                 memory_only: false,
             };
-            let res = if let Some(sb) = current_test_sandbox() {
-                sb.kv_set_scoped(BUILTIN_KV, key, &value, opts)
-            } else if let Some(eb) = current_eval_sandbox() {
-                eb.kv_set_scoped(BUILTIN_KV, key, &value, opts)
+            let res = if let Some(sb) = ctx.sandbox {
+                sb.kv_set(BUILTIN_KV, key, &value, opts)
             } else {
                 kv_engine_set(
                     &effective_cfg,
@@ -1056,10 +1070,8 @@ async fn exec_builtin_kv(args: &Value, ctx: &BuiltinExecContext<'_>) -> ToolExec
             }
         }
         "delete" => {
-            let res = if let Some(sb) = current_test_sandbox() {
-                sb.kv_delete_scoped(BUILTIN_KV, scope, key)
-            } else if let Some(eb) = current_eval_sandbox() {
-                eb.kv_delete_scoped(BUILTIN_KV, scope, key)
+            let res = if let Some(sb) = ctx.sandbox {
+                sb.kv_delete(BUILTIN_KV, scope, key)
             } else {
                 kv_engine_delete(
                     &effective_cfg,
@@ -1112,10 +1124,9 @@ async fn exec_builtin_notify(args: &Value, ctx: &BuiltinExecContext<'_>) -> Tool
         .map(str::trim)
         .unwrap_or("");
 
-    let run_state = current_run_state();
-    let default_id = run_state
-        .as_ref()
-        .map(|s| format!("notify:{}", s.workflow_name))
+    let default_id = ctx
+        .run_meta
+        .map(|m| format!("notify:{}", m.workflow_name))
         .unwrap_or_else(|| "marklet:notify".to_string());
     let raw_id = args
         .get("id")
@@ -1135,13 +1146,15 @@ async fn exec_builtin_notify(args: &Value, ctx: &BuiltinExecContext<'_>) -> Tool
         raw_message,
         is_silent,
         sound,
+        ctx.sandbox.is_some_and(|s| s.dry_run_notifications()),
         ctx.redactor,
     )
     .await
 }
 
-/// Dispatches a local desktop notification banner, automatically dry-running in
-/// `TestSandbox`, `EvalSandbox`, or when `MARKLET_NOTIFY_DRY_RUN=1`.
+/// Dispatches a local desktop notification banner, automatically dry-running when
+/// `force_dry_run` is true (sandboxes) or when `MARKLET_NOTIFY_DRY_RUN=1`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_desktop_notification(
     raw_id: &str,
     raw_title: &str,
@@ -1149,6 +1162,7 @@ pub(crate) async fn dispatch_desktop_notification(
     raw_message: &str,
     is_silent: bool,
     sound: Option<&str>,
+    force_dry_run: bool,
     redactor: &SecretRedactor,
 ) -> ToolExecOutcome {
     let message = redactor.redact_str(raw_message.trim());
@@ -1159,10 +1173,7 @@ pub(crate) async fn dispatch_desktop_notification(
     let subtitle = redactor.redact_str(raw_subtitle.trim());
     let id = redactor.redact_str(raw_id.trim());
 
-    if current_test_sandbox().is_some()
-        || current_eval_sandbox().is_some()
-        || std::env::var("MARKLET_NOTIFY_DRY_RUN").ok().as_deref() == Some("1")
-    {
+    if force_dry_run || std::env::var("MARKLET_NOTIFY_DRY_RUN").ok().as_deref() == Some("1") {
         return ToolExecOutcome::Success(
             json!({
                 "sent": true,

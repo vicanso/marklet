@@ -11,7 +11,7 @@ use crate::registry::bash::{validate_tool_args, ToolExecOutcome};
 
 use super::sql_adhoc::SqlCallTraceMeta;
 use super::sql_drivers::run_driver_query;
-use super::{emit_source, redact_json_strings, resolve_connection_secret_str, SourceRecord};
+use super::{redact_json_strings, resolve_connection_secret_str, SourceRecord, ToolCallCollector};
 
 pub(crate) struct SqlRawOutput {
     pub(crate) columns: Vec<Value>,
@@ -127,7 +127,7 @@ pub async fn execute_sql_tool(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> ToolExecOutcome {
-    execute_sql_tool_detailed(config, conn_opt, args, workspace_dir, resolver, redactor)
+    execute_sql_tool_detailed(config, conn_opt, args, workspace_dir, resolver, redactor, None)
         .await
         .0
 }
@@ -139,6 +139,7 @@ pub async fn execute_sql_tool_detailed(
     workspace_dir: &Path,
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
+    collector: Option<&ToolCallCollector>,
 ) -> (ToolExecOutcome, Option<SqlCallTraceMeta>) {
     let effective_params = config.effective_parameters();
     if let Err(err) = validate_tool_args(&effective_params, args) {
@@ -207,7 +208,7 @@ pub async fn execute_sql_tool_detailed(
         Err(e) => return (ToolExecOutcome::Error(e), None),
     };
 
-    let source_id = emit_source(SourceRecord {
+    let src = SourceRecord {
         kind: "sql".to_string(),
         connection: Some(conn.name.clone()),
         statement: Some(out.redacted_statement.clone()),
@@ -216,7 +217,10 @@ pub async fn execute_sql_tool_detailed(
         truncated: Some(out.truncated),
         limit_applied: Some(out.truncated),
         ..Default::default()
-    });
+    };
+    let source_id = collector
+        .map(|c| c.emit_source(src))
+        .unwrap_or_else(|| "S1".to_string());
 
     let preview = out
         .rows

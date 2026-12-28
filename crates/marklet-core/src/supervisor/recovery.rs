@@ -336,6 +336,7 @@ async fn adopt_single_run(
         rerun_seed: None,
         supervisor: Some(Arc::downgrade(sup)),
         llm_factory: Some(sup.llm_factory().clone()),
+        parent_inheritance: None,
     };
 
     let sup_c = sup.clone();

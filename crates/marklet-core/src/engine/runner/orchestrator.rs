@@ -28,8 +28,9 @@ use super::action_dispatch::execute_action_step_core;
 use super::budget_and_input::{
     apply_input_defaults, check_workflow_token_budget, current_eval_sandbox, current_test_sandbox,
     is_cancelled, load_debug_rerun_seed, resolve_step_llm_model, validate_run_input,
-    ExecuteRunParams, RunExecutionOptions, RunLeaseMeta, ACTIVE_LEASE_META,
+    ExecuteRunParams, RunExecutionOptions, RunLeaseMeta,
 };
+use super::call_exit::RunCallScope;
 use super::control_and_state::{
     apply_action_outcome_to_record, build_initial_step_record, execute_control_step,
     handle_loop_budget_exceeded, record_and_publish_step_finish, resolve_on_error_routing,
@@ -178,7 +179,11 @@ async fn execute_workflow_run_with_options_inner(
         };
         ConvScope::Own { key, policy }
     } else if params.depth > 0 {
-        match crate::registry::connections::current_run_state().and_then(|s| s.conversation) {
+        match options
+            .parent_inheritance
+            .as_ref()
+            .and_then(|p| p.inherited_conversation.clone())
+        {
             Some(inherited) => ConvScope::Inherit(inherited),
             None => ConvScope::None,
         }
@@ -501,8 +506,8 @@ async fn execute_workflow_run_with_options_inner(
     let (run_timezone, run_now) = if let Some(meta) = replayed_meta {
         (meta.run_timezone, meta.run_now)
     } else {
-        let pair = match crate::registry::connections::current_run_time() {
-            Some(rt) => rt,
+        let pair = match options.parent_inheritance.as_ref() {
+            Some(inherited) => (inherited.run_timezone.clone(), inherited.run_now.clone()),
             None => {
                 let disk_ws = crate::config::workspace::load_workspace_config(ws_path).ok();
                 let tz = match disk_ws {
@@ -547,24 +552,21 @@ async fn execute_workflow_run_with_options_inner(
         ..RunContext::default()
     };
 
-    let state_run_id = run.trace_id.clone();
-    let state_workspace_id = run.workspace_id.clone();
-    let state_wf_name = run.workflow_name.clone();
-    let state_origin = Some(run.origin.clone());
     let defer_patrol_jsonl = !in_sandbox
-        && state_origin.as_ref().is_some_and(|o| o.kind == "schedule")
+        && run.origin.kind == "schedule"
         && params.parent_trace_id.is_none()
         && should_skip_empty_patrol_trace_logs(params.resolver.marklet_home());
-    let inherited_evo = crate::evolution::tools::current_evolution_run_ctx();
+    let lease_meta = RunLeaseMeta {
+        executor_id: options.executor_id,
+        lease_ttl_ms: options.lease_ttl_ms,
+    };
     let supervisor_weak = options
         .supervisor
-        .or_else(crate::supervisor::current_inline_supervisor_weak)
-        .or_else(|| inherited_evo.as_ref().and_then(|c| c.supervisor.clone()));
+        .or_else(crate::supervisor::current_inline_supervisor_weak);
     let llm_factory = options
         .llm_factory
-        .or_else(crate::llm::current_llm_factory)
-        .or_else(|| inherited_evo.as_ref().and_then(|c| c.llm_factory.clone()));
-    let evo_ctx = crate::evolution::tools::EvolutionRunContext {
+        .or_else(crate::llm::current_llm_factory);
+    let evo_ctx = Arc::new(crate::evolution::tools::EvolutionRunContext {
         workspace: params.workspace.clone(),
         workflow_name: params.workflow.name.clone(),
         workflow_is_builtin: params.workflow.is_builtin,
@@ -580,11 +582,38 @@ async fn execute_workflow_run_with_options_inner(
         events_tx: params.events_tx.clone(),
         approval_timeout_ms: params.approval_timeout_ms,
         trace_id: run.trace_id.clone(),
-        supervisor: supervisor_weak,
+        supervisor: supervisor_weak.clone(),
         llm_factory: llm_factory.clone(),
+        lease_meta: lease_meta.clone(),
+        dry_run_notifications: in_sandbox,
+    });
+    let (source_session, ancestor_timers) = match options.parent_inheritance {
+        Some(inherited) => (inherited.source_session, inherited.ancestor_timers),
+        None => (
+            crate::registry::connections::RunSourceSession::new_root(),
+            Vec::new(),
+        ),
     };
+    let deferred_trace_steps =
+        defer_patrol_jsonl.then(|| Arc::new(std::sync::Mutex::new(Vec::new())));
+    let run_scope = RunCallScope::new(
+        journal.clone(),
+        source_session,
+        evo_ctx,
+        sb_opt,
+        eb_opt,
+        run_timezone,
+        run_now,
+        active_conversation,
+        lease_meta,
+        supervisor_weak,
+        llm_factory.clone(),
+        ancestor_timers,
+        deferred_trace_steps,
+    );
     let run_future = Box::pin(execute_workflow_steps_loop(
         &params,
+        &run_scope,
         run,
         ctx,
         initial_cursor,
@@ -599,58 +628,9 @@ async fn execute_workflow_run_with_options_inner(
         &journal,
     ));
 
-    let mut state = crate::registry::connections::current_run_state().unwrap_or_else(|| {
-        crate::registry::connections::RunTaskState {
-            source_scope: crate::registry::connections::SourceScope::new_root(),
-            run_sources: Some(Arc::new(std::sync::Mutex::new(Vec::new()))),
-            allowed_search_urls: Some(Arc::new(std::sync::Mutex::new(
-                std::collections::HashSet::new(),
-            ))),
-            ..Default::default()
-        }
-    });
-    if state.run_sources.is_none() {
-        state.run_sources = Some(Arc::new(std::sync::Mutex::new(Vec::new())));
-    }
-    if state.allowed_search_urls.is_none() {
-        state.allowed_search_urls = Some(Arc::new(std::sync::Mutex::new(
-            std::collections::HashSet::new(),
-        )));
-    }
-    if state.run_timezone.is_empty() {
-        state.run_timezone = run_timezone;
-    }
-    if state.run_now.is_empty() {
-        state.run_now = run_now;
-    }
-    state.run_id = state_run_id;
-    state.workspace_id = state_workspace_id;
-    state.workflow_name = state_wf_name;
-    state.origin = state_origin;
-    state.actor = Some(resolved_actor);
-    state.conversation = active_conversation;
-    state.test_mode = state.test_mode || current_test_sandbox().is_some();
-    state.deferred_trace_steps =
-        defer_patrol_jsonl.then(|| Arc::new(std::sync::Mutex::new(Vec::new())));
-    let run_store = params.store.clone();
-    let lease_meta = RunLeaseMeta {
-        executor_id: options.executor_id,
-        lease_ttl_ms: options.lease_ttl_ms,
-    };
     let active_events_tx = Some(params.events_tx.clone());
-    let scoped_fut = crate::engine::approval::ACTIVE_RUN_EVENTS_TX.scope(
-        active_events_tx,
-        crate::evolution::tools::ACTIVE_EVOLUTION_RUN_CTX.scope(
-            evo_ctx,
-            ACTIVE_LEASE_META.scope(
-                lease_meta,
-                crate::registry::connections::ACTIVE_RUN_STORE.scope(
-                    run_store,
-                    crate::registry::connections::ACTIVE_RUN_STATE.scope(state, run_future),
-                ),
-            ),
-        ),
-    );
+    let scoped_fut =
+        crate::engine::approval::ACTIVE_RUN_EVENTS_TX.scope(active_events_tx, run_future);
     if let Some(factory) = llm_factory {
         crate::llm::ACTIVE_LLM_FACTORY
             .scope(factory, scoped_fut)
@@ -663,6 +643,7 @@ async fn execute_workflow_run_with_options_inner(
 #[allow(clippy::too_many_arguments)]
 async fn execute_workflow_steps_loop(
     params: &ExecuteRunParams,
+    run_scope: &RunCallScope,
     mut run: RunRecord,
     mut ctx: RunContext,
     initial_cursor: usize,
@@ -753,6 +734,7 @@ async fn execute_workflow_steps_loop(
         if let Some(group_name) = parallel_group_opt {
             match execute_parallel_group_step(
                 &params,
+                run_scope,
                 &mut run,
                 ws_path,
                 &mut ctx,
@@ -864,6 +846,7 @@ async fn execute_workflow_steps_loop(
                     max_visits,
                     step_timer,
                     &mut step_record,
+                    run_scope.deferred_trace_steps(),
                 )
                 .await?
                 {
@@ -919,6 +902,7 @@ async fn execute_workflow_steps_loop(
             };
             let out = Box::pin(execute_action_step_core(
                 &params,
+                run_scope,
                 &run,
                 step_def,
                 &ctx,
@@ -965,6 +949,7 @@ async fn execute_workflow_steps_loop(
             &step_def.id,
             &step_record,
             child_meta.as_ref(),
+            run_scope.deferred_trace_steps(),
             skip_store_and_events,
         )
         .await?;
@@ -1184,11 +1169,8 @@ async fn execute_workflow_steps_loop(
     } else {
         Default::default()
     };
-    if let Some(buf) = crate::registry::connections::current_run_state()
-        .filter(|s| s.run_id == run.trace_id)
-        .and_then(|s| s.deferred_trace_steps)
-    {
-        flush_deferred_patrol_traces(buf, params, &run, ws_path).await;
+    if let Some(buf) = run_scope.deferred_trace_steps() {
+        flush_deferred_patrol_traces(buf.clone(), params, &run, ws_path).await;
     }
     let _ = params.events_tx.send(RunEvent::RunFinished {
         run: run.clone(),

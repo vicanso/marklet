@@ -556,11 +556,8 @@ fn run_panel_thread(
         resolver: deps.resolver.clone(),
         redactor: deps.redactor.clone(),
         store: Some(deps.store.clone()),
-        test_sandbox: None,
-        eval_sandbox: None,
-        run_state: None,
-        call_sources: None,
-        connection_calls: None,
+        sandbox: None,
+        collector: Arc::new(crate::registry::connections::ToolCallCollector::standalone()),
         rt_handle: deps.rt_handle.clone(),
     });
 

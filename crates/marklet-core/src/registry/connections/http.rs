@@ -12,7 +12,7 @@ use crate::registry::http::{
     execute_http_paginated_or_polled, render_http_string_template, render_json_template,
 };
 
-use super::{emit_source, redact_json_strings, resolve_connection_secret_str, SourceRecord};
+use super::{redact_json_strings, resolve_connection_secret_str, SourceRecord, ToolCallCollector};
 
 pub fn join_connection_url(base_url: &str, raw_path: &str) -> Result<Url, String> {
     let base = Url::parse(base_url.trim())
@@ -131,6 +131,7 @@ pub async fn execute_connection_http_tool(
     args: &Value,
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
+    collector: &ToolCallCollector,
 ) -> ToolExecOutcome {
     let effective_params = config.effective_parameters();
     if let Err(err) = validate_tool_args(&effective_params, args) {
@@ -232,7 +233,7 @@ pub async fn execute_connection_http_tool(
         }
 
         let redacted_url = redactor.redact_str(verified_url.as_str());
-        emit_source(SourceRecord {
+        collector.emit_source(SourceRecord {
             kind: "http".to_string(),
             connection: Some(conn.name.clone()),
             method: Some(method_ref.as_str().to_string()),
@@ -340,6 +341,7 @@ pub async fn execute_derived_http_request(
     args: &Value,
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
+    collector: &ToolCallCollector,
 ) -> ToolExecOutcome {
     if let Err(err) = validate_tool_args(parameters_schema, args) {
         return ToolExecOutcome::ValidationError(err);
@@ -367,7 +369,7 @@ pub async fn execute_derived_http_request(
         ));
     }
 
-    let source_id = emit_source(SourceRecord {
+    let source_id = collector.emit_source(SourceRecord {
         kind: "http".to_string(),
         connection: Some(conn.name.clone()),
         method: Some(raw.method),

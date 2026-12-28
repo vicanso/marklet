@@ -63,15 +63,16 @@ pub(super) async fn cmd_eval(
 
     let resolver = Arc::new(SecretResolver::new(marklet_home.clone(), Some(&ws_path)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_path.clone()));
-    registry
-        .attach_store(ws_rec.id.clone(), persistent_store.clone())
-        .await;
-    registry.attach_marklet_home(marklet_home).await;
+    let registry = Arc::new(
+        ToolRegistry::builder(ws_path.clone())
+            .store(ws_rec.id.clone(), persistent_store.clone())
+            .marklet_home(marklet_home)
+            .models(models.clone())
+            .build(),
+    );
     registry
         .reload(&ws_path, &tools_file, &resolver, &redactor)
         .await;
-    registry.attach_models(models.clone()).await;
 
     let summary = run_workspace_evals(RunWorkspaceEvalsOptions {
         workspace: ws_rec,

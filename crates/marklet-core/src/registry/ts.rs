@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rquickjs::{CatchResultExt, Context, Module, Runtime};
 use serde_json::{json, Value};
@@ -13,12 +13,11 @@ use crate::config::models::ModelConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::{ToolConfig, TsRuntime};
 use crate::config::workspace::{capture_run_time_metadata, load_workspace_config, WorkspaceConfig};
-use crate::evals::EvalSandbox;
 use crate::store::turso::TursoStore;
-use crate::testing::TestSandbox;
 
 use super::bash::{validate_tool_args, ToolExecOutcome};
-use super::connections::{ConnectionCallRecord, RunTaskState, SourceRecord, StepExecMeta};
+use super::connections::{ConnectionCallRecord, ToolCallCollector};
+use super::ports::{ToolRunMeta, ToolSandboxPort, ToolStreamSink};
 use super::ts_host::execute_ts_host_detailed;
 use super::ts_modules::{SandboxBundle, SandboxModuleLoader, SandboxModuleResolver};
 use super::ts_sandbox::execute_ts_sandbox;
@@ -39,12 +38,10 @@ pub struct TsExecContext {
     pub workspace_config: WorkspaceConfig,
     pub connections: BTreeMap<String, ConnectionConfig>,
     pub store: Option<Arc<TursoStore>>,
-    pub test_sandbox: Option<Arc<TestSandbox>>,
-    pub eval_sandbox: Option<Arc<EvalSandbox>>,
-    pub run_state: Option<RunTaskState>,
-    pub step_meta: Option<StepExecMeta>,
-    pub call_sources: Option<Arc<Mutex<Vec<SourceRecord>>>>,
-    pub connection_calls: Option<Arc<Mutex<Vec<ConnectionCallRecord>>>>,
+    pub sandbox: Option<Arc<dyn ToolSandboxPort>>,
+    pub run_meta: Option<ToolRunMeta>,
+    pub collector: Arc<ToolCallCollector>,
+    pub stream_sink: Option<Arc<dyn ToolStreamSink>>,
     pub cancel_token: Option<CancellationToken>,
 }
 
@@ -353,12 +350,12 @@ pub async fn execute_ts_tool_with_context(
     }
 
     let step_id = exec_ctx
-        .step_meta
+        .run_meta
         .as_ref()
         .map(|m| m.step_id.as_str())
         .unwrap_or("");
     let attempt = exec_ctx
-        .step_meta
+        .run_meta
         .as_ref()
         .map(|m| m.attempt)
         .filter(|a| *a > 0)
@@ -367,8 +364,8 @@ pub async fn execute_ts_tool_with_context(
         step_id,
         attempt,
         &exec_ctx.workspace_config,
-        exec_ctx.run_state.as_ref(),
-        exec_ctx.test_sandbox.is_some(),
+        exec_ctx.run_meta.as_ref(),
+        exec_ctx.sandbox.as_ref().is_some_and(|s| s.is_test_case()),
     );
 
     match config.runtime.unwrap_or_default() {
@@ -405,20 +402,20 @@ pub(super) fn build_run_ctx_value(
     step_id: &str,
     attempt: u32,
     ws_cfg: &WorkspaceConfig,
-    run_state: Option<&RunTaskState>,
-    has_test_sandbox: bool,
+    run_meta: Option<&ToolRunMeta>,
+    is_test_case: bool,
 ) -> Value {
-    let timezone = run_state
+    let timezone = run_meta
         .map(|s| s.run_timezone.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(ws_cfg.timezone.as_str())
         .to_string();
-    let now = run_state
+    let now = run_meta
         .map(|s| s.run_now.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| capture_run_time_metadata(Some(&timezone)).1);
-    let origin = match run_state.and_then(|s| s.origin.as_ref()) {
+    let origin = match run_meta.and_then(|s| s.origin.as_ref()) {
         Some(o) => {
             let mut m = serde_json::Map::new();
             m.insert("kind".to_string(), Value::String(o.kind.clone()));
@@ -429,7 +426,7 @@ pub(super) fn build_run_ctx_value(
         }
         None => json!({ "kind": "direct" }),
     };
-    let actor_val = run_state
+    let actor_val = run_meta
         .and_then(|s| s.actor.as_ref())
         .map(|a| {
             let mut m = serde_json::Map::new();
@@ -446,18 +443,18 @@ pub(super) fn build_run_ctx_value(
         })
         .unwrap_or(Value::Null);
     json!({
-        "runId": run_state.map(|s| s.run_id.as_str()).filter(|s| !s.is_empty()).unwrap_or("direct"),
-        "workflow": run_state.map(|s| s.workflow_name.as_str()).unwrap_or(""),
+        "runId": run_meta.map(|s| s.run_id.as_str()).filter(|s| !s.is_empty()).unwrap_or("direct"),
+        "workflow": run_meta.map(|s| s.workflow_name.as_str()).unwrap_or(""),
         "stepId": step_id,
         "attempt": attempt,
         "origin": origin,
         "timezone": timezone,
         "now": now,
-        "testMode": run_state.map(|s| s.test_mode).unwrap_or(false) || has_test_sandbox,
+        "testMode": run_meta.map(|s| s.test_mode).unwrap_or(false) || is_test_case,
         "actor": actor_val,
-        "conversation": run_state
+        "conversation": run_meta
             .and_then(|s| s.conversation.as_ref())
-            .map(|c| c.to_ts_value())
+            .map(|c| c.ts_value.clone())
             .unwrap_or(Value::Null),
     })
 }

@@ -6,7 +6,7 @@ use crate::config::preferences::load_preferences_with_status;
 use crate::config::web_search::{resolve_effective_web_search, WebSearchProviderKind};
 use crate::registry::bash::ToolExecOutcome;
 use crate::registry::builtins::BuiltinExecContext;
-use crate::registry::connections::{emit_source, record_run_search_url, SourceRecord};
+use crate::registry::connections::SourceRecord;
 use crate::registry::ts_http::shared_http_client;
 
 pub const BUILTIN_WEB_SEARCH: &str = "builtin.web_search";
@@ -529,7 +529,9 @@ pub(super) async fn exec_builtin_web_search(
         if !matches_domain_filters(parsed_url.as_str(), &domains) {
             continue;
         }
-        record_run_search_url(parsed_url.as_str());
+        if let Some(collector) = ctx.collector {
+            collector.record_search_url(parsed_url.as_str());
+        }
         let clean_url = ctx.redactor.redact_str(parsed_url.as_str());
         let clean_title = ctx.redactor.redact_str(&item.title);
         let clean_snippet = ctx.redactor.redact_str(&item.snippet);
@@ -538,14 +540,18 @@ pub(super) async fn exec_builtin_web_search(
             .as_deref()
             .map(|p| ctx.redactor.redact_str(p));
 
-        let source_id = emit_source(SourceRecord {
+        let src = SourceRecord {
             kind: "web_search".to_string(),
             url: Some(clean_url.clone()),
             title: Some(clean_title.clone()),
             snippet: (!clean_snippet.is_empty()).then_some(clean_snippet.clone()),
             updated_at: clean_pub.clone(),
             ..Default::default()
-        });
+        };
+        let source_id = ctx
+            .collector
+            .map(|c| c.emit_source(src))
+            .unwrap_or_else(|| "S1".to_string());
 
         out_results.push(json!({
             "title": clean_title,

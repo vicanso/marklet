@@ -14,7 +14,6 @@ use crate::config::template::{RunContext, StepOutputValue, TemplateScope};
 use crate::config::workflow::{
     NormalizedTokenBudget, ParsedWorkflow, StepDefinition, StepType, TokenBudgetStatus,
 };
-use crate::engine::recovery::PausableActiveTimer;
 use crate::evals::EvalSandbox;
 use crate::registry::{ToolRegistry, UnifiedToolInfo, UnifiedToolSource};
 use crate::store::turso::{TursoStore, WorkspaceRecord};
@@ -27,26 +26,12 @@ use super::orchestrator::execute_workflow_run_with_origin;
 tokio::task_local! {
     static ACTIVE_TEST_SANDBOX: Arc<TestSandbox>;
     static ACTIVE_EVAL_SANDBOX: Arc<EvalSandbox>;
-    pub(super) static ACTIVE_ANCESTOR_TIMERS: Vec<Arc<PausableActiveTimer>>;
-    pub(super) static ACTIVE_LEASE_META: RunLeaseMeta;
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RunLeaseMeta {
     pub(crate) executor_id: Option<String>,
     pub(crate) lease_ttl_ms: Option<u64>,
-}
-
-pub(super) fn current_ancestor_timers() -> Vec<Arc<PausableActiveTimer>> {
-    ACTIVE_ANCESTOR_TIMERS
-        .try_with(Clone::clone)
-        .unwrap_or_default()
-}
-
-pub(crate) fn current_lease_meta() -> RunLeaseMeta {
-    ACTIVE_LEASE_META
-        .try_with(Clone::clone)
-        .unwrap_or_default()
 }
 
 /// Recovery metadata passed when the daemon resumes an interrupted Run via journal replay.
@@ -87,6 +72,7 @@ pub(crate) struct RunExecutionOptions {
     pub rerun_seed: Option<DebugRerunSeed>,
     pub supervisor: Option<std::sync::Weak<crate::supervisor::RunSupervisor>>,
     pub llm_factory: Option<Arc<dyn crate::llm::LlmProviderFactory>>,
+    pub parent_inheritance: Option<super::call_exit::ParentRunInheritance>,
 }
 
 impl fmt::Debug for RunExecutionOptions {
@@ -735,43 +721,4 @@ pub async fn check_workflow_token_budget(
         }
     }
     Ok(())
-}
-
-pub(super) async fn maybe_intercept_eval_tool(
-    registry: &ToolRegistry,
-    tool_name: &str,
-    args: &Value,
-    redactor: &SecretRedactor,
-) -> Option<String> {
-    let eb = current_eval_sandbox()?;
-    if !registry.is_side_effect_tool_call(tool_name, args).await {
-        return None;
-    }
-    let redacted = redactor.redact_json(args);
-    eb.record_intercepted_call(tool_name.to_string(), redacted);
-    Some(r#"{"marklet_eval_blocked":true}"#.to_string())
-}
-
-pub(super) fn maybe_record_eval_sql_rows(
-    tool_info: Option<&UnifiedToolInfo>,
-    content: &str,
-) {
-    let Some(eb) = current_eval_sandbox() else {
-        return;
-    };
-    let Some(conn_name) = tool_info.and_then(|info| match &info.source {
-        UnifiedToolSource::Sql { connection } => Some(connection.clone()),
-        UnifiedToolSource::Connection {
-            connection,
-            kind: crate::config::connections::ConnectionKind::Sql,
-        } => Some(connection.clone()),
-        _ => None,
-    }) else {
-        return;
-    };
-    if let Ok(parsed) = serde_json::from_str::<Value>(content)
-        && let Some(rows) = parsed.get("rows").and_then(|v| v.as_array())
-    {
-        eb.record_sql_rows(conn_name, rows.clone());
-    }
 }

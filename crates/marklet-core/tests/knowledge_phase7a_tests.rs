@@ -157,7 +157,7 @@ async fn chinese_bm25_and_corrupt_pdf_handling() {
         "退款政策",
         Some(5),
         None,
-        false,
+        None,
     )
     .await
     .unwrap();
@@ -176,7 +176,7 @@ async fn chinese_bm25_and_corrupt_pdf_handling() {
         "完全无关的词组",
         Some(5),
         None,
-        false,
+        None,
     )
     .await
     .unwrap();
@@ -246,7 +246,7 @@ sources:
         "login token verification",
         Some(5),
         None,
-        false,
+        None,
     )
     .await
     .unwrap();
@@ -338,9 +338,12 @@ tools:
     };
     store.upsert_workspace(&ws).await.unwrap();
 
-    let registry = Arc::new(ToolRegistry::new(dir.path().to_path_buf()));
-    registry.attach_store(ws.id.clone(), store.clone()).await;
-    registry.attach_marklet_home(home.path().to_path_buf()).await;
+    let registry = Arc::new(
+        ToolRegistry::builder(dir.path().to_path_buf())
+            .store(ws.id.clone(), store.clone())
+            .marklet_home(home.path().to_path_buf())
+            .build(),
+    );
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(dir.path())));
     let redactor = Arc::new(SecretRedactor::new());
     registry
@@ -353,24 +356,24 @@ tools:
     assert!(registry.get_tool_info("kb_ro.upsert").await.is_none());
 
     let bad = registry
-        .execute_tool_detailed(
+        .call(
             "kb_rw.upsert",
             &json!({"doc_id": "../bad", "title": "x", "content": "y"}),
             &resolver,
             &redactor,
-            None,
         )
+        .detailed()
         .await;
     assert!(format!("{:?}", bad.outcome).contains("invalid_doc_id"), "{:?}", bad.outcome);
 
     let up = registry
-        .execute_tool_detailed(
+        .call(
             "kb_rw.upsert",
             &json!({"doc_id": "runbook_1", "title": "Runbook", "content": "Restart cache cluster safely", "source_url": "https://intranet/rb1"}),
             &resolver,
             &redactor,
-            None,
         )
+        .detailed()
         .await;
     let up_str = match up.outcome {
         marklet_core::registry::bash::ToolExecOutcome::Success(s) => s,
@@ -381,26 +384,26 @@ tools:
     assert!(dir.path().join("docs/_ingested/runbook_1.md").exists());
 
     let searched = registry
-        .execute_tool_detailed(
+        .call(
             "kb_rw.search",
             &json!({"query": "cache cluster"}),
             &resolver,
             &redactor,
-            None,
         )
+        .detailed()
         .await;
     assert_eq!(searched.sources.len(), 1);
     assert_eq!(searched.sources[0].kind, "knowledge");
     assert_eq!(searched.sources[0].doc_id.as_deref(), Some("runbook_1"));
 
     let deleted = registry
-        .execute_tool_detailed(
+        .call(
             "kb_rw.delete",
             &json!({"doc_id": "runbook_1"}),
             &resolver,
             &redactor,
-            None,
         )
+        .detailed()
         .await;
     let del_str = match deleted.outcome {
         marklet_core::registry::bash::ToolExecOutcome::Success(s) => s,
@@ -410,7 +413,8 @@ tools:
     assert!(!dir.path().join("docs/_ingested/runbook_1.md").exists());
 
     let ts_res = registry
-        .execute_tool_detailed("kb_ts", &json!({}), &resolver, &redactor, None)
+        .call("kb_ts", &json!({}), &resolver, &redactor)
+        .detailed()
         .await;
     let ts_str = match ts_res.outcome {
         marklet_core::registry::bash::ToolExecOutcome::Success(s) => s,

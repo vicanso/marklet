@@ -363,12 +363,13 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
         .map_err(|e| e.to_string())?;
     let resolver = SecretResolver::new(marklet_home.clone(), Some(&ws_dir));
     let redactor = SecretRedactor::new();
-    let registry = ToolRegistry::new(ws_dir.clone());
-    registry.attach_marklet_home(marklet_home.clone()).await;
+    let registry = ToolRegistry::builder(ws_dir.clone())
+        .marklet_home(marklet_home.clone())
+        .models(models.clone())
+        .build();
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
-    registry.attach_models(models.clone()).await;
 
     let reg_tools = registry.registered_names().await;
     let approval_tools = registry.approval_gated_names().await;
@@ -718,15 +719,16 @@ pub(super) async fn cmd_test(
         .map_err(|e| e.to_string())?;
     let resolver = Arc::new(SecretResolver::new(marklet_home.clone(), Some(&ws_path)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_path.clone()));
-    registry
-        .attach_store(ws_rec.id.clone(), persistent_store.clone())
-        .await;
-    registry.attach_marklet_home(marklet_home).await;
+    let registry = Arc::new(
+        ToolRegistry::builder(ws_path.clone())
+            .store(ws_rec.id.clone(), persistent_store.clone())
+            .marklet_home(marklet_home)
+            .models(models.clone())
+            .build(),
+    );
     registry
         .reload(&ws_path, &tools_file, &resolver, &redactor)
         .await;
-    registry.attach_models(models.clone()).await;
 
     let summary = run_workspace_tests(RunWorkspaceTestsOptions {
         workspace: ws_rec,

@@ -7,7 +7,7 @@ use crate::config::connections::ConnectionConfig;
 use super::connections::knowledge::{
     delete_knowledge_document, search_knowledge, upsert_knowledge_document, KnowledgeUpsertInput,
 };
-use super::connections::{emit_connection_call_with_handle, emit_source_with_state, ConnectionCallRecord, SourceRecord};
+use super::connections::{ConnectionCallRecord, SourceRecord};
 use super::ts_conn::SandboxBridgeDeps;
 
 fn ok_json(val: Value) -> String {
@@ -50,7 +50,7 @@ pub(super) fn handle_knowledge_conn_call(
                 query,
                 top_k,
                 path_prefix,
-                false,
+                None,
             )) {
                 Ok(r) => r,
                 Err(e) => return Some(err_json(&deps.redactor.redact_str(&e))),
@@ -58,22 +58,18 @@ pub(super) fn handle_knowledge_conn_call(
             let mut first_source_id = None;
             let mut camel_hits = Vec::with_capacity(res.hits.len());
             for hit in &mut res.hits {
-                let source_id = emit_source_with_state(
-                    SourceRecord {
-                        kind: "knowledge".to_string(),
-                        connection: Some(conn.name.clone()),
-                        doc_id: Some(hit.doc_id.clone()),
-                        path: Some(hit.path.clone()),
-                        chunk_id: Some(hit.chunk_id.clone()),
-                        title: Some(hit.title.clone()),
-                        snippet: Some(hit.snippet.clone()),
-                        score: Some(hit.score),
-                        updated_at: Some(hit.updated_at.clone()),
-                        ..Default::default()
-                    },
-                    deps.run_state.as_ref(),
-                    deps.call_sources.as_ref(),
-                );
+                let source_id = deps.collector.emit_source(SourceRecord {
+                    kind: "knowledge".to_string(),
+                    connection: Some(conn.name.clone()),
+                    doc_id: Some(hit.doc_id.clone()),
+                    path: Some(hit.path.clone()),
+                    chunk_id: Some(hit.chunk_id.clone()),
+                    title: Some(hit.title.clone()),
+                    snippet: Some(hit.snippet.clone()),
+                    score: Some(hit.score),
+                    updated_at: Some(hit.updated_at.clone()),
+                    ..Default::default()
+                });
                 if first_source_id.is_none() {
                     first_source_id = Some(source_id.clone());
                 }
@@ -88,16 +84,13 @@ pub(super) fn handle_knowledge_conn_call(
                     "snippet": hit.snippet,
                 }));
             }
-            emit_connection_call_with_handle(
-                deps.connection_calls.as_ref(),
-                ConnectionCallRecord {
-                    connection: conn.name.clone(),
-                    operation: "knowledge.search".to_string(),
-                    detail: Some(query.to_string()),
-                    source_id: first_source_id,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                },
-            );
+            deps.collector.record_connection_call(ConnectionCallRecord {
+                connection: conn.name.clone(),
+                operation: "knowledge.search".to_string(),
+                detail: Some(query.to_string()),
+                source_id: first_source_id,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            });
             Some(ok_json(json!({
                 "hits": camel_hits,
                 "totalHits": res.total_hits,
@@ -109,10 +102,11 @@ pub(super) fn handle_knowledge_conn_call(
                     "panel_read_only_connection: Workspace Panel knowledge connections are read-only",
                 ));
             }
-            if let Some(eb) = &deps.eval_sandbox {
+            if let Some(sb) = &deps.sandbox {
                 let redacted_args = deps.redactor.redact_json(req);
-                eb.record_intercepted_call(format!("{}.upsert", conn.name), redacted_args);
-                return Some(ok_json(json!({ "marklet_eval_blocked": true })));
+                if sb.intercept_connection_write(format!("{}.upsert", conn.name), redacted_args) {
+                    return Some(ok_json(json!({ "marklet_eval_blocked": true })));
+                }
             }
             let Some(doc_id) = req
                 .get("docId")
@@ -150,16 +144,13 @@ pub(super) fn handle_knowledge_conn_call(
                 Ok(r) => r,
                 Err(e) => return Some(err_json(&deps.redactor.redact_str(&e))),
             };
-            emit_connection_call_with_handle(
-                deps.connection_calls.as_ref(),
-                ConnectionCallRecord {
-                    connection: conn.name.clone(),
-                    operation: "knowledge.upsert".to_string(),
-                    detail: Some(res.doc_id.clone()),
-                    source_id: None,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                },
-            );
+            deps.collector.record_connection_call(ConnectionCallRecord {
+                connection: conn.name.clone(),
+                operation: "knowledge.upsert".to_string(),
+                detail: Some(res.doc_id.clone()),
+                source_id: None,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            });
             Some(ok_json(json!({
                 "docId": res.doc_id,
                 "path": res.path,
@@ -172,10 +163,11 @@ pub(super) fn handle_knowledge_conn_call(
                     "panel_read_only_connection: Workspace Panel knowledge connections are read-only",
                 ));
             }
-            if let Some(eb) = &deps.eval_sandbox {
+            if let Some(sb) = &deps.sandbox {
                 let redacted_args = deps.redactor.redact_json(req);
-                eb.record_intercepted_call(format!("{}.delete", conn.name), redacted_args);
-                return Some(ok_json(json!({ "marklet_eval_blocked": true })));
+                if sb.intercept_connection_write(format!("{}.delete", conn.name), redacted_args) {
+                    return Some(ok_json(json!({ "marklet_eval_blocked": true })));
+                }
             }
             let Some(doc_id) = req
                 .get("docId")
@@ -197,16 +189,13 @@ pub(super) fn handle_knowledge_conn_call(
                 Ok(r) => r,
                 Err(e) => return Some(err_json(&deps.redactor.redact_str(&e))),
             };
-            emit_connection_call_with_handle(
-                deps.connection_calls.as_ref(),
-                ConnectionCallRecord {
-                    connection: conn.name.clone(),
-                    operation: "knowledge.delete".to_string(),
-                    detail: Some(doc_id.to_string()),
-                    source_id: None,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                },
-            );
+            deps.collector.record_connection_call(ConnectionCallRecord {
+                connection: conn.name.clone(),
+                operation: "knowledge.delete".to_string(),
+                detail: Some(doc_id.to_string()),
+                source_id: None,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            });
             Some(ok_json(json!({ "deleted": res.deleted })))
         }
         _ => None,

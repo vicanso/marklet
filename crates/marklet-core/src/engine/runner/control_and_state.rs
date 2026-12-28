@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chrono::Utc;
@@ -374,6 +375,7 @@ pub(super) async fn record_and_publish_step_finish(
     step_id: &str,
     step_record: &StepExecutionRecord,
     child_meta: Option<&(String, String)>,
+    deferred_trace_steps: Option<&Arc<Mutex<Vec<StepExecutionRecord>>>>,
     skip_store_and_events: bool,
 ) -> Result<(), String> {
     if step_record.status == RunStatus::Completed {
@@ -400,10 +402,7 @@ pub(super) async fn record_and_publish_step_finish(
 
     params.store.finish_step(step_record).await?;
     if current_test_sandbox().is_none() {
-        let buffered = crate::registry::connections::current_run_state()
-            .filter(|s| s.run_id == run.trace_id)
-            .and_then(|s| s.deferred_trace_steps);
-        if let Some(buf) = buffered {
+        if let Some(buf) = deferred_trace_steps {
             if let Ok(mut guard) = buf.lock() {
                 guard.push(step_record.clone());
             }
@@ -444,6 +443,7 @@ pub(super) async fn handle_loop_budget_exceeded(
     max_visits: usize,
     step_timer: Instant,
     step_record: &mut StepExecutionRecord,
+    deferred_trace_steps: Option<&Arc<Mutex<Vec<StepExecutionRecord>>>>,
 ) -> Result<LoopBudgetDisposition, String> {
     let Some(fallback_id) = &step_def.on_limit else {
         let err = format!(
@@ -497,6 +497,7 @@ pub(super) async fn handle_loop_budget_exceeded(
         &step_def.id,
         step_record,
         None,
+        deferred_trace_steps,
         false,
     )
     .await?;

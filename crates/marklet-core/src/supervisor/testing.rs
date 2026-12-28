@@ -202,11 +202,13 @@ impl TestWorkspaceBuilder {
         let connections =
             crate::config::connections::load_connections_yaml(&ws_dir).unwrap_or_default();
 
-        let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
-        registry
-            .attach_store(workspace.id.clone(), store.clone())
-            .await;
-        registry.attach_marklet_home(home_dir.clone()).await;
+        let registry = Arc::new(
+            ToolRegistry::builder(ws_dir.clone())
+                .store(workspace.id.clone(), store.clone())
+                .marklet_home(home_dir.clone())
+                .models(self.models.clone())
+                .build(),
+        );
         registry
             .sync_with_connections(
                 &ws_dir,
@@ -218,7 +220,6 @@ impl TestWorkspaceBuilder {
                 &redactor,
             )
             .await;
-        registry.attach_models(self.models.clone()).await;
 
         let snapshot = HostWorkspaceSnapshot {
             workspace: workspace.clone(),

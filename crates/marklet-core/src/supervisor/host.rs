@@ -334,9 +334,13 @@ async fn load_disk_snapshot_with_tools(
         .map(|p| p.name.clone())
         .collect();
 
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
-    registry.attach_store(workspace.id.clone(), store.clone()).await;
-    registry.attach_marklet_home(marklet_home.to_path_buf()).await;
+    let registry = Arc::new(
+        ToolRegistry::builder(ws_dir.clone())
+            .store(workspace.id.clone(), store.clone())
+            .marklet_home(marklet_home.to_path_buf())
+            .models(models.clone())
+            .build(),
+    );
     registry
         .sync_with_connections(
             &ws_dir,
@@ -348,7 +352,6 @@ async fn load_disk_snapshot_with_tools(
             &redactor,
         )
         .await;
-    registry.attach_models(models.clone()).await;
 
     let snapshot = HostWorkspaceSnapshot {
         workspace,

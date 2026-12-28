@@ -291,7 +291,8 @@ pub(super) async fn test_tool(
     };
     let detailed = rt
         .registry
-        .execute_tool_detailed(&tool_name, &args, &rt.resolver, &rt.redactor, None)
+        .call(&tool_name, &args, &rt.resolver, &rt.redactor)
+        .detailed()
         .await;
     let ok = detailed.outcome.is_ok();
     let output = rt.redactor.redact_str(&detailed.outcome.into_tool_content());

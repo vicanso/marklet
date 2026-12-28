@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -12,11 +14,11 @@ use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::{parse_tools_yaml, ToolType, TsRuntime};
 use crate::config::workflow::{
     extract_workflow_call_targets, parse_workflow_markdown, resolve_builtin_workflow,
-    ParsedWorkflow, StepDefinition, StepType, BUILTIN_REVERT_WORKFLOW_NAME,
+    ParsedWorkflow, StepType, BUILTIN_REVERT_WORKFLOW_NAME,
 };
 use crate::engine::approval::ApprovalBroker;
 use crate::engine::events::RunEvent;
-use crate::engine::runner::current_lease_meta;
+use crate::engine::runner::RunLeaseMeta;
 use crate::evolution::{
     apply_candidate_changes, approve_candidate_escalation, collect_workspace_mutable_files,
     detect_candidate_escalations, discard_candidate, get_candidate, get_revision,
@@ -27,10 +29,21 @@ use crate::evolution::{
 use crate::llm::{current_llm_factory, LiveLlmAdapter, LlmProviderFactory};
 use crate::registry::bash::{truncate_chars, validate_tool_args, ToolExecOutcome};
 use crate::registry::builtins::{
-    builtin_tool_defs, dispatch_desktop_notification, BUILTIN_APPROVAL, BUILTIN_EVOLVE,
+    builtin_tool_defs, dispatch_desktop_notification, BUILTIN_EVOLVE,
+};
+pub use crate::registry::ports::{
+    candidate_tool_defs, candidate_tool_info, evolution_tool_kind, is_candidate_primitive,
+    EvolutionToolKind, EvolutionToolPort, BUILTIN_APPROVAL_NAME, BUILTIN_EVOLVE_NAME,
+    CANDIDATE_APPLY_CHANGES, CANDIDATE_APPROVE_ESCALATION, CANDIDATE_DISCARD, CANDIDATE_INSPECT,
+    CANDIDATE_PROMOTE, CANDIDATE_READ_FILE, CANDIDATE_VERIFY, CANDIDATE_WORKSPACE_CATALOG,
+    CANDIDATE_WORKSPACE_READ, CANDIDATE_WORKSPACE_SEARCH,
+};
+pub(crate) use crate::registry::ports::{
+    FORBIDDEN_BUILTIN_APPROVAL_ERR, FORBIDDEN_BUILTIN_EVOLVE_ERR,
+    FORBIDDEN_CANDIDATE_PRIMITIVE_ERR,
 };
 use crate::registry::ts_modules::{resolve_sandbox_bundle, TsEntry};
-use crate::registry::{ToolDetailedResult, ToolRegistry, UnifiedToolInfo, UnifiedToolSource};
+use crate::registry::{ToolDetailedResult, ToolRegistry};
 use crate::store::turso::{TursoStore, WorkspaceRecord};
 use crate::supervisor::{
     ChatNotifyTarget, HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SnapshotSupervisorHost,
@@ -45,44 +58,6 @@ use super::su_chat::{
     parse_su_revert_arg, required_str, resolve_latest_seed_run_id,
     resolve_workspace_workflow_name, validate_evolve_notify_args, validate_evolve_notify_tool,
 };
-
-pub const CANDIDATE_INSPECT: &str = "candidate.inspect";
-pub const CANDIDATE_READ_FILE: &str = "candidate.read_file";
-pub const CANDIDATE_APPLY_CHANGES: &str = "candidate.apply_changes";
-pub const CANDIDATE_APPROVE_ESCALATION: &str = "candidate.approve_escalation";
-pub const CANDIDATE_VERIFY: &str = "candidate.verify";
-pub const CANDIDATE_PROMOTE: &str = "candidate.promote";
-pub const CANDIDATE_DISCARD: &str = "candidate.discard";
-pub const CANDIDATE_WORKSPACE_CATALOG: &str = "candidate.workspace_catalog";
-pub const CANDIDATE_WORKSPACE_SEARCH: &str = "candidate.workspace_search";
-pub const CANDIDATE_WORKSPACE_READ: &str = "candidate.workspace_read";
-
-pub use crate::registry::builtins::{
-    BUILTIN_APPROVAL as BUILTIN_APPROVAL_NAME, BUILTIN_EVOLVE as BUILTIN_EVOLVE_NAME,
-};
-
-pub(crate) const FORBIDDEN_CANDIDATE_PRIMITIVE_ERR: &str =
-    "forbidden_builtin_primitive: candidate.* tools are restricted to built-in system workflows";
-pub(crate) const FORBIDDEN_BUILTIN_EVOLVE_ERR: &str =
-    "forbidden_builtin_evolve: `builtin.evolve` cannot be called from built-in system workflows";
-pub(crate) const FORBIDDEN_BUILTIN_APPROVAL_ERR: &str =
-    "forbidden_builtin_approval: `builtin.approval` cannot be called from built-in system workflows";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EvolutionToolKind {
-    CandidateInspect,
-    CandidateReadFile,
-    CandidateApplyChanges,
-    CandidateApproveEscalation,
-    CandidateVerify,
-    CandidatePromote,
-    CandidateDiscard,
-    CandidateWorkspaceCatalog,
-    CandidateWorkspaceSearch,
-    CandidateWorkspaceRead,
-    BuiltinEvolve,
-    BuiltinApproval,
-}
 
 #[derive(Clone)]
 pub(crate) struct EvolutionRunContext {
@@ -103,28 +78,38 @@ pub(crate) struct EvolutionRunContext {
     pub trace_id: String,
     pub supervisor: Option<Weak<RunSupervisor>>,
     pub llm_factory: Option<Arc<dyn LlmProviderFactory>>,
+    pub lease_meta: RunLeaseMeta,
+    pub dry_run_notifications: bool,
 }
 
-tokio::task_local! {
-    pub(crate) static ACTIVE_EVOLUTION_RUN_CTX: EvolutionRunContext;
-}
-
-pub(crate) fn current_evolution_run_ctx() -> Option<EvolutionRunContext> {
-    ACTIVE_EVOLUTION_RUN_CTX.try_with(Clone::clone).ok()
+impl EvolutionToolPort for EvolutionRunContext {
+    fn execute_evolution_tool<'a>(
+        &'a self,
+        kind: EvolutionToolKind,
+        args: &'a Value,
+    ) -> Pin<Box<dyn Future<Output = ToolDetailedResult> + Send + 'a>> {
+        Box::pin(async move {
+            match kind {
+                EvolutionToolKind::BuiltinEvolve => execute_builtin_evolve_ctx(self, args).await,
+                EvolutionToolKind::BuiltinApproval => execute_builtin_approval_ctx(self, args).await,
+                _ => execute_candidate_tool_ctx(self, kind, args).await,
+            }
+        })
+    }
 }
 
 pub(crate) fn resolve_active_supervisor(ctx: &EvolutionRunContext) -> Arc<RunSupervisor> {
     if let Some(sup) = ctx.supervisor.as_ref().and_then(Weak::upgrade) {
         return sup;
     }
-    let lease_meta = current_lease_meta();
-    let policy = match (lease_meta.executor_id, lease_meta.lease_ttl_ms) {
+    let lease_meta = &ctx.lease_meta;
+    let policy = match (&lease_meta.executor_id, lease_meta.lease_ttl_ms) {
         (Some(exec), Some(ttl)) if exec.starts_with("cli-direct:") => LeasePolicy::Ephemeral {
-            executor_id: exec,
+            executor_id: exec.clone(),
             lease_ttl_ms: ttl,
         },
         (Some(exec), Some(ttl)) => LeasePolicy::Recoverable {
-            executor_id: exec,
+            executor_id: exec.clone(),
             lease_ttl_ms: ttl,
         },
         _ => LeasePolicy::Unleased,
@@ -153,333 +138,6 @@ pub(crate) fn resolve_active_supervisor(ctx: &EvolutionRunContext) -> Arc<RunSup
         .or_else(current_llm_factory)
         .unwrap_or_else(|| Arc::new(LiveLlmAdapter));
     RunSupervisor::new(cfg, ctx.store.clone(), host, llm_factory)
-}
-
-pub fn is_candidate_primitive(name: &str) -> bool {
-    name.trim().starts_with("candidate.")
-}
-
-pub(crate) fn step_references_candidate_primitives(step: &StepDefinition) -> bool {
-    if step.tool.as_deref().is_some_and(is_candidate_primitive) {
-        return true;
-    }
-    if step.cases.values().any(|v| is_candidate_primitive(v)) {
-        return true;
-    }
-    step.tools.iter().any(|t| is_candidate_primitive(t))
-}
-
-pub fn workflow_references_candidate_primitives(wf: &ParsedWorkflow) -> bool {
-    wf.steps.iter().any(step_references_candidate_primitives)
-}
-
-pub fn evolution_tool_kind(name: &str) -> Option<EvolutionToolKind> {
-    match name.trim() {
-        CANDIDATE_INSPECT => Some(EvolutionToolKind::CandidateInspect),
-        CANDIDATE_READ_FILE => Some(EvolutionToolKind::CandidateReadFile),
-        CANDIDATE_APPLY_CHANGES => Some(EvolutionToolKind::CandidateApplyChanges),
-        CANDIDATE_APPROVE_ESCALATION => Some(EvolutionToolKind::CandidateApproveEscalation),
-        CANDIDATE_VERIFY => Some(EvolutionToolKind::CandidateVerify),
-        CANDIDATE_PROMOTE => Some(EvolutionToolKind::CandidatePromote),
-        CANDIDATE_DISCARD => Some(EvolutionToolKind::CandidateDiscard),
-        CANDIDATE_WORKSPACE_CATALOG => Some(EvolutionToolKind::CandidateWorkspaceCatalog),
-        CANDIDATE_WORKSPACE_SEARCH => Some(EvolutionToolKind::CandidateWorkspaceSearch),
-        CANDIDATE_WORKSPACE_READ => Some(EvolutionToolKind::CandidateWorkspaceRead),
-        BUILTIN_EVOLVE => Some(EvolutionToolKind::BuiltinEvolve),
-        BUILTIN_APPROVAL => Some(EvolutionToolKind::BuiltinApproval),
-        _ => None,
-    }
-}
-
-pub fn candidate_tool_defs() -> Vec<UnifiedToolInfo> {
-    vec![
-        UnifiedToolInfo {
-            name: CANDIDATE_INSPECT.to_string(),
-            display_name: Some("Candidate Inspect".to_string()),
-            source: UnifiedToolSource::Builtin,
-            description: "Inspect target workflow, referenced scripts/tools/prompts/tests/evals, reverse callers, and optional seed run/feedback/knowledge-gap context inside an isolated Candidate.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "required": ["candidate_id", "target_workflow"],
-                "properties": {
-                    "candidate_id": { "type": "string" },
-                    "target_workflow": { "type": "string" },
-                    "requirement": { "type": "string" },
-                    "seed_run_id": { "type": "string" },
-                    "feedback_id": { "type": "string" },
-                    "gap_query": { "type": "string" }
-                }
-            }),
-            output_schema: None,
-            require_approval: false,
-            side_effect: false,
-            approval_timeout_ms: None,
-            timeout_ms: 30_000,
-            max_output_chars: 120_000,
-        },
-        UnifiedToolInfo {
-            name: CANDIDATE_READ_FILE.to_string(),
-            display_name: Some("Candidate Read File".to_string()),
-            source: UnifiedToolSource::Builtin,
-            description: "Read a mutable file from an isolated Candidate staging directory.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "required": ["candidate_id", "path"],
-                "properties": {
-                    "candidate_id": { "type": "string" },
-                    "path": { "type": "string" }
-                }
-            }),
-            output_schema: None,
-            require_approval: false,
-            side_effect: false,
-            approval_timeout_ms: None,
-            timeout_ms: 10_000,
-            max_output_chars: 65_536,
-        },
-        UnifiedToolInfo {
-            name: CANDIDATE_APPLY_CHANGES.to_string(),
-            display_name: Some("Candidate Apply Changes".to_string()),
-            source: UnifiedToolSource::Builtin,
-            description: "Write and/or delete mutable files in an isolated Candidate and check privilege escalations.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "required": ["candidate_id"],
-                "properties": {
-                    "candidate_id": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "files_to_write": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["path", "content"],
-                            "properties": {
-                                "path": { "type": "string" },
-                                "content": { "type": "string" }
-                            }
-                        }
-                    },
-                    "files_to_delete": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    }
-                }
-            }),
-            output_schema: None,
-            require_approval: false,
-            side_effect: false,
-            approval_timeout_ms: None,
-            timeout_ms: 30_000,
-            max_output_chars: 120_000,
-        },
-        UnifiedToolInfo {
-            name: CANDIDATE_APPROVE_ESCALATION.to_string(),
-            display_name: Some("Candidate Approve Privilege Escalation".to_string()),
-            source: UnifiedToolSource::Builtin,
-            description: "Operator Approval Gate required before L3 trial execution when a Candidate expands host, bash, secret env, sandbox network, or approval-gate privileges.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "required": ["candidate_id", "fingerprint"],
-                "properties": {
-                    "candidate_id": { "type": "string" },
-                    "target_workflow": { "type": "string" },
-                    "fingerprint": { "type": "string" },
-                    "escalations": { "type": "array" }
-                }
-            }),
-            output_schema: None,
-            require_approval: true,
-            side_effect: true,
-            approval_timeout_ms: None,
-            timeout_ms: 30_000,
-            max_output_chars: 32_768,
-        },
-        UnifiedToolInfo {
-            name: CANDIDATE_VERIFY.to_string(),
-            display_name: Some("Candidate Verify (L1+L2+L3)".to_string()),
-            source: UnifiedToolSource::Builtin,
-            description: "Run three-layer verification (L1 static/call-graph, L2 tests/evals, L3 EvalSandbox trial) on a Candidate.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "required": ["candidate_id"],
-                "properties": {
-                    "candidate_id": { "type": "string" },
-                    "target_workflow": { "type": "string" },
-                    "seed_run_id": { "type": "string" },
-                    "sample_input_json": {},
-                    "trial_input_json": {}
-                }
-            }),
-            output_schema: None,
-            require_approval: false,
-            side_effect: false,
-            approval_timeout_ms: None,
-            timeout_ms: 180_000,
-            max_output_chars: 120_000,
-        },
-        UnifiedToolInfo {
-            name: CANDIDATE_PROMOTE.to_string(),
-            display_name: Some("Candidate Promote to Live Workspace".to_string()),
-            source: UnifiedToolSource::Builtin,
-            description: "Operator Approval Gate required before atomically promoting a verified Candidate to the live workspace and recording a Revision.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "required": ["candidate_id"],
-                "properties": {
-                    "candidate_id": { "type": "string" },
-                    "target_workflow": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "diffs": { "type": "array" },
-                    "verification": { "type": ["object", "null"] },
-                    "unexecuted_side_effect_scripts": { "type": "array" }
-                }
-            }),
-            output_schema: None,
-            require_approval: true,
-            side_effect: true,
-            approval_timeout_ms: None,
-            timeout_ms: 30_000,
-            max_output_chars: 65_536,
-        },
-        UnifiedToolInfo {
-            name: CANDIDATE_DISCARD.to_string(),
-            display_name: Some("Candidate Discard".to_string()),
-            source: UnifiedToolSource::Builtin,
-            description: "Discard an isolated Candidate staging directory when the evolution task is cancelled or no changes are required.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "required": ["candidate_id"],
-                "properties": {
-                    "candidate_id": { "type": "string" },
-                    "reason": { "type": "string" }
-                }
-            }),
-            output_schema: None,
-            require_approval: false,
-            side_effect: false,
-            approval_timeout_ms: None,
-            timeout_ms: 15_000,
-            max_output_chars: 16_384,
-        },
-        UnifiedToolInfo {
-            name: CANDIDATE_WORKSPACE_CATALOG.to_string(),
-            display_name: Some("Workspace Read-Only Catalog".to_string()),
-            source: UnifiedToolSource::Builtin,
-            description: "Read-only catalog of workspace workflows, tools, scripts, prompts, tests/evals, call relationships, and optional run/workflow focus.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "question": { "type": "string" },
-                    "target_workflow": { "type": "string" },
-                    "seed_run_id": { "type": "string" }
-                }
-            }),
-            output_schema: None,
-            require_approval: false,
-            side_effect: false,
-            approval_timeout_ms: None,
-            timeout_ms: 20_000,
-            max_output_chars: 120_000,
-        },
-        UnifiedToolInfo {
-            name: CANDIDATE_WORKSPACE_SEARCH.to_string(),
-            display_name: Some("Workspace Read-Only Search".to_string()),
-            source: UnifiedToolSource::Builtin,
-            description: "Read-only case-insensitive search across workflows, inline/config tools (`config/tools*.yaml`), scripts, and prompts.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "required": ["query"],
-                "properties": {
-                    "query": { "type": "string" },
-                    "scope": {
-                        "type": "string",
-                        "enum": ["all", "workflows", "tools", "scripts", "prompts"]
-                    },
-                    "max_matches": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 100
-                    }
-                }
-            }),
-            output_schema: None,
-            require_approval: false,
-            side_effect: false,
-            approval_timeout_ms: None,
-            timeout_ms: 15_000,
-            max_output_chars: 65_536,
-        },
-        UnifiedToolInfo {
-            name: CANDIDATE_WORKSPACE_READ.to_string(),
-            display_name: Some("Workspace Read-Only File & Tool Reader".to_string()),
-            source: UnifiedToolSource::Builtin,
-            description: "Read-only targeted reader for workspace workflow files, scripts, prompts, line ranges, or specific tool definitions in `config/tools*.yaml`.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "tool_name": { "type": "string" },
-                    "workflow_name": { "type": "string" },
-                    "start_line": { "type": "integer", "minimum": 1 },
-                    "end_line": { "type": "integer", "minimum": 1 }
-                }
-            }),
-            output_schema: None,
-            require_approval: false,
-            side_effect: false,
-            approval_timeout_ms: None,
-            timeout_ms: 10_000,
-            max_output_chars: 65_536,
-        },
-    ]
-}
-
-fn candidate_tool_info(kind: EvolutionToolKind) -> Option<UnifiedToolInfo> {
-    let target_name = match kind {
-        EvolutionToolKind::CandidateInspect => CANDIDATE_INSPECT,
-        EvolutionToolKind::CandidateReadFile => CANDIDATE_READ_FILE,
-        EvolutionToolKind::CandidateApplyChanges => CANDIDATE_APPLY_CHANGES,
-        EvolutionToolKind::CandidateApproveEscalation => CANDIDATE_APPROVE_ESCALATION,
-        EvolutionToolKind::CandidateVerify => CANDIDATE_VERIFY,
-        EvolutionToolKind::CandidatePromote => CANDIDATE_PROMOTE,
-        EvolutionToolKind::CandidateDiscard => CANDIDATE_DISCARD,
-        EvolutionToolKind::CandidateWorkspaceCatalog => CANDIDATE_WORKSPACE_CATALOG,
-        EvolutionToolKind::CandidateWorkspaceSearch => CANDIDATE_WORKSPACE_SEARCH,
-        EvolutionToolKind::CandidateWorkspaceRead => CANDIDATE_WORKSPACE_READ,
-        EvolutionToolKind::BuiltinEvolve | EvolutionToolKind::BuiltinApproval => return None,
-    };
-    candidate_tool_defs()
-        .into_iter()
-        .find(|info| info.name == target_name)
-}
-
-pub(crate) async fn execute_evolution_tool(
-    kind: EvolutionToolKind,
-    args: &Value,
-) -> ToolDetailedResult {
-    let t0 = Instant::now();
-    let Some(ctx) = current_evolution_run_ctx() else {
-        let msg = match kind {
-            EvolutionToolKind::BuiltinApproval => {
-                "approval_requires_workflow_run: `builtin.approval` must be executed inside a workflow run"
-            }
-            _ => "evolve_requires_workflow_run: `builtin.evolve` and `candidate.*` tools must be executed inside a workflow run",
-        };
-        return ToolDetailedResult {
-            outcome: ToolExecOutcome::Error(msg.to_string()),
-            sources: Vec::new(),
-            logs: Vec::new(),
-            connection_calls: Vec::new(),
-            duration_ms: t0.elapsed().as_millis() as u64,
-            sql_trace: None,
-        };
-    };
-
-    match kind {
-        EvolutionToolKind::BuiltinEvolve => execute_builtin_evolve_ctx(&ctx, args).await,
-        EvolutionToolKind::BuiltinApproval => execute_builtin_approval_ctx(&ctx, args).await,
-        _ => execute_candidate_tool_ctx(&ctx, kind, args).await,
-    }
 }
 
 async fn execute_candidate_tool_ctx(
@@ -2219,6 +1877,7 @@ async fn execute_builtin_evolve_inner(
                 &reply_message,
                 false,
                 None,
+                ctx.dry_run_notifications,
                 &ctx.redactor,
             )
             .await;
@@ -2361,6 +2020,7 @@ async fn execute_builtin_evolve_inner(
             &reply_message,
             false,
             None,
+            ctx.dry_run_notifications,
             &ctx.redactor,
         )
         .await;

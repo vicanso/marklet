@@ -618,7 +618,8 @@ pub async fn send_evolve_chat_notification(
     }
 
     let res = registry
-        .execute_tool_detailed(clean, &Value::Object(arg_map), resolver, redactor, None)
+        .call(clean, &Value::Object(arg_map), resolver, redactor)
+        .detailed()
         .await;
     match res.outcome {
         ToolExecOutcome::Success(_) => Ok(()),

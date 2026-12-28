@@ -210,7 +210,7 @@ async fn end_to_end_workflow_with_mcp_approval_and_jsonl() {
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -348,7 +348,7 @@ async fn approval_rejected_in_llm_loop_returns_graceful_reply() {
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -466,7 +466,7 @@ async fn approval_rejected_in_tool_step_terminates_run_as_rejected() {
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -681,7 +681,7 @@ async fn workflow_loop_with_append_context_and_optional_vars() {
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
 
     let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
@@ -1373,7 +1373,7 @@ steps:
 
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
 
     let (events_tx, _) = tokio::sync::broadcast::channel(128);
@@ -1716,7 +1716,7 @@ steps:
     store.upsert_workspace(&ws).await.unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     let (events_tx, _) = tokio::sync::broadcast::channel(32);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
 
@@ -2378,7 +2378,7 @@ Skipped.
     store.upsert_workspace(&ws).await.unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -2487,7 +2487,7 @@ async fn mcp_wildcard_tools_allowlist_and_validation() {
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -2665,7 +2665,7 @@ tools:
     let models = load_models_for_workspace(&home, Some(&ws_dir)).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -3068,7 +3068,7 @@ tools:
     let models = load_models_for_workspace(&home, Some(&ws_dir)).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -3316,7 +3316,7 @@ tools:
     let models = load_models_for_workspace(&home, Some(&ws_dir)).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -3479,7 +3479,7 @@ Hello
     let models = load_models_for_workspace(&home, Some(&ws_dir)).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &ToolsYamlFile::default(), &resolver, &redactor)
         .await;
@@ -3908,7 +3908,7 @@ async fn branch_empty_non_empty_and_exact_priority_matching() {
 
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
@@ -4442,7 +4442,7 @@ async fn workflow_timeout_validation_and_enforcement() {
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
     let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
     let (events_tx, _) = broadcast::channel(64);
@@ -4609,7 +4609,7 @@ echo '{"ok":true,"attempt":2}'
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -4847,7 +4847,7 @@ echo '{"recovered":true}'
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -4970,7 +4970,7 @@ async fn phase0_rejected_and_cancelled_never_retried_or_on_error() {
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -5189,7 +5189,7 @@ async fn phase0_foreach_on_llm_and_item_vs_step_failure() {
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -5520,7 +5520,7 @@ steps:
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -5795,7 +5795,7 @@ steps:
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -6098,7 +6098,7 @@ async fn workspace_default_model_resolution_and_static_checks() {
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
 
     let reg_tools = registry.registered_names().await;
@@ -6326,7 +6326,7 @@ Explain {{input.topic}} in three bullet points.
         created_at: chrono::Utc::now().to_rfc3339(),
     };
     store.upsert_workspace(&ws).await.unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let (events_tx, _) = broadcast::channel(64);
@@ -6489,7 +6489,7 @@ tools:
     // Runtime execution with omitted optional `repo?` vs provided `repo`
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = ToolRegistry::new(ws_dir.clone());
+    let registry = ToolRegistry::standalone(ws_dir.clone());
     registry
         .reload(&ws_dir, &parsed, &resolver, &redactor)
         .await;
@@ -6573,7 +6573,7 @@ tools:
 
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -6814,7 +6814,7 @@ mcp_servers:
     .unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = ToolRegistry::new(ws_dir.clone());
+    let registry = ToolRegistry::standalone(ws_dir.clone());
     registry
         .reload(&ws_dir, &base_tools, &resolver, &redactor)
         .await;
@@ -6981,7 +6981,7 @@ A=[{{context.a}}|{{context.a.last}}] B=[{{context.b.last}}]
     let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -7404,7 +7404,7 @@ Look up topic {{input.topic}} using the helper workflow.
     let tools_file = load_tools_file(&ws_dir).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -7601,7 +7601,7 @@ Run gated_helper.
     run_models.insert("mock-smart".to_string(), builtin_mock_model());
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -7959,7 +7959,7 @@ async fn phase2_foreach_concurrency_preserves_order_and_aborts_on_reject() {
     let tools_file = load_tools_file(&ws_dir).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -8199,7 +8199,7 @@ async fn phase2_parallel_group_snapshot_state_order_failure_routing_and_loop_lim
     let tools_file = load_tools_file(&ws_dir).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -8569,7 +8569,7 @@ async fn phase3_approval_edited_args_validation_and_trace_audit() {
     let tools_file = load_tools_file(&ws_dir).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -8745,7 +8745,7 @@ steps:
     store.upsert_workspace(&ws_rec).await.unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
 
     let valid_wf = parse_workflow_markdown(
         r#"---
@@ -9281,7 +9281,7 @@ cases:
     let tools_file = load_tools_file(ws.path()).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(ws.path())));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.path().to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws.path().to_path_buf()));
     registry
         .reload(ws.path(), &tools_file, &resolver, &redactor)
         .await;
@@ -9599,7 +9599,7 @@ cases:
     let tools_file = load_tools_file(ws.path()).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(ws.path())));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.path().to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws.path().to_path_buf()));
     registry
         .reload(ws.path(), &tools_file, &resolver, &redactor)
         .await;
@@ -9740,7 +9740,7 @@ Prepare check
     let tools_file = load_tools_file(ws.path()).unwrap();
     let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(ws.path())));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.path().to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws.path().to_path_buf()));
     registry
         .reload(ws.path(), &tools_file, &resolver, &redactor)
         .await;
@@ -10671,7 +10671,7 @@ async fn phase6a_adhoc_sql_describe_and_all_9_rejection_rules() {
     let tools_file = load_tools_file(ws).unwrap();
     let resolver = SecretResolver::new(ws.to_path_buf(), Some(ws));
     let redactor = SecretRedactor::new();
-    let registry = ToolRegistry::new(ws.to_path_buf());
+    let registry = ToolRegistry::standalone(ws.to_path_buf());
     registry
         .reload(ws, &tools_file, &resolver, &redactor)
         .await;
@@ -10815,7 +10815,7 @@ async fn phase6a_limit_rewrite_readonly_tx_and_traces() {
     let tools_file = load_tools_file(ws).unwrap();
     let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws.to_path_buf()));
     registry
         .reload(ws, &tools_file, &resolver, &redactor)
         .await;
@@ -11008,7 +11008,7 @@ steps:
     let tools_file = load_tools_file(ws).unwrap();
     let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws.to_path_buf()));
     registry
         .reload(ws, &tools_file, &resolver, &redactor)
         .await;
@@ -11400,7 +11400,7 @@ async fn phase6a_meta_empty_signal_and_branch_routing() {
     let tools_file = load_tools_file(ws).unwrap();
     let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws.to_path_buf()));
     registry
         .reload(ws, &tools_file, &resolver, &redactor)
         .await;
@@ -11918,7 +11918,7 @@ steps:
     let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
     let redactor = Arc::new(SecretRedactor::new());
     redactor.register("sk-conv-secret-123");
-    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws.to_path_buf()));
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
     let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
     let ws_rec = WorkspaceRecord {
@@ -12164,7 +12164,7 @@ steps:
     let tools_file = load_tools_file(ws).unwrap();
     let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws.to_path_buf()));
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
     let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
     let ws_rec = WorkspaceRecord {
@@ -12405,7 +12405,7 @@ not_valid_json
     let tools_file = load_tools_file(ws).unwrap();
     let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws.to_path_buf()));
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
     let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
     let ws_rec = WorkspaceRecord {
@@ -12751,7 +12751,7 @@ Look up info using the helper workflow.
     let tools_file = load_tools_file(ws).unwrap();
     let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws.to_path_buf()));
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
     let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
     let ws_rec = WorkspaceRecord {
@@ -12923,7 +12923,7 @@ steps:
     let tools_file = load_tools_file(ws).unwrap();
     let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws.to_path_buf()));
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
     let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
     let ws_rec = WorkspaceRecord {
@@ -13125,7 +13125,7 @@ steps:
     let tools_file = load_tools_file(ws).unwrap();
     let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    let registry = Arc::new(ToolRegistry::standalone(ws.to_path_buf()));
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
     let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
     let ws_rec = WorkspaceRecord {
@@ -13434,7 +13434,7 @@ async fn wecom_messages_streamable_http_fallback_large_payload_and_reconnect() {
 
     let resolver = Arc::new(SecretResolver::new(dir.path().to_path_buf(), Some(dir.path())));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = ToolRegistry::new(dir.path().to_path_buf());
+    let registry = ToolRegistry::standalone(dir.path().to_path_buf());
     registry
         .reload(dir.path(), &tools_file, &resolver, &redactor)
         .await;
@@ -13527,7 +13527,7 @@ async fn wecom_messages_lazy_connect_after_offline_startup() {
     let tools_file = parse_tools_yaml(&tools_yaml, "config/tools.yaml").unwrap();
     let resolver = Arc::new(SecretResolver::new(dir.path().to_path_buf(), Some(dir.path())));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = ToolRegistry::new(dir.path().to_path_buf());
+    let registry = ToolRegistry::standalone(dir.path().to_path_buf());
     registry
         .load_local_and_seed_mcp(dir.path(), &tools_file)
         .await;
@@ -13843,7 +13843,7 @@ eval_ok
     let tools_file = load_tools_file(&ws_dir).unwrap();
     let resolver = Arc::new(SecretResolver::new(dir.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -14396,7 +14396,7 @@ steps:
         created_at: chrono::Utc::now().to_rfc3339(),
     };
     store.upsert_workspace(&ws).await.unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
@@ -14501,7 +14501,7 @@ async fn m3_active_execution_time_excludes_human_waits() {
         created_at: chrono::Utc::now().to_rfc3339(),
     };
     store.upsert_workspace(&ws).await.unwrap();
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
 
     // 1. Workflow timeout (1s) + step timeout (1s) do NOT count 1.3s approval wait -> Completed
@@ -14937,7 +14937,7 @@ async fn x_secret_tool_args_lazy_resolution_and_llm_scope_guard() {
     let tools_file = load_tools_file(&ws_dir).unwrap();
     let resolver = Arc::new(SecretResolver::new(dir.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -15399,7 +15399,7 @@ steps:
 
     let resolver = Arc::new(SecretResolver::new(home, Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     registry.reload(&ws_dir, &tools, &resolver, &redactor).await;
     let models: BTreeMap<String, ModelConfig> = BTreeMap::new();
     let (events_tx, _) = broadcast::channel(32);
@@ -15783,7 +15783,7 @@ steps:
 
     let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let registry = Arc::new(ToolRegistry::standalone(ws_dir.clone()));
     let tools_file = load_tools_file(&ws_dir).unwrap();
     registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
 
@@ -16675,8 +16675,11 @@ a2a_peers:
     let tools_file = parse_tools_yaml(&tools_yaml, "config/tools.yaml").unwrap();
     let resolver = Arc::new(SecretResolver::new(dir.path().to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
-    registry.attach_marklet_home(dir.path().to_path_buf()).await;
+    let registry = Arc::new(
+        ToolRegistry::builder(ws_dir.clone())
+            .marklet_home(dir.path().to_path_buf())
+            .build(),
+    );
     registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
 
     let tools = registry.list_tools().await;
@@ -17317,4 +17320,587 @@ Check order {{input.order_id}}.
     assert_eq!(detail.steps[0].tool_calls.len(), 1);
     assert_eq!(detail.steps[0].tool_calls[0].tool_name, "lookup_order");
     assert_eq!(detail.steps[0].tool_calls[0].status, "ok");
+}
+
+#[tokio::test]
+async fn llm_step_approval_rearm_and_ts_abort_grace_honor_step_cancellation() {
+    use marklet_core::llm::{FunctionCallSpec, ScriptedLlmAdapter, ScriptedTurn, ToolCallRequest};
+    use marklet_core::store::turso::tool_kv::KvScope;
+    use marklet_core::supervisor::TestWorkspaceBuilder;
+
+    // 1. Live RequestLive + recovered RearmPending Approval Gate both race wait_cancelled cleanly.
+    let mut scripted_cfg = builtin_mock_model();
+    scripted_cfg.name = "scripted".to_string();
+    let tw = TestWorkspaceBuilder::new()
+        .with_model("scripted", scripted_cfg.clone())
+        .with_default_model("scripted")
+        .with_approval_timeout_ms(30_000)
+        .with_lease_policy(LeasePolicy::Recoverable {
+            executor_id: "exec-old".to_string(),
+            lease_ttl_ms: 80,
+        })
+        .with_file(
+            "config/tools.yaml",
+            r#"tools:
+  - name: gated_echo
+    type: bash
+    require_approval: true
+    description: Approval gated echo tool
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' 'ok'"]
+"#,
+        )
+        .with_workflow(
+            "llm_approval_cancel",
+            r#"---
+name: llm_approval_cancel
+model: scripted
+steps:
+  - id: ask
+    type: llm
+    tools: ["gated_echo"]
+    terminal: true
+---
+## ask
+Call gated_echo.
+"#,
+        )
+        .with_scripted_llm(vec![
+            ScriptedTurn::ToolCalls(vec![ToolCallRequest {
+                id: "call_apr_1".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCallSpec {
+                    name: "gated_echo".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }]),
+            ScriptedTurn::ToolCalls(vec![ToolCallRequest {
+                id: "call_apr_2".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCallSpec {
+                    name: "gated_echo".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }]),
+        ])
+        .build()
+        .await
+        .unwrap();
+
+    // 1a. Live RequestLive honors step cancellation immediately instead of hanging 30s.
+    let mut rx_live = tw.supervisor.subscribe_events();
+    let sup_live = tw.supervisor.clone();
+    let trace_live = "trc_llm_apr_live".to_string();
+    let trace_live_evt = trace_live.clone();
+    tokio::spawn(async move {
+        while let Ok(evt) = rx_live.recv().await {
+            if let RunEvent::ApprovalRequested { approval, rearmed } = evt
+                && approval.trace_id == trace_live_evt
+                && !rearmed
+            {
+                let _ = sup_live.cancel_run(&trace_live_evt).await;
+                break;
+            }
+        }
+    });
+
+    let live_start = std::time::Instant::now();
+    let live_run = tw
+        .supervisor
+        .run(&tw.workspace.id, "llm_approval_cancel")
+        .trace_id(&trace_live)
+        .session_id("sess_llm_apr_live")
+        .input(json!({}))
+        .source("test")
+        .await
+        .unwrap();
+    assert_eq!(live_run.status, RunStatus::Cancelled);
+    assert!(
+        live_start.elapsed() < std::time::Duration::from_secs(5),
+        "RequestLive cancellation hung: {:?}",
+        live_start.elapsed()
+    );
+
+    // 1b. Simulate recovery during WaitingApproval on a fresh supervisor (RearmPending),
+    // and verify cancel_run unblocks RearmPending immediately too.
+    let trace_rearm = "trc_llm_apr_rearm".to_string();
+    let (tx1, _) = broadcast::channel(32);
+    let broker1 = Arc::new(ApprovalBroker::new(tx1.clone(), tw.store.clone()));
+    let mut cfg1 = SupervisorConfig::new(tw.home_dir.clone()).with_events_and_broker(tx1, broker1);
+    cfg1.approval_timeout_ms = 30_000;
+    let sup1 = RunSupervisor::for_test_snapshot_with(
+        cfg1,
+        snapshot_for_test(
+            tw.workspace.clone(),
+            tw.models.clone(),
+            tw.default_model.clone(),
+            tw.registry.clone(),
+            tw.resolver.clone(),
+            tw.redactor.clone(),
+        ),
+        tw.store.clone(),
+        Arc::new(ScriptedLlmAdapter::new(vec![ScriptedTurn::ToolCalls(vec![
+            ToolCallRequest {
+                id: "call_apr_rearm".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCallSpec {
+                    name: "gated_echo".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            },
+        ])])),
+        LeasePolicy::Unleased,
+    );
+    let mut rx_rearm_seed = sup1.subscribe_events();
+    let sup1_run = sup1.clone();
+    let ws_id = tw.workspace.id.clone();
+    let trace_c = trace_rearm.clone();
+    let _seed_handle = tokio::spawn(async move {
+        let _ = sup1_run
+            .run(&ws_id, "llm_approval_cancel")
+            .trace_id(&trace_c)
+            .session_id("sess_llm_apr_rearm")
+            .input(json!({}))
+            .source("test")
+            .await;
+    });
+    let mut entered_wait = false;
+    let seed_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < seed_deadline {
+        if let Ok(Ok(RunEvent::ApprovalRequested { approval, .. })) =
+            tokio::time::timeout(std::time::Duration::from_millis(250), rx_rearm_seed.recv()).await
+            && approval.trace_id == trace_rearm
+        {
+            entered_wait = true;
+            break;
+        }
+    }
+    assert!(entered_wait, "seeded run never entered WaitingApproval");
+    let seeded_rec = tw
+        .store
+        .get_run_record(&trace_rearm)
+        .await
+        .unwrap()
+        .expect("seeded run record exists");
+
+    let (tx2, _) = broadcast::channel(32);
+    let broker2 = Arc::new(ApprovalBroker::new(tx2.clone(), tw.store.clone()));
+    let mut cfg2 = SupervisorConfig::new(tw.home_dir.clone()).with_events_and_broker(tx2, broker2);
+    cfg2.approval_timeout_ms = 30_000;
+    let sup2 = RunSupervisor::for_test_snapshot_with(
+        cfg2,
+        snapshot_for_test(
+            tw.workspace.clone(),
+            tw.models.clone(),
+            tw.default_model.clone(),
+            tw.registry.clone(),
+            tw.resolver.clone(),
+            tw.redactor.clone(),
+        ),
+        tw.store.clone(),
+        Arc::new(ScriptedLlmAdapter::new(Vec::<ScriptedTurn>::new())),
+        LeasePolicy::Unleased,
+    );
+    let mut rx_rearm = sup2.subscribe_events();
+    let sup2_c = sup2.clone();
+    let trace_rearm_c = trace_rearm.clone();
+    tokio::spawn(async move {
+        while let Ok(evt) = rx_rearm.recv().await {
+            if let RunEvent::ApprovalRequested { approval, rearmed } = evt
+                && approval.trace_id == trace_rearm_c
+                && rearmed
+            {
+                let _ = sup2_c.cancel_run(&trace_rearm_c).await;
+                break;
+            }
+        }
+    });
+
+    let rearm_start = std::time::Instant::now();
+    let final_rearm = sup2
+        .run(&tw.workspace.id, "llm_approval_cancel")
+        .trace_id(&trace_rearm)
+        .session_id("sess_llm_apr_rearm")
+        .input(json!({}))
+        .source("test")
+        .recovery(marklet_core::engine::runner::RecoveryLaunchContext {
+            previous_status: "waiting_approval".to_string(),
+            reason: "daemon_restart".to_string(),
+            initial_active_exec_ms: 10,
+            started_at: seeded_rec.started_at,
+        })
+        .already_inserted(true)
+        .await
+        .unwrap();
+    assert_eq!(final_rearm.status, RunStatus::Cancelled);
+    assert!(
+        rearm_start.elapsed() < std::time::Duration::from_secs(5),
+        "RearmPending cancellation hung: {:?}",
+        rearm_start.elapsed()
+    );
+
+    // 2. Live TypeScript Tool inside LLM Step receives the 350ms ctx.signal abort grace window
+    // on step timeout instead of being dropped immediately by an outer select!.
+    let tw_ts = TestWorkspaceBuilder::new()
+        .with_model("scripted", scripted_cfg)
+        .with_default_model("scripted")
+        .with_file(
+            "config/tools.yaml",
+            r#"tools:
+  - name: graceful_ts
+    type: ts
+    description: TypeScript tool performing async cleanup on abort
+    timeout_ms: 5000
+    code: |
+      export default async function (_input, ctx) {
+        return await new Promise((resolve) => {
+          ctx.signal.addEventListener("abort", async () => {
+            await ctx.kv.set("grace_marker", { aborted: true, runId: ctx.run.runId }, { ttl: "10m", scope: "workspace" });
+            resolve({ graceful: true });
+          });
+        });
+      }
+"#,
+        )
+        .with_workflow(
+            "ts_abort_grace_llm",
+            r#"---
+name: ts_abort_grace_llm
+model: scripted
+steps:
+  - id: work
+    type: llm
+    tools: ["graceful_ts"]
+    timeout: 120ms
+    max_attempts: 1
+    terminal: true
+---
+## work
+Invoke graceful_ts.
+"#,
+        )
+        .with_scripted_llm(vec![ScriptedTurn::ToolCalls(vec![ToolCallRequest {
+            id: "call_ts_abort".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCallSpec {
+                name: "graceful_ts".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }])])
+        .build()
+        .await
+        .unwrap();
+
+    let ts_run = tw_ts
+        .supervisor
+        .run(&tw_ts.workspace.id, "ts_abort_grace_llm")
+        .trace_id("trc_ts_grace_llm")
+        .session_id("sess_ts_grace_llm")
+        .input(json!({}))
+        .source("test")
+        .await
+        .unwrap();
+    assert_eq!(ts_run.status, RunStatus::Failed);
+    assert!(
+        ts_run.error.as_deref().unwrap_or("").contains("step_timeout:"),
+        "expected step_timeout error, got {:?}",
+        ts_run.error
+    );
+    let marker = tw_ts
+        .store
+        .kv_get_scoped(
+            &tw_ts.workspace.id,
+            "graceful_ts",
+            KvScope::Workspace,
+            "grace_marker",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        marker,
+        Some(json!({ "aborted": true, "runId": "trc_ts_grace_llm" })),
+        "TypeScript Tool ctx.signal abort listener must finish inside the 350ms grace window"
+    );
+}
+
+#[tokio::test]
+async fn llm_step_callable_subworkflow_enforces_allowed_actors_before_test_mock_and_inherits_llm_factory() {
+    use marklet_core::config::actors::{Actor, ActorKind};
+    use marklet_core::llm::{FunctionCallSpec, ScriptedTurn, ToolCallRequest};
+    use marklet_core::supervisor::TestWorkspaceBuilder;
+    use marklet_core::testing::{TestSandbox, WorkflowTestCase};
+
+    let mut scripted_cfg = builtin_mock_model();
+    scripted_cfg.name = "scripted".to_string();
+    let tw = TestWorkspaceBuilder::new()
+        .with_model("scripted", scripted_cfg)
+        .with_default_model("scripted")
+        .with_file(
+            "config/actors.yaml",
+            r#"groups:
+  admins:
+    - alice
+"#,
+        )
+        .with_file(
+            "config/connections.yaml",
+            r#"connections:
+  - name: docs
+    kind: files
+    access: read
+    root: "./data"
+"#,
+        )
+        .with_file("data/parent.txt", "parent-doc")
+        .with_file("data/child.txt", "child-doc")
+        .with_workflow(
+            "restricted_child",
+            r#"---
+name: restricted_child
+model: scripted
+description: Restricted child workflow for admins only
+allowed_actors:
+  - "group:admins"
+input_schema:
+  type: object
+  properties: {}
+output_schema:
+  type: object
+  required: ["ok"]
+  properties:
+    ok: { type: boolean }
+steps:
+  - id: done
+    type: end
+---
+## done
+{"ok":true}
+"#,
+        )
+        .with_workflow(
+            "wf_step_caller",
+            r#"---
+name: wf_step_caller
+model: scripted
+steps:
+  - id: call_restricted
+    type: workflow
+    workflow: restricted_child
+    terminal: true
+---
+"#,
+        )
+        .with_workflow(
+            "llm_step_caller",
+            r#"---
+name: llm_step_caller
+model: scripted
+steps:
+  - id: call_restricted
+    type: llm
+    workflows: ["restricted_child"]
+    terminal: true
+---
+## call_restricted
+Call restricted_child.
+"#,
+        )
+        .with_workflow(
+            "allowed_child",
+            r#"---
+name: allowed_child
+model: scripted
+description: Child workflow reading docs with citations
+allowed_actors:
+  - "group:admins"
+input_schema:
+  type: object
+  properties: {}
+output_schema:
+  type: object
+  required: ["summary"]
+  properties:
+    summary: { type: string }
+steps:
+  - id: answer
+    type: llm
+    tools: ["docs.read"]
+    citations: required
+    terminal: true
+---
+## answer
+Read data.
+"#,
+        )
+        .with_workflow(
+            "live_parent",
+            r#"---
+name: live_parent
+model: scripted
+steps:
+  - id: orchestrate
+    type: llm
+    tools: ["docs.read"]
+    workflows: ["allowed_child"]
+    max_tool_steps: 4
+    terminal: true
+---
+## orchestrate
+Read parent.txt then call allowed_child.
+"#,
+        )
+        .with_scripted_llm(vec![
+            // Part 1b (LLM Step -> restricted_child under TestSandbox with allow_real_llm)
+            ScriptedTurn::ToolCalls(vec![ToolCallRequest {
+                id: "call_rest_1".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCallSpec {
+                    name: "wf.restricted_child".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }]),
+            ScriptedTurn::Text("denied_by_actor_policy".to_string()),
+            // Part 2 (Live LLM Step -> docs.read [S1] -> wf.allowed_child -> docs.read [S2] -> child citation [S2])
+            ScriptedTurn::ToolCalls(vec![ToolCallRequest {
+                id: "call_p_doc".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCallSpec {
+                    name: "docs.read".to_string(),
+                    arguments: r#"{"path":"parent.txt"}"#.to_string(),
+                },
+            }]),
+            ScriptedTurn::ToolCalls(vec![ToolCallRequest {
+                id: "call_p_child".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCallSpec {
+                    name: "wf.allowed_child".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }]),
+            ScriptedTurn::ToolCalls(vec![ToolCallRequest {
+                id: "call_c_doc".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCallSpec {
+                    name: "docs.read".to_string(),
+                    arguments: r#"{"path":"child.txt"}"#.to_string(),
+                },
+            }]),
+            ScriptedTurn::Text(r#"{"summary":"Child cited [S2]"}"#.to_string()),
+            ScriptedTurn::Text("Parent finished with child.".to_string()),
+        ])
+        .build()
+        .await
+        .unwrap();
+
+    let unauthorized_bob = Actor {
+        kind: ActorKind::User,
+        id: "bob".to_string(),
+        display_name: None,
+        groups: Vec::new(),
+    };
+    let authorized_alice = Actor {
+        kind: ActorKind::User,
+        id: "alice".to_string(),
+        display_name: None,
+        groups: Vec::new(),
+    };
+
+    let sb_case: WorkflowTestCase = serde_yaml::from_str(
+        r#"
+name: actor_before_mock_case
+allow_real_llm: true
+mocks:
+  workflows:
+    restricted_child:
+      output:
+        ok: true
+"#,
+    )
+    .unwrap();
+
+    // 1a. Workflow Step enforces allowed_actors BEFORE consuming restricted_child mock.
+    let sb_wf = Arc::new(TestSandbox::new(&sb_case, tw.store.clone()));
+    let wf_denied = tw
+        .supervisor
+        .run(&tw.workspace.id, "wf_step_caller")
+        .actor(unauthorized_bob.clone())
+        .source("test")
+        .in_test_sandbox(sb_wf.clone())
+        .await
+        .unwrap();
+    assert_eq!(wf_denied.status, RunStatus::Failed);
+    assert!(
+        wf_denied
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("actor_not_allowed:"),
+        "{:?}",
+        wf_denied.error
+    );
+    assert!(
+        sb_wf.next_workflow_mock("restricted_child").is_some(),
+        "Workflow Step must not consume workflow mock when actor_not_allowed triggers"
+    );
+
+    // 1b. LLM Step enforces allowed_actors BEFORE consuming restricted_child mock.
+    let sb_llm = Arc::new(TestSandbox::new(&sb_case, tw.store.clone()));
+    let llm_denied = tw
+        .supervisor
+        .run(&tw.workspace.id, "llm_step_caller")
+        .actor(unauthorized_bob)
+        .source("test")
+        .in_test_sandbox(sb_llm.clone())
+        .await
+        .unwrap();
+    assert_eq!(llm_denied.status, RunStatus::Completed, "{:?}", llm_denied.error);
+    assert_eq!(
+        llm_denied.final_output.as_deref(),
+        Some("denied_by_actor_policy")
+    );
+    assert!(
+        sb_llm.next_workflow_mock("restricted_child").is_some(),
+        "LLM Step must not consume workflow mock when actor_not_allowed triggers"
+    );
+
+    // 2. Live Sub-workflow Call from LLM Step explicitly inherits supervisor's llm_factory
+    // and ParentRunInheritance source numbering (S1 in parent -> S2 in child).
+    let live_parent = tw
+        .supervisor
+        .run(&tw.workspace.id, "live_parent")
+        .trace_id("trc_live_parent_inherit")
+        .actor(authorized_alice)
+        .source("manual")
+        .await
+        .unwrap();
+    assert_eq!(live_parent.status, RunStatus::Completed, "{:?}", live_parent.error);
+    assert_eq!(
+        live_parent.final_output.as_deref(),
+        Some("Parent finished with child.")
+    );
+    let parent_detail = tw
+        .store
+        .get_run_detail(&live_parent.trace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let child_trace_id = parent_detail.steps[0]
+        .tool_calls
+        .iter()
+        .find(|tc| tc.tool_name == "wf.allowed_child")
+        .and_then(|tc| tc.child_trace_id.as_deref())
+        .expect("expected child_trace_id for wf.allowed_child");
+    assert_eq!(
+        parent_detail.steps[0].tool_calls[0].sources[0].id,
+        "S1"
+    );
+    let child_detail = tw.store.get_run_detail(child_trace_id).await.unwrap().unwrap();
+    assert_eq!(child_detail.run.status, RunStatus::Completed);
+    assert_eq!(
+        child_detail.steps[0].tool_calls[0].sources[0].id,
+        "S2",
+        "child Sub-workflow Call must continue ParentRunInheritance source numbering"
+    );
+    assert_eq!(child_detail.steps[0].citations.len(), 1);
+    assert!(child_detail.steps[0].citations[0].valid);
 }

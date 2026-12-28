@@ -898,6 +898,7 @@ pub(crate) async fn execute_prepared_spawn(
         rerun_seed: req.rerun_seed,
         supervisor: Some(Arc::downgrade(sup)),
         llm_factory: Some(sup.llm_factory().clone()),
+        parent_inheritance: None,
     };
 
     let (done_tx, done_rx) = oneshot::channel();

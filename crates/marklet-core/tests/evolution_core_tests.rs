@@ -1870,7 +1870,7 @@ mod su_evolve_and_approval_tests {
 
     async fn build_registry(home: &Path, ws: &Path) -> Arc<ToolRegistry> {
         let tools_file = load_tools_for_workspace(Some(home), ws).unwrap();
-        let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+        let registry = Arc::new(ToolRegistry::standalone(ws.to_path_buf()));
         registry.load_local_and_seed_mcp(ws, &tools_file).await;
         registry
     }
