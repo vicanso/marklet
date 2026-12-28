@@ -1,3 +1,4 @@
+pub mod a2a_card;
 pub mod actors;
 pub mod connections;
 pub mod connections_validate;

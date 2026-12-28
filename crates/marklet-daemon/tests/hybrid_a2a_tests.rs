@@ -206,7 +206,7 @@ async fn hybrid_a2a_falls_back_to_hub_on_collided_private_ip_and_200ms_timeout()
                 let card = card_for_fake.clone();
                 async move {
                     let nonce = q.challenge.unwrap_or_default();
-                    let sig = sign_probe_challenge(&id_fake, Some("impostor"), &nonce).unwrap();
+                    let sig = sign_probe_challenge(&id_fake, &nonce).unwrap();
                     (
                         [("X-Marklet-Probe-Signature", sig)],
                         Json(card),
@@ -367,7 +367,7 @@ async fn hybrid_a2a_verified_lan_4xx_and_jsonrpc_errors_never_fall_back_to_hub()
                     )
                     .expect("caller JWT verified by LAN peer");
                     let nonce = q.challenge.unwrap_or_default();
-                    let sig = sign_probe_challenge(&id_b, Some("node-b"), &nonce).unwrap();
+                    let sig = sign_probe_challenge(&id_b, &nonce).unwrap();
                     ([("X-Marklet-Probe-Signature", sig)], Json(card_c))
                 }
             }),
@@ -493,7 +493,7 @@ async fn hybrid_a2a_egress_prefilter_skips_rfc1918_but_probes_explicit_url_and_o
                 let id_b = id_b_c.clone();
                 let card = card_c.clone();
                 async move {
-                    let sig = sign_probe_challenge(&id_b, Some("node-b"), &q.challenge.unwrap_or_default()).unwrap();
+                    let sig = sign_probe_challenge(&id_b, &q.challenge.unwrap_or_default()).unwrap();
                     ([("X-Marklet-Probe-Signature", sig)], Json(card))
                 }
             }),
@@ -568,7 +568,7 @@ async fn hybrid_a2a_hub_outage_uses_pki_cache_and_enforces_revocation_and_relay_
                 let id_b = id_b_c.clone();
                 let card = card_c.clone();
                 async move {
-                    let sig = sign_probe_challenge(&id_b, Some("node-b"), &q.challenge.unwrap_or_default()).unwrap();
+                    let sig = sign_probe_challenge(&id_b, &q.challenge.unwrap_or_default()).unwrap();
                     ([("X-Marklet-Probe-Signature", sig)], Json(card))
                 }
             }),

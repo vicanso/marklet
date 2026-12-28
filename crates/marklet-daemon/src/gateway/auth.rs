@@ -6,13 +6,11 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
-use marklet_core::config::actors::{Actor, ActorKind};
 use marklet_core::config::gateway::{load_gateway_runtime, GatewayConfigFile};
-use marklet_core::config::identity::{is_eddsa_jwt_token, verify_live_eddsa_jwt};
+use marklet_core::config::identity::{is_eddsa_jwt_token, VerifiedExternalActor};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use serde_json::json;
 
-use crate::file_watch_matcher::constant_time_eq;
 use crate::DaemonState;
 
 pub const MAX_DIRECT_GATEWAY_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -20,7 +18,7 @@ pub const MAX_DIRECT_GATEWAY_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Authenticated external caller context attached by `require_gateway_auth`.
 #[derive(Debug, Clone)]
 pub struct GatewayAuthContext {
-    pub actor: Actor,
+    pub actor: VerifiedExternalActor,
     pub config: GatewayConfigFile,
 }
 
@@ -40,30 +38,14 @@ pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
 pub(crate) fn authenticate_gateway_bearer(
     state: &DaemonState,
     presented: &str,
-) -> Option<(GatewayConfigFile, Actor)> {
+) -> Option<(GatewayConfigFile, VerifiedExternalActor)> {
     if presented.trim().is_empty() {
         return None;
     }
     let resolver = SecretResolver::new(state.marklet_home.clone(), None);
     let redactor = SecretRedactor::new();
     let (cfg, tokens) = load_gateway_runtime(&state.marklet_home, &resolver, &redactor);
-
-    let mut matched_idx: Option<usize> = None;
-    for (idx, entry) in tokens.iter().enumerate() {
-        if entry.actor.is_local() || entry.actor.id.eq_ignore_ascii_case("local") {
-            continue;
-        }
-        if constant_time_eq(presented.as_bytes(), entry.secret.as_bytes()) && matched_idx.is_none()
-        {
-            matched_idx = Some(idx);
-        }
-    }
-
-    let idx = matched_idx?;
-    let actor = tokens.into_iter().nth(idx)?.actor;
-    if actor.is_local() || actor.id.eq_ignore_ascii_case("local") {
-        return None;
-    }
+    let actor = VerifiedExternalActor::from_static_bearer(presented, &tokens)?;
     Some((cfg, actor))
 }
 
@@ -105,42 +87,17 @@ pub(super) async fn require_gateway_auth(
 
         let resolver = SecretResolver::new(state.marklet_home.clone(), None);
         let redactor = SecretRedactor::new();
-        let (cfg, _) = load_gateway_runtime(&state.marklet_home, &resolver, &redactor);
+        let (cfg, tokens) = load_gateway_runtime(&state.marklet_home, &resolver, &redactor);
 
-        let expected_aud = match state.effective_agent_id(&cfg).await {
-            Ok(id) => id,
-            Err(err) => {
-                return unauthorized_response(&format!(
-                    "unauthorized: local node identity unavailable ({err})"
-                ));
-            }
-        };
-        let pki = state.refresh_pki_from_hub_on_miss(&cfg, &presented).await;
-        let now_secs = Utc::now().timestamp();
-        let claims = match verify_live_eddsa_jwt(
-            &presented,
-            &pki,
-            &state.jti_replay_cache,
-            &expected_aud,
-            &bytes,
-            now_secs,
-        ) {
-            Ok(c) => c,
-            Err(err) => {
-                return unauthorized_response(&err);
-            }
+        let actor = match state
+            .identity
+            .verify_live_bearer(&presented, &bytes, &cfg, &tokens, Utc::now().timestamp())
+            .await
+        {
+            Ok(actor) => actor,
+            Err(err) => return unauthorized_response(&err),
         };
 
-        if claims.iss.eq_ignore_ascii_case("local") || claims.iss.eq_ignore_ascii_case("user:local") {
-            return unauthorized_response("unauthorized: forbidden `local` issuer");
-        }
-
-        let actor = Actor {
-            kind: ActorKind::System,
-            id: claims.iss,
-            display_name: None,
-            groups: Vec::new(),
-        };
         let mut rebuilt = Request::from_parts(parts, Body::from(bytes));
         rebuilt
             .extensions_mut()

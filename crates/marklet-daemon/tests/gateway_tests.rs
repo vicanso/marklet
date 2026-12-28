@@ -1683,6 +1683,7 @@ async fn gateway_eddsa_jwt_auth_body_sha256_and_static_bearer_fallback() {
     state.reload_workspace("starter").await.unwrap();
 
     state
+        .identity
         .upsert_pki_entry(PkiAgentEntry {
             agent_id: peer_id.agent_id().to_string(),
             public_key: peer_id.public_key_b64().to_string(),
@@ -1833,6 +1834,7 @@ async fn gateway_eddsa_jwt_auth_body_sha256_and_static_bearer_fallback() {
 
     // Revoking peer key in PKI immediately rejects new JWTs with 401
     state
+        .identity
         .revoke_pki_entry("peer-alice", Some(now * 1000))
         .await
         .unwrap();
@@ -1898,6 +1900,7 @@ async fn gateway_a2a_v1_agent_card_challenge_probe_pascalcase_and_deterministic_
     let peer_id =
         load_or_init_identity(&dir.path().join("peer_probe"), Some("peer-probe")).unwrap();
     state
+        .identity
         .upsert_pki_entry(PkiAgentEntry {
             agent_id: peer_id.agent_id().to_string(),
             public_key: peer_id.public_key_b64().to_string(),

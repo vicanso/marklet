@@ -1,5 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,13 +8,13 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
-use marklet_core::config::actors::{Actor, ActorKind};
+use marklet_core::config::a2a_card::{build_agent_card, AgentCardSkill, AgentCardSpec};
+use marklet_core::config::actors::Actor;
 use marklet_core::config::gateway::{
     gateway_token_sha256_hex, load_gateway_runtime, GatewayConfigFile, DEFAULT_PKI_CACHE_TTL_SECS,
 };
 use marklet_core::config::identity::{
-    is_eddsa_jwt_token, sign_request_eddsa_jwt, validate_agent_id,
-    verify_offline_eddsa_jwt_with_store, DEFAULT_OFFLINE_TASK_TTL_SECS,
+    validate_agent_id, OfflineAuthOutcome, DEFAULT_OFFLINE_TASK_TTL_SECS,
 };
 use marklet_core::config::networks::discover_advertisable_lan_urls;
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
@@ -29,15 +28,12 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 use crate::gateway::a2a::{
-    build_a2a_task_from_detail, build_a2a_task_from_run, detail_waiting_for_operator,
-    extract_a2a_input, extract_context_id, is_run_or_descendant, resolve_a2a_target,
-    OPERATOR_WAIT_MESSAGE,
+    build_a2a_task_from_detail, extract_context_id, A2aDispatchError, A2aDispatchMode,
+    A2aDispatchOutcome, A2aDispatchRequest, A2aRunProgressItem, A2aRunProgressStream,
+    PublishedA2aGateway,
 };
-use crate::gateway::auth::{authenticate_gateway_bearer, extract_bearer_token, GatewayAuthContext};
-use crate::gateway::core::{
-    collect_workspace_catalog_data, dispatch_published_run_with_trace_id, is_terminal_run_status,
-    GatewayError,
-};
+use crate::gateway::auth::{extract_bearer_token, GatewayAuthContext};
+use crate::gateway::core::{collect_workspace_catalog_data, is_terminal_run_status};
 use crate::gateway::{router as gateway_router, router_for_relay_actor};
 use crate::DaemonState;
 
@@ -172,59 +168,39 @@ pub async fn build_sanitized_catalog(state: &DaemonState) -> Result<RelaySanitiz
 }
 
 fn build_card_and_mcp_from_catalog(cat: &RelaySanitizedCatalog) -> (Value, Vec<Value>) {
-    let skills: Vec<Value> = cat
+    let skills: Vec<AgentCardSkill> = cat
         .workflows
         .iter()
-        .map(|w| {
-            let mut tags = vec!["published".to_string()];
-            if w.can_pause_for_operator {
-                tags.push("operator-gated".to_string());
-            } else {
-                tags.push("pause-free".to_string());
-            }
-            if w.has_conversation {
-                tags.push("conversational".to_string());
-            }
-            json!({
-                "id": w.exposed_name,
-                "name": w.title.clone().unwrap_or_else(|| w.workflow_name.clone()),
-                "description": w.description,
-                "tags": tags,
-                "inputModes": ["application/json", "text/plain"],
-                "outputModes": ["application/json", "text/plain"],
-                "inputSchema": w.input_schema,
-                "outputSchema": w.output_schema
-            })
+        .map(|w| AgentCardSkill {
+            id: w.exposed_name.clone(),
+            name: w.title.clone().unwrap_or_else(|| w.workflow_name.clone()),
+            description: w.description.clone(),
+            can_pause_for_operator: w.can_pause_for_operator,
+            has_conversation: w.has_conversation,
+            input_schema: w.input_schema.clone(),
+            output_schema: w.output_schema.clone(),
         })
         .collect();
 
-    let card = json!({
-        "name": cat.agent_name.clone().unwrap_or_else(|| "Marklet".to_string()),
-        "description": cat.agent_description.clone().unwrap_or_else(|| "Marklet Published Workflows A2A Gateway".to_string()),
-        "version": cat.agent_version.clone().unwrap_or_else(|| marklet_core::engine_version().to_string()),
-        "capabilities": {
-            "streaming": true,
-            "pushNotifications": false,
-            "stateTransitionHistory": true
-        },
-        "defaultInputModes": ["application/json", "text/plain"],
-        "defaultOutputModes": ["application/json", "text/plain"],
-        "securitySchemes": {
-            "agentJwt": {
-                "type": "http",
-                "scheme": "bearer",
-                "bearerFormat": "JWT"
-            },
-            "staticBearer": {
-                "type": "http",
-                "scheme": "bearer"
-            }
-        },
-        "security": [
-            { "agentJwt": [] },
-            { "staticBearer": [] }
-        ],
-        "skills": skills
+    let name = cat
+        .agent_name
+        .clone()
+        .unwrap_or_else(|| "Marklet".to_string());
+    let description = cat
+        .agent_description
+        .clone()
+        .unwrap_or_else(|| "Marklet Published Workflows A2A Gateway".to_string());
+    let version = cat
+        .agent_version
+        .clone()
+        .unwrap_or_else(|| marklet_core::engine_version().to_string());
+
+    let card = build_agent_card(&AgentCardSpec {
+        name: &name,
+        description: &description,
+        version: &version,
+        url: None,
+        skills: &skills,
     });
 
     let mcp_tools: Vec<Value> = cat
@@ -384,7 +360,7 @@ pub fn start_relay_connector(
 
         loop {
             if state.is_shutting_down() || stop_token.is_cancelled() {
-                state.hub_connected.store(false, Ordering::Relaxed);
+                state.identity.set_hub_connected(false);
                 break;
             }
 
@@ -396,7 +372,7 @@ pub fn start_relay_connector(
             )
             .await;
 
-            state.hub_connected.store(false, Ordering::Relaxed);
+            state.identity.set_hub_connected(false);
 
             if state.is_shutting_down() || stop_token.is_cancelled() {
                 break;
@@ -426,20 +402,24 @@ async fn run_connected_ws_session(
     let resolver = SecretResolver::new(state.marklet_home.clone(), None);
     let redactor = SecretRedactor::new();
     let (cfg, _) = load_gateway_runtime(&state.marklet_home, &resolver, &redactor);
-    let identity = state.effective_identity().await?;
-    let agent_id = match config
+    if let Some(explicit) = config
         .agent_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(explicit) => validate_agent_id(explicit)?,
-        None => state.effective_agent_id(&cfg).await?,
-    };
+        if state.identity.snapshot().cli_agent_id_override.is_none() {
+            state
+                .identity
+                .set_cli_agent_id_override(Some(validate_agent_id(explicit)?))?;
+        }
+    }
+    let resolved_id = state.identity.resolve_identity(Some(&cfg)).await?;
+    let agent_id = resolved_id.agent_id().to_string();
 
     let ws_url = build_hub_ws_url(&config.relay_url, &agent_id)?;
     let hub_http_base = build_hub_http_base(&config.relay_url)?;
-    let jwt = sign_request_eddsa_jwt(&identity, Some(&agent_id), "hub", b"")?;
+    let jwt = resolved_id.sign_request_jwt("hub", b"")?;
 
     let ws_stream = match dial_hub_ws(&ws_url, &jwt).await {
         Ok(s) => s,
@@ -454,7 +434,7 @@ async fn run_connected_ws_session(
         Err((_, msg)) => return Err(msg),
     };
 
-    state.hub_connected.store(true, Ordering::Relaxed);
+    state.identity.set_hub_connected(true);
     let (mut sink, mut stream) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::channel::<HubClientFrame>(128);
 
@@ -480,7 +460,8 @@ async fn run_connected_ws_session(
         Some(config.relay_token.trim())
     };
     let _ = state
-        .sync_pki_directory_from_hub(&hub_http_base, Some(&agent_id), fallback_tok)
+        .identity
+        .sync_pki_from_hub(&hub_http_base, fallback_tok)
         .await;
 
     let hub_cfg = cfg.effective_hub();
@@ -542,11 +523,11 @@ async fn run_connected_ws_session(
             _ = pki_tick.tick() => {
                 let state_c = state.clone();
                 let base_c = hub_http_base.clone();
-                let aid_c = agent_id.clone();
                 let tok_c = fallback_tok.map(ToString::to_string);
                 tokio::spawn(async move {
                     let _ = state_c
-                        .sync_pki_directory_from_hub(&base_c, Some(&aid_c), tok_c.as_deref())
+                        .identity
+                        .sync_pki_from_hub(&base_c, tok_c.as_deref())
                         .await;
                 });
             }
@@ -585,11 +566,11 @@ async fn run_connected_ws_session(
                         };
                         match server_frame {
                             HubServerFrame::Registered { egress_hash, .. } => {
-                                state.set_self_egress_hash(Some(egress_hash)).await;
+                                state.identity.set_self_egress_hash(Some(egress_hash));
                             }
                             HubServerFrame::Pong => {}
                             HubServerFrame::PkiRevoked { agent_id: revoked_id, revoked_at } => {
-                                let _ = state.revoke_pki_entry(&revoked_id, Some(revoked_at)).await;
+                                let _ = state.identity.revoke_pki_entry(&revoked_id, Some(revoked_at)).await;
                             }
                             HubServerFrame::InboxCancel { task_id, local_trace_id } => {
                                 let trace = match local_trace_id {
@@ -799,6 +780,7 @@ async fn handle_forwarded_ws_request(
             .await;
 
         if let Some(tid) = observed_task_id {
+            let rx = state.events_tx.subscribe();
             if let Ok(Some(detail)) = state.store.get_run_detail(&tid).await {
                 let task_json = build_a2a_task_from_detail(&detail);
                 let st_str = task_json["status"]["state"]
@@ -817,7 +799,20 @@ async fn handle_forwarded_ws_request(
                     })
                     .await;
                 if !terminal {
-                    monitor_run_and_sync(state, out_tx, tid.clone(), tid, caller_id, false).await;
+                    let ctx_id = detail
+                        .run
+                        .conversation_key
+                        .clone()
+                        .unwrap_or_else(|| detail.run.session_id.clone());
+                    let stream = A2aRunProgressStream::observe_existing_run(
+                        state,
+                        tid.clone(),
+                        ctx_id,
+                        &detail,
+                        rx,
+                    );
+                    forward_progress_to_relay(stream, out_tx, tid.clone(), tid, caller_id, false)
+                        .await;
                 }
             }
         }
@@ -887,7 +882,48 @@ async fn handle_forwarded_ws_request(
                 })
                 .await;
             if !terminal {
-                monitor_run_and_sync(state, out_tx, tid.clone(), tid, caller_id, false).await;
+                let rx = state.events_tx.subscribe();
+                if let Ok(Some(detail)) = state.store.get_run_detail(&tid).await {
+                    if !is_terminal_run_status(detail.run.status) {
+                        let ctx_id = detail
+                            .run
+                            .conversation_key
+                            .clone()
+                            .unwrap_or_else(|| detail.run.session_id.clone());
+                        let stream = A2aRunProgressStream::observe_existing_run(
+                            state,
+                            tid.clone(),
+                            ctx_id,
+                            &detail,
+                            rx,
+                        );
+                        forward_progress_to_relay(
+                            stream,
+                            out_tx,
+                            tid.clone(),
+                            tid,
+                            caller_id,
+                            false,
+                        )
+                        .await;
+                    } else {
+                        let final_json = build_a2a_task_from_detail(&detail);
+                        let st = final_json["status"]["state"]
+                            .as_str()
+                            .unwrap_or("completed")
+                            .to_string();
+                        let _ = out_tx
+                            .send(HubClientFrame::TaskSync {
+                                task_id: tid.clone(),
+                                caller_id,
+                                state: st,
+                                task_json: final_json,
+                                terminal: true,
+                                local_trace_id: Some(tid),
+                            })
+                            .await;
+                    }
+                }
             }
         }
     }
@@ -954,11 +990,11 @@ async fn execute_and_sync_offline_task(
     state: Arc<DaemonState>,
     out_tx: mpsc::Sender<HubClientFrame>,
     hub_http_base: String,
-    agent_id: String,
+    _agent_id: String,
     fallback_bearer: Option<String>,
     offline_task_ttl_secs: i64,
     task_id: String,
-    caller_id: String,
+    _caller_id: String,
     auth_header: String,
     payload: String,
     enqueued_at: i64,
@@ -971,65 +1007,44 @@ async fn execute_and_sync_offline_task(
 
     let resolver = SecretResolver::new(state.marklet_home.clone(), None);
     let redactor = SecretRedactor::new();
-    let (cfg, _) = load_gateway_runtime(&state.marklet_home, &resolver, &redactor);
+    let (cfg, tokens) = load_gateway_runtime(&state.marklet_home, &resolver, &redactor);
 
     let mut hdr_map = axum::http::HeaderMap::new();
     if let Ok(hv) = axum::http::HeaderValue::from_str(&auth_header) {
         hdr_map.insert(axum::http::header::AUTHORIZATION, hv);
     }
-    let Some(bearer) = extract_bearer_token(&hdr_map) else {
-        let rej = offline_error_task_json(
-            &task_id,
-            &context_id,
-            "rejected",
-            "unauthorized: missing bearer credential on offline task",
-        );
-        send_offline_ack(&out_tx, &task_id, "rejected", rej, true, None, Some("missing_auth".to_string())).await;
-        return;
-    };
+    let bearer_opt = extract_bearer_token(&hdr_map);
 
-    let actor = if is_eddsa_jwt_token(bearer) {
-        let mut pki = state.get_pki_directory().await;
-        if pki.get_active_public_key(&caller_id).is_none() {
-            if let Ok(refreshed) = state
-                .sync_pki_directory_from_hub(&hub_http_base, Some(&agent_id), fallback_bearer.as_deref())
-                .await
-            {
-                pki = refreshed;
-            }
-        }
-        let expected_aud = state
-            .effective_agent_id(&cfg)
-            .await
-            .unwrap_or_else(|_| agent_id.clone());
-        let now_secs = Utc::now().timestamp();
-        match verify_offline_eddsa_jwt_with_store(
-            bearer,
-            &pki,
-            &state.store,
-            &expected_aud,
+    let caller = match state
+        .identity
+        .verify_offline_task_auth(
+            bearer_opt,
             payload.as_bytes(),
             enqueued_at,
-            now_secs,
             offline_task_ttl_secs,
+            verified_actor,
+            &cfg,
+            &tokens,
+            Some((&hub_http_base, fallback_bearer.as_deref())),
+            &state.store,
         )
         .await
-        {
-            Ok(Some(claims)) => Actor {
-                kind: ActorKind::System,
-                id: claims.iss,
-                display_name: None,
-                groups: Vec::new(),
-            },
-            Ok(None) => {
-                // Duplicate (iss, jti) in durable a2a_processed_jtis: ack without re-executing!
-                if let Ok(Some(detail)) = state.store.get_run_detail(&task_id).await {
+    {
+        Ok(OfflineAuthOutcome::Verified(caller)) => caller,
+        Ok(OfflineAuthOutcome::DuplicateJti { caller }) => {
+            // Duplicate (iss, jti): only ack existing task snapshot if owned by this same caller.
+            match PublishedA2aGateway::get_owned_task(&state, &caller, None, &task_id).await {
+                Ok(detail) => {
                     let tj = build_a2a_task_from_detail(&detail);
-                    let st = tj["status"]["state"].as_str().unwrap_or("completed").to_string();
+                    let st = tj["status"]["state"]
+                        .as_str()
+                        .unwrap_or("completed")
+                        .to_string();
                     let terminal = is_terminal_run_status(detail.run.status);
-                    let tid_owned = task_id.clone();
-                    send_offline_ack(&out_tx, &task_id, &st, tj, terminal, Some(tid_owned), None).await;
-                } else {
+                    send_offline_ack(&out_tx, &task_id, &st, tj, terminal, Some(task_id.clone()), None)
+                        .await;
+                }
+                Err(_) => {
                     let rej = offline_error_task_json(
                         &task_id,
                         &context_id,
@@ -1047,112 +1062,93 @@ async fn execute_and_sync_offline_task(
                     )
                     .await;
                 }
-                return;
             }
-            Err(err) => {
-                let rej = offline_error_task_json(&task_id, &context_id, "rejected", &err);
-                send_offline_ack(&out_tx, &task_id, "rejected", rej, true, None, Some(err)).await;
-                return;
-            }
-        }
-    } else if let Some(a) = verified_actor {
-        if a.is_local() || a.id.eq_ignore_ascii_case("local") {
-            let rej = offline_error_task_json(
-                &task_id,
-                &context_id,
-                "rejected",
-                "forbidden: local actor rejected",
-            );
-            send_offline_ack(&out_tx, &task_id, "rejected", rej, true, None, Some("local_actor_forbidden".to_string())).await;
             return;
         }
-        a
-    } else if let Some((_, a)) = authenticate_gateway_bearer(&state, bearer) {
-        a
-    } else {
-        let rej = offline_error_task_json(
-            &task_id,
-            &context_id,
-            "rejected",
-            "unauthorized: invalid static bearer credential on offline task",
-        );
-        send_offline_ack(&out_tx, &task_id, "rejected", rej, true, None, Some("unauthorized".to_string())).await;
-        return;
-    };
-
-    if actor.is_local() || actor.id.eq_ignore_ascii_case("local") {
-        let rej = offline_error_task_json(
-            &task_id,
-            &context_id,
-            "rejected",
-            "forbidden: local actor rejected",
-        );
-        send_offline_ack(&out_tx, &task_id, "rejected", rej, true, None, Some("local_actor_forbidden".to_string())).await;
-        return;
-    }
-
-    let auth_ctx = GatewayAuthContext { actor, config: cfg };
-    let target = match resolve_a2a_target(&state, None, &auth_ctx, &params).await {
-        Ok(t) => t,
         Err(err) => {
-            let st = if matches!(err, GatewayError::Forbidden(_)) {
-                "rejected"
+            let err_code = if err.contains("missing bearer credential") {
+                "missing_auth".to_string()
+            } else if err.contains("local actor") {
+                "local_actor_forbidden".to_string()
+            } else if err.contains("invalid static bearer") {
+                "unauthorized".to_string()
             } else {
-                "failed"
+                err.clone()
             };
-            let failed = offline_error_task_json(&task_id, &context_id, st, err.message());
-            send_offline_ack(
-                &out_tx,
-                &task_id,
-                st,
-                failed,
-                true,
-                None,
-                Some(err.message().to_string()),
-            )
-            .await;
+            let rej = offline_error_task_json(&task_id, &context_id, "rejected", &err);
+            send_offline_ack(&out_tx, &task_id, "rejected", rej, true, None, Some(err_code)).await;
             return;
         }
     };
 
-    let input = match extract_a2a_input(&params, &target.parsed) {
-        Ok(v) => v,
-        Err(err) => {
-            let failed = offline_error_task_json(&task_id, &context_id, "failed", err.message());
-            send_offline_ack(
-                &out_tx,
-                &task_id,
-                "failed",
-                failed,
-                true,
-                None,
-                Some(err.message().to_string()),
-            )
-            .await;
-            return;
-        }
+    let auth_ctx = GatewayAuthContext {
+        actor: caller,
+        config: cfg,
     };
 
-    let conv_key = if target.has_conversation {
-        Some(context_id.clone())
-    } else {
-        None
-    };
-
-    let initial_run = match dispatch_published_run_with_trace_id(
+    match PublishedA2aGateway::dispatch(
         &state,
-        &target,
-        input,
-        conv_key,
-        Some(context_id.clone()),
-        "a2a",
-        Some(task_id.clone()),
+        A2aDispatchRequest {
+            auth: &auth_ctx,
+            workspace_id: None,
+            envelope_task_id: Some(&task_id),
+            mode: A2aDispatchMode::OfflineInbox,
+            raw_body: payload.as_bytes(),
+        },
     )
     .await
     {
-        Ok(r) => r,
-        Err(err) => {
-            let failed = offline_error_task_json(&task_id, &context_id, "failed", err.message());
+        Ok(A2aDispatchOutcome::SendTask {
+            task_id: root_trace_id,
+            mut task_json,
+            terminal,
+            progress,
+            ..
+        }) => {
+            let status_str = if terminal {
+                task_json["status"]["state"]
+                    .as_str()
+                    .unwrap_or("completed")
+                    .to_string()
+            } else {
+                task_json["status"]["state"] = json!("working");
+                active_pulled
+                    .lock()
+                    .await
+                    .insert(task_id.clone(), root_trace_id.clone());
+                "working".to_string()
+            };
+            send_offline_ack(
+                &out_tx,
+                &task_id,
+                &status_str,
+                task_json,
+                terminal,
+                Some(root_trace_id.clone()),
+                None,
+            )
+            .await;
+
+            if !terminal {
+                forward_progress_to_relay(
+                    progress,
+                    out_tx,
+                    task_id.clone(),
+                    root_trace_id,
+                    None,
+                    true,
+                )
+                .await;
+                active_pulled.lock().await.remove(&task_id);
+            }
+        }
+        Ok(_) => {
+            let failed = offline_error_task_json(
+                &task_id,
+                &context_id,
+                "failed",
+                "unexpected gateway outcome for offline task",
+            );
             send_offline_ack(
                 &out_tx,
                 &task_id,
@@ -1160,135 +1156,65 @@ async fn execute_and_sync_offline_task(
                 failed,
                 true,
                 None,
-                Some(err.message().to_string()),
+                Some("unexpected_gateway_outcome".to_string()),
             )
             .await;
-            return;
         }
-    };
-
-    let root_trace_id = initial_run.trace_id.clone();
-    active_pulled
-        .lock()
-        .await
-        .insert(task_id.clone(), root_trace_id.clone());
-
-    let mut working_json = build_a2a_task_from_run(&initial_run);
-    working_json["status"]["state"] = json!("working");
-    send_offline_ack(
-        &out_tx,
-        &task_id,
-        "working",
-        working_json,
-        false,
-        Some(root_trace_id.clone()),
-        None,
-    )
-    .await;
-
-    monitor_run_and_sync(state, out_tx, task_id.clone(), root_trace_id, None, true).await;
-    active_pulled.lock().await.remove(&task_id);
+        Err(A2aDispatchError::WorkspaceNotFound(msg)) => {
+            let failed = offline_error_task_json(&task_id, &context_id, "failed", &msg);
+            send_offline_ack(&out_tx, &task_id, "failed", failed, true, None, Some(msg)).await;
+        }
+        Err(A2aDispatchError::JsonRpc {
+            message, forbidden, ..
+        }) => {
+            let st = if forbidden { "rejected" } else { "failed" };
+            let failed = offline_error_task_json(&task_id, &context_id, st, &message);
+            send_offline_ack(&out_tx, &task_id, st, failed, true, None, Some(message)).await;
+        }
+    }
 }
 
-async fn monitor_run_and_sync(
-    state: Arc<DaemonState>,
+async fn forward_progress_to_relay(
+    mut stream: A2aRunProgressStream,
     out_tx: mpsc::Sender<HubClientFrame>,
     task_id: String,
     root_trace_id: String,
     caller_id: Option<String>,
     is_offline_ack: bool,
 ) {
-    let mut rx = state.events_tx.subscribe();
-    let mut known_traces = HashSet::from([root_trace_id.clone()]);
-    let mut last_wait_op = false;
-    let mut poll_tick = tokio::time::interval(Duration::from_millis(120));
-    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    let emit = |st_str: String, task_json: Value, terminal: bool| {
-        let out_tx = out_tx.clone();
-        let task_id = task_id.clone();
-        let ltid = Some(root_trace_id.clone());
-        let cid = caller_id.clone();
-        async move {
+    while let Some(item) = stream.next_item().await {
+        if let A2aRunProgressItem::StatusUpdate {
+            state,
+            task_json,
+            terminal,
+            ..
+        } = item
+        {
             if is_offline_ack {
-                send_offline_ack(&out_tx, &task_id, &st_str, task_json, terminal, ltid, None).await;
+                send_offline_ack(
+                    &out_tx,
+                    &task_id,
+                    &state,
+                    task_json,
+                    terminal,
+                    Some(root_trace_id.clone()),
+                    None,
+                )
+                .await;
             } else {
                 let _ = out_tx
                     .send(HubClientFrame::TaskSync {
-                        task_id,
-                        caller_id: cid,
-                        state: st_str,
+                        task_id: task_id.clone(),
+                        caller_id: caller_id.clone(),
+                        state,
                         task_json,
                         terminal,
-                        local_trace_id: ltid,
+                        local_trace_id: Some(root_trace_id.clone()),
                     })
                     .await;
             }
-        }
-    };
-
-    loop {
-        if let Ok(Some(detail)) = state.store.get_run_detail(&root_trace_id).await {
-            if is_terminal_run_status(detail.run.status) {
-                let final_json = build_a2a_task_from_detail(&detail);
-                let st_str = final_json["status"]["state"]
-                    .as_str()
-                    .unwrap_or("completed")
-                    .to_string();
-                emit(st_str, final_json, true).await;
+            if terminal {
                 break;
-            }
-            let wait_op = detail_waiting_for_operator(&detail);
-            if wait_op != last_wait_op {
-                last_wait_op = wait_op;
-                let mut mid_json = build_a2a_task_from_detail(&detail);
-                if wait_op {
-                    mid_json["status"]["message"] = json!({
-                        "role": "agent",
-                        "parts": [{ "kind": "text", "text": OPERATOR_WAIT_MESSAGE }]
-                    });
-                }
-                emit("working".to_string(), mid_json, false).await;
-            }
-        }
-
-        tokio::select! {
-            _ = poll_tick.tick() => {}
-            evt_res = rx.recv() => {
-                match evt_res {
-                    Ok(RunEvent::ApprovalRequested { approval, .. }) => {
-                        if is_run_or_descendant(&state, &root_trace_id, &approval.trace_id, &mut known_traces).await && !last_wait_op {
-                            last_wait_op = true;
-                            if let Ok(Some(detail)) = state.store.get_run_detail(&root_trace_id).await {
-                                let mid_json = build_a2a_task_from_detail(&detail);
-                                emit("working".to_string(), mid_json, false).await;
-                            }
-                        }
-                    }
-                    Ok(RunEvent::HumanInputRequested { trace_id, .. }) => {
-                        if is_run_or_descendant(&state, &root_trace_id, &trace_id, &mut known_traces).await && !last_wait_op {
-                            last_wait_op = true;
-                            if let Ok(Some(detail)) = state.store.get_run_detail(&root_trace_id).await {
-                                let mid_json = build_a2a_task_from_detail(&detail);
-                                emit("working".to_string(), mid_json, false).await;
-                            }
-                        }
-                    }
-                    Ok(RunEvent::RunFinished { run, .. }) if run.trace_id == root_trace_id => {
-                        let final_json = match state.store.get_run_detail(&root_trace_id).await {
-                            Ok(Some(detail)) => build_a2a_task_from_detail(&detail),
-                            _ => build_a2a_task_from_run(&run),
-                        };
-                        let st_str = final_json["status"]["state"]
-                            .as_str()
-                            .unwrap_or("completed")
-                            .to_string();
-                        emit(st_str, final_json, true).await;
-                        break;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    _ => {}
-                }
             }
         }
     }

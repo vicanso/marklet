@@ -5,9 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::actors::{Actor, ActorKind};
-use super::identity::{
-    validate_agent_id, NodeIdentity, DEFAULT_OFFLINE_TASK_TTL_SECS,
-};
+use super::identity::{validate_agent_id, DEFAULT_OFFLINE_TASK_TTL_SECS};
 use super::secrets::{SecretRedactor, SecretResolver};
 use super::workflow::parse_duration_with_days_ms;
 
@@ -166,15 +164,6 @@ impl GatewayConfigFile {
         self.hub
             .clone()
             .or_else(|| self.relay.as_ref().map(GatewayHubConfig::from_relay))
-    }
-
-    /// Resolves effective node `agent_id` (`gateway.yaml` `agent_id` override else `identity.json`).
-    pub fn effective_agent_id<'a>(&'a self, identity: &'a NodeIdentity) -> &'a str {
-        self.agent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| identity.agent_id())
     }
 
     /// Resolves the advertised LAN HTTP gateway port (`hub.lan_port` -> `port` -> `17892`).

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,8 +9,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use chrono::Utc;
+use marklet_core::config::a2a_card::{build_agent_card, AgentCardSkill, AgentCardSpec};
 use marklet_core::config::actors::Actor;
-use marklet_core::config::identity::{sign_probe_challenge, validate_agent_id, validate_probe_nonce};
+use marklet_core::config::identity::{validate_probe_nonce, VerifiedExternalActor};
 use marklet_core::config::workflow::{infer_input_fields_with_workspace, ParsedWorkflow};
 use marklet_core::engine::events::{RunDetail, RunEvent, RunRecord, RunStatus};
 use serde::Deserialize;
@@ -238,59 +239,25 @@ pub async fn build_agent_card_json(
         .filter(|s| !s.is_empty())
         .unwrap_or("Marklet Published Workflows A2A Gateway");
 
-    let skills: Vec<Value> = workflows
+    let skills: Vec<AgentCardSkill> = workflows
         .into_iter()
-        .map(|w| {
-            let mut tags = vec!["published".to_string()];
-            if w.can_pause_for_operator {
-                tags.push("operator-gated".to_string());
-            } else {
-                tags.push("pause-free".to_string());
-            }
-            if w.has_conversation {
-                tags.push("conversational".to_string());
-            }
-            json!({
-                "id": w.exposed_name,
-                "name": w.title.unwrap_or_else(|| w.workflow_name),
-                "description": w.description,
-                "tags": tags,
-                "inputModes": ["application/json", "text/plain"],
-                "outputModes": ["application/json", "text/plain"],
-                "inputSchema": w.input_schema,
-                "outputSchema": w.output_schema
-            })
+        .map(|w| AgentCardSkill {
+            id: w.exposed_name,
+            name: w.title.unwrap_or_else(|| w.workflow_name),
+            description: w.description,
+            can_pause_for_operator: w.can_pause_for_operator,
+            has_conversation: w.has_conversation,
+            input_schema: w.input_schema,
+            output_schema: w.output_schema,
         })
         .collect();
 
-    Ok(json!({
-        "name": name,
-        "description": description,
-        "url": url,
-        "version": version,
-        "capabilities": {
-            "streaming": true,
-            "pushNotifications": false,
-            "stateTransitionHistory": true
-        },
-        "defaultInputModes": ["application/json", "text/plain"],
-        "defaultOutputModes": ["application/json", "text/plain"],
-        "securitySchemes": {
-            "agentJwt": {
-                "type": "http",
-                "scheme": "bearer",
-                "bearerFormat": "JWT"
-            },
-            "staticBearer": {
-                "type": "http",
-                "scheme": "bearer"
-            }
-        },
-        "security": [
-            { "agentJwt": [] },
-            { "staticBearer": [] }
-        ],
-        "skills": skills
+    Ok(build_agent_card(&AgentCardSpec {
+        name: &name,
+        description,
+        version,
+        url: Some(&url),
+        skills: &skills,
     }))
 }
 
@@ -330,31 +297,19 @@ async fn handle_agent_card_inner(
 
     let mut resp = (StatusCode::OK, crate::Json(card)).into_response();
     if let Some(nonce) = challenge {
-        let identity = match state.effective_identity().await {
-            Ok(id) => id,
+        let (local_agent_id, sig_b64) = match state
+            .identity
+            .sign_lan_probe(Some(&auth.config), &nonce)
+            .await
+        {
+            Ok(pair) => pair,
             Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    crate::Json(json!({ "error": format!("failed to load node identity: {err}") })),
-                )
-                    .into_response();
-            }
-        };
-        let local_agent_id = match validate_agent_id(auth.config.effective_agent_id(&identity)) {
-            Ok(id) => id,
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    crate::Json(json!({ "error": format!("invalid local agent_id: {err}") })),
-                )
-                    .into_response();
-            }
-        };
-        let sig_b64 = match sign_probe_challenge(&identity, Some(&local_agent_id), &nonce) {
-            Ok(sig) => sig,
-            Err(err) => {
-                return (StatusCode::BAD_REQUEST, crate::Json(json!({ "error": err })))
-                    .into_response();
+                let status = if err.starts_with("invalid_challenge:") {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                return (status, crate::Json(json!({ "error": err }))).into_response();
             }
         };
         if let Ok(agent_val) = HeaderValue::from_str(&local_agent_id) {
@@ -400,30 +355,6 @@ fn jsonrpc_ok(id: Option<Value>, result: Value) -> Response {
         .into_response()
 }
 
-fn jsonrpc_err(id: Option<Value>, code: i64, message: &str) -> Response {
-    (
-        StatusCode::OK,
-        crate::Json(json!({
-            "jsonrpc": "2.0",
-            "id": id.unwrap_or(Value::Null),
-            "error": { "code": code, "message": message }
-        })),
-    )
-        .into_response()
-}
-
-fn gateway_err(id: Option<Value>, err: GatewayError) -> Response {
-    (
-        StatusCode::OK,
-        crate::Json(json!({
-            "jsonrpc": "2.0",
-            "id": id.unwrap_or(Value::Null),
-            "error": err.to_jsonrpc_error()
-        })),
-    )
-        .into_response()
-}
-
 pub(super) async fn handle_a2a_unscoped(
     State(state): State<Arc<DaemonState>>,
     Extension(auth): Extension<GatewayAuthContext>,
@@ -441,55 +372,382 @@ pub(super) async fn handle_a2a_scoped(
     handle_a2a_inner(state, Some(workspace_id), auth, body).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum A2aDispatchMode {
+    Live,
+    OfflineInbox,
+}
+
+pub struct A2aDispatchRequest<'a> {
+    pub auth: &'a GatewayAuthContext,
+    pub workspace_id: Option<&'a str>,
+    pub envelope_task_id: Option<&'a str>,
+    pub mode: A2aDispatchMode,
+    pub raw_body: &'a [u8],
+}
+
+pub enum A2aDispatchOutcome {
+    SendTask {
+        rpc_id: Value,
+        task_id: String,
+        context_id: String,
+        task_json: Value,
+        terminal: bool,
+        progress: A2aRunProgressStream,
+    },
+    Stream {
+        rpc_id: Value,
+        progress: A2aRunProgressStream,
+    },
+    TaskSnapshot {
+        rpc_id: Value,
+        task_json: Value,
+    },
+}
+
+#[derive(Debug)]
+pub enum A2aDispatchError {
+    WorkspaceNotFound(String),
+    JsonRpc {
+        id: Option<Value>,
+        code: i64,
+        message: String,
+        data: Option<Value>,
+        forbidden: bool,
+    },
+}
+
+impl A2aDispatchError {
+    fn from_gateway(id: Option<Value>, err: GatewayError) -> Self {
+        let forbidden = matches!(err, GatewayError::Forbidden(_));
+        let rpc = err.to_jsonrpc_error();
+        let code = rpc["code"].as_i64().unwrap_or(-32603);
+        let message = rpc["message"]
+            .as_str()
+            .unwrap_or_else(|| err.message())
+            .to_string();
+        let data = rpc.get("data").cloned();
+        Self::JsonRpc {
+            id,
+            code,
+            message,
+            data,
+            forbidden,
+        }
+    }
+
+    pub fn into_response(self) -> Response {
+        match self {
+            Self::WorkspaceNotFound(msg) => (
+                StatusCode::NOT_FOUND,
+                crate::Json(json!({ "error": msg })),
+            )
+                .into_response(),
+            Self::JsonRpc {
+                id,
+                code,
+                message,
+                data,
+                ..
+            } => {
+                let mut err_obj = json!({ "code": code, "message": message });
+                if let Some(d) = data {
+                    err_obj["data"] = d;
+                }
+                (
+                    StatusCode::OK,
+                    crate::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "error": err_obj
+                    })),
+                )
+                    .into_response()
+            }
+        }
+    }
+}
+
+pub struct PublishedA2aGateway;
+
+impl PublishedA2aGateway {
+    pub async fn dispatch(
+        state: &Arc<DaemonState>,
+        req: A2aDispatchRequest<'_>,
+    ) -> Result<A2aDispatchOutcome, A2aDispatchError> {
+        if let Err(err) = resolve_workspace_ids(state, req.workspace_id, &req.auth.config).await {
+            if let GatewayError::WorkspaceNotFound(m) = err {
+                return Err(A2aDispatchError::WorkspaceNotFound(m));
+            }
+            return Err(A2aDispatchError::from_gateway(None, err));
+        }
+
+        let payload: Value = serde_json::from_slice(req.raw_body).map_err(|e| {
+            A2aDispatchError::JsonRpc {
+                id: None,
+                code: -32700,
+                message: format!("Parse error: {e}"),
+                data: None,
+                forbidden: false,
+            }
+        })?;
+        let Some(obj) = payload.as_object() else {
+            return Err(A2aDispatchError::JsonRpc {
+                id: None,
+                code: -32600,
+                message: "Invalid Request: JSON-RPC payload must be an object".to_string(),
+                data: None,
+                forbidden: false,
+            });
+        };
+
+        let id = obj.get("id").cloned();
+        let Some(method) = obj.get("method").and_then(|v| v.as_str()) else {
+            return Err(A2aDispatchError::JsonRpc {
+                id,
+                code: -32600,
+                message: "Invalid Request: missing `method`".to_string(),
+                data: None,
+                forbidden: false,
+            });
+        };
+        let mut params = obj.get("params").cloned().unwrap_or(Value::Null);
+
+        let is_send = matches!(method, "message/send" | "tasks/send" | "SendMessage");
+        let is_stream = matches!(
+            method,
+            "message/stream" | "tasks/sendSubscribe" | "SendStreamingMessage"
+        );
+        let is_get = matches!(method, "tasks/get" | "GetTask");
+        let is_cancel = matches!(method, "tasks/cancel" | "CancelTask");
+
+        match (req.mode, is_send, is_stream, is_get, is_cancel) {
+            (A2aDispatchMode::OfflineInbox, false, _, _, _) => {
+                return Err(A2aDispatchError::JsonRpc {
+                    id,
+                    code: -32601,
+                    message: format!("Method not found: {method}"),
+                    data: None,
+                    forbidden: false,
+                });
+            }
+            (A2aDispatchMode::Live, false, false, false, false) => {
+                return Err(A2aDispatchError::JsonRpc {
+                    id,
+                    code: -32601,
+                    message: format!("Method not found: {method}"),
+                    data: None,
+                    forbidden: false,
+                });
+            }
+            _ => {}
+        }
+
+        if is_get {
+            let Some(task_id) = extract_task_id(&params) else {
+                return Err(A2aDispatchError::JsonRpc {
+                    id,
+                    code: -32602,
+                    message: "Invalid params: missing `id` / `taskId`".to_string(),
+                    data: None,
+                    forbidden: false,
+                });
+            };
+            let detail = Self::get_owned_task(
+                state,
+                &req.auth.actor,
+                req.workspace_id,
+                &task_id,
+            )
+            .await
+            .map_err(|e| A2aDispatchError::from_gateway(id.clone(), e))?;
+            return Ok(A2aDispatchOutcome::TaskSnapshot {
+                rpc_id: id.unwrap_or(Value::Null),
+                task_json: build_a2a_task_from_detail(&detail),
+            });
+        }
+
+        if is_cancel {
+            let Some(task_id) = extract_task_id(&params) else {
+                return Err(A2aDispatchError::JsonRpc {
+                    id,
+                    code: -32602,
+                    message: "Invalid params: missing `id` / `taskId`".to_string(),
+                    data: None,
+                    forbidden: false,
+                });
+            };
+            let detail = Self::get_owned_task(
+                state,
+                &req.auth.actor,
+                req.workspace_id,
+                &task_id,
+            )
+            .await
+            .map_err(|e| A2aDispatchError::from_gateway(id.clone(), e))?;
+
+            if is_terminal_run_status(detail.run.status) {
+                return Err(A2aDispatchError::from_gateway(
+                    id,
+                    GatewayError::TaskNotCancelable(format!(
+                        "task_not_cancelable: task `{task_id}` is already in terminal state `{}`",
+                        map_run_status_to_a2a_state(detail.run.status)
+                    )),
+                ));
+            }
+
+            if let Err(err) = state.cancel_run(&task_id).await {
+                return Err(A2aDispatchError::from_gateway(id, GatewayError::Internal(err)));
+            }
+
+            let task_json = match state.store.get_run_detail(&task_id).await {
+                Ok(Some(updated)) => build_a2a_task_from_detail(&updated),
+                _ => {
+                    let mut canceled = detail;
+                    canceled.run.status = RunStatus::Cancelled;
+                    build_a2a_task_from_detail(&canceled)
+                }
+            };
+            return Ok(A2aDispatchOutcome::TaskSnapshot {
+                rpc_id: id.unwrap_or(Value::Null),
+                task_json,
+            });
+        }
+
+        if let Some(env_raw) = req.envelope_task_id {
+            let env_tid = validate_caller_task_id(env_raw)
+                .map_err(|e| A2aDispatchError::from_gateway(id.clone(), e))?;
+            let body_tid = extract_caller_task_id(&params)
+                .map_err(|e| A2aDispatchError::from_gateway(id.clone(), e))?;
+            if body_tid.as_deref().is_some_and(|b| b != env_tid) {
+                return Err(A2aDispatchError::from_gateway(
+                    id,
+                    GatewayError::InvalidParams(
+                        "Invalid params: conflicting envelope `task_id` and payload `taskId`"
+                            .to_string(),
+                    ),
+                ));
+            }
+            if body_tid.is_none() {
+                if !params.is_object() {
+                    params = json!({});
+                }
+                if let Some(map) = params.as_object_mut() {
+                    map.insert("id".to_string(), Value::String(env_tid));
+                }
+            }
+        }
+
+        let rx = state.events_tx.subscribe();
+        let started = start_or_resume_a2a_run(state, req.workspace_id, req.auth, &params)
+            .await
+            .map_err(|e| A2aDispatchError::from_gateway(id.clone(), e))?;
+
+        let (context_id, initial_run, initial_detail) = match started {
+            A2aRunStartOutcome::Started { context_id, run } => (context_id, run, None),
+            A2aRunStartOutcome::Existing { context_id, detail } => {
+                let run = detail.run.clone();
+                (context_id, run, Some(detail))
+            }
+        };
+
+        let task_id = initial_run.trace_id.clone();
+        let mut progress = A2aRunProgressStream::new(
+            state.clone(),
+            task_id.clone(),
+            context_id.clone(),
+            initial_run.clone(),
+            initial_detail.as_ref(),
+            rx,
+        );
+        let rpc_id = id.unwrap_or(Value::Null);
+
+        if is_stream {
+            return Ok(A2aDispatchOutcome::Stream { rpc_id, progress });
+        }
+
+        let mut task_json = match initial_detail.as_ref() {
+            Some(detail) => build_a2a_task_from_detail(detail),
+            None => build_a2a_task_from_run(&initial_run),
+        };
+        let already_paused_or_done = initial_detail.as_ref().is_some_and(|detail| {
+            is_terminal_run_status(detail.run.status) || detail_waiting_for_operator(detail)
+        });
+
+        let wait_budget = match req.mode {
+            A2aDispatchMode::OfflineInbox => Duration::ZERO,
+            A2aDispatchMode::Live if already_paused_or_done => Duration::ZERO,
+            A2aDispatchMode::Live => match params
+                .pointer("/configuration/blocking")
+                .and_then(|v| v.as_bool())
+            {
+                Some(false) => Duration::ZERO,
+                Some(true) => Duration::from_secs(60),
+                None => Duration::from_millis(350),
+            },
+        };
+
+        if !wait_budget.is_zero() {
+            task_json = progress
+                .wait_for_pause_or_terminal(wait_budget, task_json)
+                .await;
+        }
+
+        let terminal = matches!(
+            task_json["status"]["state"].as_str(),
+            Some("completed" | "failed" | "rejected" | "canceled")
+        );
+
+        Ok(A2aDispatchOutcome::SendTask {
+            rpc_id,
+            task_id,
+            context_id,
+            task_json,
+            terminal,
+            progress,
+        })
+    }
+
+    pub async fn get_owned_task(
+        state: &DaemonState,
+        caller: &VerifiedExternalActor,
+        workspace_id: Option<&str>,
+        task_id: &str,
+    ) -> Result<RunDetail, GatewayError> {
+        load_caller_owned_task(state, workspace_id, caller, task_id).await
+    }
+}
+
 async fn handle_a2a_inner(
     state: Arc<DaemonState>,
     workspace_id: Option<String>,
     auth: GatewayAuthContext,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(err) = resolve_workspace_ids(&state, workspace_id.as_deref(), &auth.config).await {
-        if matches!(err, GatewayError::WorkspaceNotFound(_)) {
-            return (
-                StatusCode::NOT_FOUND,
-                crate::Json(json!({ "error": err.message() })),
-            )
-                .into_response();
+    match PublishedA2aGateway::dispatch(
+        &state,
+        A2aDispatchRequest {
+            auth: &auth,
+            workspace_id: workspace_id.as_deref(),
+            envelope_task_id: None,
+            mode: A2aDispatchMode::Live,
+            raw_body: &body,
+        },
+    )
+    .await
+    {
+        Ok(A2aDispatchOutcome::SendTask {
+            rpc_id, task_json, ..
+        }) => jsonrpc_ok(Some(rpc_id), task_json),
+        Ok(A2aDispatchOutcome::Stream { rpc_id, progress }) => {
+            Sse::new(progress.into_axum_sse(rpc_id))
+                .keep_alive(KeepAlive::default())
+                .into_response()
         }
-        return gateway_err(None, err);
-    }
-
-    let req: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => return jsonrpc_err(None, -32700, &format!("Parse error: {e}")),
-    };
-    let Some(obj) = req.as_object() else {
-        return jsonrpc_err(
-            None,
-            -32600,
-            "Invalid Request: JSON-RPC payload must be an object",
-        );
-    };
-
-    let id = obj.get("id").cloned();
-    let Some(method) = obj.get("method").and_then(|v| v.as_str()) else {
-        return jsonrpc_err(id, -32600, "Invalid Request: missing `method`");
-    };
-    let params = obj.get("params").cloned().unwrap_or(Value::Null);
-
-    match method {
-        "message/send" | "tasks/send" | "SendMessage" => {
-            handle_a2a_send(state, workspace_id.as_deref(), &auth, id, params).await
+        Ok(A2aDispatchOutcome::TaskSnapshot { rpc_id, task_json }) => {
+            jsonrpc_ok(Some(rpc_id), task_json)
         }
-        "message/stream" | "tasks/sendSubscribe" | "SendStreamingMessage" => {
-            handle_a2a_stream(state, workspace_id.as_deref(), &auth, id, params).await
-        }
-        "tasks/get" | "GetTask" => {
-            handle_a2a_tasks_get(state, workspace_id.as_deref(), &auth, id, params).await
-        }
-        "tasks/cancel" | "CancelTask" => {
-            handle_a2a_tasks_cancel(state, workspace_id.as_deref(), &auth, id, params).await
-        }
-        other => jsonrpc_err(id, -32601, &format!("Method not found: {other}")),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -849,88 +1107,445 @@ pub(crate) async fn is_run_or_descendant(
     known.contains(candidate_trace_id)
 }
 
-async fn handle_a2a_send(
+#[derive(Debug, Clone)]
+pub(crate) enum A2aRunProgressItem {
+    StatusUpdate {
+        task_id: String,
+        context_id: String,
+        status: Value,
+        task_json: Value,
+        state: String,
+        terminal: bool,
+    },
+    ArtifactUpdate {
+        task_id: String,
+        context_id: String,
+        artifact: Value,
+    },
+}
+
+/// Pre-subscribed live progress stream for a Published Workflow A2A `Run`, shared across direct
+/// blocking waits, Axum SSE streams, and Hub Relay `TaskSync` / `OfflineAck` forwarders.
+pub struct A2aRunProgressStream {
     state: Arc<DaemonState>,
-    workspace_id: Option<&str>,
-    auth: &GatewayAuthContext,
-    id: Option<Value>,
-    params: Value,
-) -> Response {
-    let mut rx = state.events_tx.subscribe();
-    let initial_run = match start_or_resume_a2a_run(&state, workspace_id, auth, &params).await {
-        Ok(A2aRunStartOutcome::Existing { detail, .. }) => {
-            if is_terminal_run_status(detail.run.status) || detail_waiting_for_operator(&detail) {
-                return jsonrpc_ok(id, build_a2a_task_from_detail(&detail));
-            }
-            detail.run
+    root_trace_id: String,
+    context_id: String,
+    initial_run: RunRecord,
+    rx: tokio::sync::broadcast::Receiver<RunEvent>,
+    known_traces: HashSet<String>,
+    last_operator_wait: bool,
+    last_state: String,
+    queued: VecDeque<A2aRunProgressItem>,
+    poll_tick: tokio::time::Interval,
+    finished: bool,
+}
+
+impl A2aRunProgressStream {
+    fn new(
+        state: Arc<DaemonState>,
+        root_trace_id: String,
+        context_id: String,
+        initial_run: RunRecord,
+        initial_detail: Option<&RunDetail>,
+        rx: tokio::sync::broadcast::Receiver<RunEvent>,
+    ) -> Self {
+        let mut poll_tick = tokio::time::interval(Duration::from_millis(120));
+        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let last_operator_wait = initial_detail.is_some_and(detail_waiting_for_operator);
+        let last_state = map_run_status_to_a2a_state(initial_run.status).to_string();
+        let known_traces = HashSet::from([root_trace_id.clone()]);
+        Self {
+            state,
+            root_trace_id,
+            context_id,
+            initial_run,
+            rx,
+            known_traces,
+            last_operator_wait,
+            last_state,
+            queued: VecDeque::new(),
+            poll_tick,
+            finished: false,
         }
-        Ok(A2aRunStartOutcome::Started { run, .. }) => run,
-        Err(err) => return gateway_err(id, err),
-    };
-
-    let blocking = params
-        .pointer("/configuration/blocking")
-        .and_then(|v| v.as_bool());
-    let wait_budget = match blocking {
-        Some(false) => Duration::ZERO,
-        Some(true) => Duration::from_secs(60),
-        None => Duration::from_millis(350),
-    };
-
-    if wait_budget.is_zero() {
-        return jsonrpc_ok(id, build_a2a_task_from_run(&initial_run));
     }
 
-    let root_trace_id = initial_run.trace_id.clone();
-    let mut known_traces = HashSet::from([root_trace_id.clone()]);
-    let deadline = Instant::now() + wait_budget;
-    let mut poll_tick = tokio::time::interval(Duration::from_millis(40));
-    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    pub fn observe_existing_run(
+        state: Arc<DaemonState>,
+        root_trace_id: String,
+        context_id: String,
+        initial_detail: &RunDetail,
+        rx: tokio::sync::broadcast::Receiver<RunEvent>,
+    ) -> Self {
+        Self::new(
+            state,
+            root_trace_id,
+            context_id,
+            initial_detail.run.clone(),
+            Some(initial_detail),
+            rx,
+        )
+    }
 
-    loop {
-        if let Ok(Some(detail)) = state.store.get_run_detail(&root_trace_id).await {
-            if is_terminal_run_status(detail.run.status) || detail_waiting_for_operator(&detail) {
-                return jsonrpc_ok(id, build_a2a_task_from_detail(&detail));
+    pub async fn wait_for_pause_or_terminal(
+        &mut self,
+        wait_budget: Duration,
+        initial_task: Value,
+    ) -> Value {
+        if wait_budget.is_zero() {
+            return initial_task;
+        }
+        let deadline = Instant::now() + wait_budget;
+        let mut fast_tick = tokio::time::interval(Duration::from_millis(40));
+        fast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            if let Ok(Some(detail)) = self.state.store.get_run_detail(&self.root_trace_id).await {
+                if is_terminal_run_status(detail.run.status)
+                    || detail_waiting_for_operator(&detail)
+                {
+                    return build_a2a_task_from_detail(&detail);
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::select! {
+                _ = fast_tick.tick() => {}
+                evt_res = tokio::time::timeout(remaining, self.rx.recv()) => {
+                    match evt_res {
+                        Ok(Ok(RunEvent::RunFinished { run, .. })) if run.trace_id == self.root_trace_id => {
+                            if let Ok(Some(detail)) = self.state.store.get_run_detail(&self.root_trace_id).await {
+                                return build_a2a_task_from_detail(&detail);
+                            }
+                            return build_a2a_task_from_run(&run);
+                        }
+                        Ok(Ok(RunEvent::ApprovalRequested { approval, .. })) => {
+                            if is_run_or_descendant(&self.state, &self.root_trace_id, &approval.trace_id, &mut self.known_traces).await {
+                                if let Ok(Some(detail)) = self.state.store.get_run_detail(&self.root_trace_id).await {
+                                    return build_a2a_task_from_detail(&detail);
+                                }
+                            }
+                        }
+                        Ok(Ok(RunEvent::HumanInputRequested { trace_id, .. })) => {
+                            if is_run_or_descendant(&self.state, &self.root_trace_id, &trace_id, &mut self.known_traces).await {
+                                if let Ok(Some(detail)) = self.state.store.get_run_detail(&self.root_trace_id).await {
+                                    return build_a2a_task_from_detail(&detail);
+                                }
+                            }
+                        }
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                        _ => {}
+                    }
+                }
             }
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
+
+        match self.state.store.get_run_detail(&self.root_trace_id).await {
+            Ok(Some(detail)) => build_a2a_task_from_detail(&detail),
+            _ => initial_task,
         }
-        tokio::select! {
-            _ = poll_tick.tick() => {}
-            evt_res = tokio::time::timeout(remaining, rx.recv()) => {
-                match evt_res {
-                    Ok(Ok(RunEvent::RunFinished { run, .. })) if run.trace_id == root_trace_id => {
-                        if let Ok(Some(detail)) = state.store.get_run_detail(&root_trace_id).await {
-                            return jsonrpc_ok(id, build_a2a_task_from_detail(&detail));
-                        }
-                        return jsonrpc_ok(id, build_a2a_task_from_run(&run));
-                    }
-                    Ok(Ok(RunEvent::ApprovalRequested { approval, .. })) => {
-                        if is_run_or_descendant(&state, &root_trace_id, &approval.trace_id, &mut known_traces).await {
-                            if let Ok(Some(detail)) = state.store.get_run_detail(&root_trace_id).await {
-                                return jsonrpc_ok(id, build_a2a_task_from_detail(&detail));
+    }
+
+    fn enqueue_terminal_detail(&mut self, detail: &RunDetail) {
+        self.finished = true;
+        for artifact in build_completed_artifacts(detail) {
+            self.queued.push_back(A2aRunProgressItem::ArtifactUpdate {
+                task_id: detail.run.trace_id.clone(),
+                context_id: self.context_id.clone(),
+                artifact,
+            });
+        }
+        let task_json = build_a2a_task_from_detail(detail);
+        let state = map_run_status_to_a2a_state(detail.run.status).to_string();
+        self.last_state = state.clone();
+        self.last_operator_wait = false;
+        self.queued.push_back(A2aRunProgressItem::StatusUpdate {
+            task_id: detail.run.trace_id.clone(),
+            context_id: self.context_id.clone(),
+            status: task_json["status"].clone(),
+            task_json,
+            state,
+            terminal: true,
+        });
+    }
+
+    async fn reconcile_from_store(&mut self) {
+        let Ok(Some(detail)) = self.state.store.get_run_detail(&self.root_trace_id).await else {
+            return;
+        };
+        if is_terminal_run_status(detail.run.status) {
+            self.enqueue_terminal_detail(&detail);
+            return;
+        }
+        let waiting_op = detail_waiting_for_operator(&detail);
+        let cur_state = map_run_status_to_a2a_state(detail.run.status).to_string();
+        if waiting_op != self.last_operator_wait || cur_state != self.last_state {
+            self.last_operator_wait = waiting_op;
+            self.last_state = cur_state.clone();
+            let mut status = json!({
+                "state": cur_state,
+                "timestamp": Utc::now().to_rfc3339()
+            });
+            if waiting_op {
+                status["message"] = agent_text_message(OPERATOR_WAIT_MESSAGE);
+            }
+            let task_json = build_a2a_task_from_detail(&detail);
+            self.queued.push_back(A2aRunProgressItem::StatusUpdate {
+                task_id: self.root_trace_id.clone(),
+                context_id: self.context_id.clone(),
+                status,
+                task_json,
+                state: cur_state,
+                terminal: false,
+            });
+        }
+    }
+
+    pub(crate) async fn next_item(&mut self) -> Option<A2aRunProgressItem> {
+        loop {
+            if let Some(item) = self.queued.pop_front() {
+                return Some(item);
+            }
+            if self.finished {
+                return None;
+            }
+
+            self.reconcile_from_store().await;
+            if let Some(item) = self.queued.pop_front() {
+                return Some(item);
+            }
+
+            tokio::select! {
+                _ = self.poll_tick.tick() => {}
+                evt_res = self.rx.recv() => {
+                    match evt_res {
+                        Ok(RunEvent::RunStarted { run }) if run.trace_id == self.root_trace_id => {
+                            let st = map_run_status_to_a2a_state(run.status).to_string();
+                            if st != self.last_state {
+                                self.last_state = st.clone();
+                                let status = json!({
+                                    "state": st,
+                                    "timestamp": Utc::now().to_rfc3339()
+                                });
+                                let task_json = build_a2a_task_from_run(&run);
+                                self.queued.push_back(A2aRunProgressItem::StatusUpdate {
+                                    task_id: self.root_trace_id.clone(),
+                                    context_id: self.context_id.clone(),
+                                    status,
+                                    task_json,
+                                    state: st,
+                                    terminal: false,
+                                });
                             }
                         }
-                    }
-                    Ok(Ok(RunEvent::HumanInputRequested { trace_id, .. })) => {
-                        if is_run_or_descendant(&state, &root_trace_id, &trace_id, &mut known_traces).await {
-                            if let Ok(Some(detail)) = state.store.get_run_detail(&root_trace_id).await {
-                                return jsonrpc_ok(id, build_a2a_task_from_detail(&detail));
+                        Ok(RunEvent::ApprovalRequested { approval, .. }) => {
+                            if is_run_or_descendant(&self.state, &self.root_trace_id, &approval.trace_id, &mut self.known_traces).await && !self.last_operator_wait {
+                                self.last_operator_wait = true;
+                                self.last_state = "working".to_string();
+                                let status = json!({
+                                    "state": "working",
+                                    "message": agent_text_message(OPERATOR_WAIT_MESSAGE),
+                                    "timestamp": Utc::now().to_rfc3339()
+                                });
+                                let task_json = match self.state.store.get_run_detail(&self.root_trace_id).await {
+                                    Ok(Some(d)) => build_a2a_task_from_detail(&d),
+                                    _ => {
+                                        let mut tj = build_a2a_task_from_run(&self.initial_run);
+                                        tj["status"] = status.clone();
+                                        tj
+                                    }
+                                };
+                                self.queued.push_back(A2aRunProgressItem::StatusUpdate {
+                                    task_id: self.root_trace_id.clone(),
+                                    context_id: self.context_id.clone(),
+                                    status,
+                                    task_json,
+                                    state: "working".to_string(),
+                                    terminal: false,
+                                });
                             }
                         }
+                        Ok(RunEvent::HumanInputRequested { trace_id, .. }) => {
+                            if is_run_or_descendant(&self.state, &self.root_trace_id, &trace_id, &mut self.known_traces).await && !self.last_operator_wait {
+                                self.last_operator_wait = true;
+                                self.last_state = "working".to_string();
+                                let status = json!({
+                                    "state": "working",
+                                    "message": agent_text_message(OPERATOR_WAIT_MESSAGE),
+                                    "timestamp": Utc::now().to_rfc3339()
+                                });
+                                let task_json = match self.state.store.get_run_detail(&self.root_trace_id).await {
+                                    Ok(Some(d)) => build_a2a_task_from_detail(&d),
+                                    _ => {
+                                        let mut tj = build_a2a_task_from_run(&self.initial_run);
+                                        tj["status"] = status.clone();
+                                        tj
+                                    }
+                                };
+                                self.queued.push_back(A2aRunProgressItem::StatusUpdate {
+                                    task_id: self.root_trace_id.clone(),
+                                    context_id: self.context_id.clone(),
+                                    status,
+                                    task_json,
+                                    state: "working".to_string(),
+                                    terminal: false,
+                                });
+                            }
+                        }
+                        Ok(RunEvent::ApprovalResolved { approval }) => {
+                            if is_run_or_descendant(&self.state, &self.root_trace_id, &approval.trace_id, &mut self.known_traces).await {
+                                let still_waiting = matches!(
+                                    self.state.store.get_run_detail(&self.root_trace_id).await,
+                                    Ok(Some(ref d)) if detail_waiting_for_operator(d)
+                                );
+                                if !still_waiting && self.last_operator_wait {
+                                    self.last_operator_wait = false;
+                                    self.last_state = "working".to_string();
+                                    let status = json!({
+                                        "state": "working",
+                                        "timestamp": Utc::now().to_rfc3339()
+                                    });
+                                    let task_json = match self.state.store.get_run_detail(&self.root_trace_id).await {
+                                        Ok(Some(d)) => build_a2a_task_from_detail(&d),
+                                        _ => {
+                                            let mut tj = build_a2a_task_from_run(&self.initial_run);
+                                            tj["status"] = status.clone();
+                                            tj
+                                        }
+                                    };
+                                    self.queued.push_back(A2aRunProgressItem::StatusUpdate {
+                                        task_id: self.root_trace_id.clone(),
+                                        context_id: self.context_id.clone(),
+                                        status,
+                                        task_json,
+                                        state: "working".to_string(),
+                                        terminal: false,
+                                    });
+                                }
+                            }
+                        }
+                        Ok(RunEvent::HumanInputResolved { trace_id, .. }) => {
+                            if is_run_or_descendant(&self.state, &self.root_trace_id, &trace_id, &mut self.known_traces).await {
+                                let still_waiting = matches!(
+                                    self.state.store.get_run_detail(&self.root_trace_id).await,
+                                    Ok(Some(ref d)) if detail_waiting_for_operator(d)
+                                );
+                                if !still_waiting && self.last_operator_wait {
+                                    self.last_operator_wait = false;
+                                    self.last_state = "working".to_string();
+                                    let status = json!({
+                                        "state": "working",
+                                        "timestamp": Utc::now().to_rfc3339()
+                                    });
+                                    let task_json = match self.state.store.get_run_detail(&self.root_trace_id).await {
+                                        Ok(Some(d)) => build_a2a_task_from_detail(&d),
+                                        _ => {
+                                            let mut tj = build_a2a_task_from_run(&self.initial_run);
+                                            tj["status"] = status.clone();
+                                            tj
+                                        }
+                                    };
+                                    self.queued.push_back(A2aRunProgressItem::StatusUpdate {
+                                        task_id: self.root_trace_id.clone(),
+                                        context_id: self.context_id.clone(),
+                                        status,
+                                        task_json,
+                                        state: "working".to_string(),
+                                        terminal: false,
+                                    });
+                                }
+                            }
+                        }
+                        Ok(RunEvent::RunFinished { run, .. }) if run.trace_id == self.root_trace_id => {
+                            if let Ok(Some(detail)) = self.state.store.get_run_detail(&self.root_trace_id).await {
+                                self.enqueue_terminal_detail(&detail);
+                            } else {
+                                self.finished = true;
+                                let st = map_run_status_to_a2a_state(run.status).to_string();
+                                let status = json!({
+                                    "state": st,
+                                    "timestamp": Utc::now().to_rfc3339()
+                                });
+                                let task_json = build_a2a_task_from_run(&run);
+                                self.queued.push_back(A2aRunProgressItem::StatusUpdate {
+                                    task_id: self.root_trace_id.clone(),
+                                    context_id: self.context_id.clone(),
+                                    status,
+                                    task_json,
+                                    state: st,
+                                    terminal: true,
+                                });
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            self.finished = true;
+                        }
+                        _ => {}
                     }
-                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
-                    _ => {}
                 }
             }
         }
     }
 
-    match state.store.get_run_detail(&root_trace_id).await {
-        Ok(Some(detail)) => jsonrpc_ok(id, build_a2a_task_from_detail(&detail)),
-        _ => jsonrpc_ok(id, build_a2a_task_from_run(&initial_run)),
+    pub fn into_axum_sse(
+        mut self,
+        rpc_id: Value,
+    ) -> tokio_stream::wrappers::ReceiverStream<Result<Event, Infallible>> {
+        let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+        tokio::spawn(async move {
+            let initial_state = map_run_status_to_a2a_state(self.initial_run.status);
+            if !is_terminal_run_status(self.initial_run.status) {
+                let _ = tx
+                    .send(sse_jsonrpc_event(
+                        &rpc_id,
+                        json!({
+                            "kind": "status-update",
+                            "taskId": self.root_trace_id,
+                            "contextId": self.context_id,
+                            "status": {
+                                "state": initial_state,
+                                "timestamp": Utc::now().to_rfc3339()
+                            },
+                            "final": false
+                        }),
+                    ))
+                    .await;
+            }
+
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    item_opt = self.next_item() => {
+                        let Some(item) = item_opt else { break; };
+                        let ev = match item {
+                            A2aRunProgressItem::ArtifactUpdate { task_id, context_id, artifact } => {
+                                sse_jsonrpc_event(&rpc_id, json!({
+                                    "kind": "artifact-update",
+                                    "taskId": task_id,
+                                    "contextId": context_id,
+                                    "artifact": artifact,
+                                    "lastChunk": true
+                                }))
+                            }
+                            A2aRunProgressItem::StatusUpdate { task_id, context_id, status, terminal, .. } => {
+                                sse_jsonrpc_event(&rpc_id, json!({
+                                    "kind": "status-update",
+                                    "taskId": task_id,
+                                    "contextId": context_id,
+                                    "status": status,
+                                    "final": terminal
+                                }))
+                            }
+                        };
+                        if tx.send(ev).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        tokio_stream::wrappers::ReceiverStream::new(out_rx)
     }
 }
 
@@ -942,247 +1557,6 @@ fn sse_jsonrpc_event(id: &Value, result: Value) -> Result<Event, Infallible> {
     });
     let data = serde_json::to_string(&payload).unwrap_or_default();
     Ok(Event::default().data(data))
-}
-
-async fn handle_a2a_stream(
-    state: Arc<DaemonState>,
-    workspace_id: Option<&str>,
-    auth: &GatewayAuthContext,
-    id: Option<Value>,
-    params: Value,
-) -> Response {
-    let rx = state.events_tx.subscribe();
-    let (context_id, initial_run) =
-        match start_or_resume_a2a_run(&state, workspace_id, auth, &params).await {
-            Ok(A2aRunStartOutcome::Started { context_id, run }) => (context_id, run),
-            Ok(A2aRunStartOutcome::Existing { context_id, detail }) => (context_id, detail.run),
-            Err(err) => return gateway_err(id, err),
-        };
-
-    let req_id = id.unwrap_or(Value::Null);
-    let root_trace_id = initial_run.trace_id.clone();
-
-    let stream = async_stream_channel(state, req_id, root_trace_id, context_id, initial_run, rx);
-    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
-}
-
-fn async_stream_channel(
-    state: Arc<DaemonState>,
-    req_id: Value,
-    root_trace_id: String,
-    context_id: String,
-    initial_run: RunRecord,
-    mut rx: tokio::sync::broadcast::Receiver<RunEvent>,
-) -> tokio_stream::wrappers::ReceiverStream<Result<Event, Infallible>> {
-    let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
-
-    tokio::spawn(async move {
-        let initial_state = map_run_status_to_a2a_state(initial_run.status);
-        if !is_terminal_run_status(initial_run.status) {
-            let _ = tx
-                .send(sse_jsonrpc_event(
-                    &req_id,
-                    json!({
-                        "kind": "status-update",
-                        "taskId": root_trace_id,
-                        "contextId": context_id,
-                        "status": {
-                            "state": initial_state,
-                            "timestamp": Utc::now().to_rfc3339()
-                        },
-                        "final": false
-                    }),
-                ))
-                .await;
-        }
-
-        let mut known_traces = HashSet::from([root_trace_id.clone()]);
-        let mut last_operator_wait = false;
-        let mut last_state = initial_state.to_string();
-        let mut poll_tick = tokio::time::interval(Duration::from_millis(120));
-        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        loop {
-            if let Ok(Some(detail)) = state.store.get_run_detail(&root_trace_id).await {
-                if is_terminal_run_status(detail.run.status) {
-                    emit_terminal_sse_events(&tx, &req_id, &context_id, &detail).await;
-                    break;
-                }
-                let waiting_op = detail_waiting_for_operator(&detail);
-                let cur_state = map_run_status_to_a2a_state(detail.run.status).to_string();
-                if waiting_op != last_operator_wait || cur_state != last_state {
-                    last_operator_wait = waiting_op;
-                    last_state = cur_state.clone();
-                    let mut status = json!({
-                        "state": cur_state,
-                        "timestamp": Utc::now().to_rfc3339()
-                    });
-                    if waiting_op {
-                        status["message"] = agent_text_message(OPERATOR_WAIT_MESSAGE);
-                    }
-                    let _ = tx
-                        .send(sse_jsonrpc_event(
-                            &req_id,
-                            json!({
-                                "kind": "status-update",
-                                "taskId": root_trace_id,
-                                "contextId": context_id,
-                                "status": status,
-                                "final": false
-                            }),
-                        ))
-                        .await;
-                }
-            }
-
-            tokio::select! {
-                _ = tx.closed() => break,
-                _ = poll_tick.tick() => {}
-                evt_res = rx.recv() => {
-                    match evt_res {
-                        Ok(RunEvent::RunStarted { run }) if run.trace_id == root_trace_id => {
-                            let st = map_run_status_to_a2a_state(run.status).to_string();
-                            if st != last_state {
-                                last_state = st.clone();
-                                let _ = tx.send(sse_jsonrpc_event(&req_id, json!({
-                                    "kind": "status-update",
-                                    "taskId": root_trace_id,
-                                    "contextId": context_id,
-                                    "status": {
-                                        "state": st,
-                                        "timestamp": Utc::now().to_rfc3339()
-                                    },
-                                    "final": false
-                                }))).await;
-                            }
-                        }
-                        Ok(RunEvent::ApprovalRequested { approval, .. }) => {
-                            if is_run_or_descendant(&state, &root_trace_id, &approval.trace_id, &mut known_traces).await && !last_operator_wait {
-                                last_operator_wait = true;
-                                last_state = "working".to_string();
-                                let _ = tx.send(sse_jsonrpc_event(&req_id, json!({
-                                    "kind": "status-update",
-                                    "taskId": root_trace_id,
-                                    "contextId": context_id,
-                                    "status": {
-                                        "state": "working",
-                                        "message": agent_text_message(OPERATOR_WAIT_MESSAGE),
-                                        "timestamp": Utc::now().to_rfc3339()
-                                    },
-                                    "final": false
-                                }))).await;
-                            }
-                        }
-                        Ok(RunEvent::HumanInputRequested { trace_id, .. }) => {
-                            if is_run_or_descendant(&state, &root_trace_id, &trace_id, &mut known_traces).await && !last_operator_wait {
-                                last_operator_wait = true;
-                                last_state = "working".to_string();
-                                let _ = tx.send(sse_jsonrpc_event(&req_id, json!({
-                                    "kind": "status-update",
-                                    "taskId": root_trace_id,
-                                    "contextId": context_id,
-                                    "status": {
-                                        "state": "working",
-                                        "message": agent_text_message(OPERATOR_WAIT_MESSAGE),
-                                        "timestamp": Utc::now().to_rfc3339()
-                                    },
-                                    "final": false
-                                }))).await;
-                            }
-                        }
-                        Ok(RunEvent::ApprovalResolved { approval }) => {
-                            if is_run_or_descendant(&state, &root_trace_id, &approval.trace_id, &mut known_traces).await {
-                                last_operator_wait = false;
-                                let _ = tx.send(sse_jsonrpc_event(&req_id, json!({
-                                    "kind": "status-update",
-                                    "taskId": root_trace_id,
-                                    "contextId": context_id,
-                                    "status": {
-                                        "state": "working",
-                                        "timestamp": Utc::now().to_rfc3339()
-                                    },
-                                    "final": false
-                                }))).await;
-                            }
-                        }
-                        Ok(RunEvent::HumanInputResolved { trace_id, .. }) => {
-                            if is_run_or_descendant(&state, &root_trace_id, &trace_id, &mut known_traces).await {
-                                last_operator_wait = false;
-                                let _ = tx.send(sse_jsonrpc_event(&req_id, json!({
-                                    "kind": "status-update",
-                                    "taskId": root_trace_id,
-                                    "contextId": context_id,
-                                    "status": {
-                                        "state": "working",
-                                        "timestamp": Utc::now().to_rfc3339()
-                                    },
-                                    "final": false
-                                }))).await;
-                            }
-                        }
-                        Ok(RunEvent::RunFinished { run, .. }) if run.trace_id == root_trace_id => {
-                            if let Ok(Some(detail)) = state.store.get_run_detail(&root_trace_id).await {
-                                emit_terminal_sse_events(&tx, &req_id, &context_id, &detail).await;
-                            } else {
-                                let st = map_run_status_to_a2a_state(run.status);
-                                let _ = tx.send(sse_jsonrpc_event(&req_id, json!({
-                                    "kind": "status-update",
-                                    "taskId": root_trace_id,
-                                    "contextId": context_id,
-                                    "status": {
-                                        "state": st,
-                                        "timestamp": Utc::now().to_rfc3339()
-                                    },
-                                    "final": true
-                                }))).await;
-                            }
-                            break;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        _ => {}
-                    }
-                }
-            }
-        }
-    });
-
-    tokio_stream::wrappers::ReceiverStream::new(out_rx)
-}
-
-async fn emit_terminal_sse_events(
-    tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
-    req_id: &Value,
-    context_id: &str,
-    detail: &RunDetail,
-) {
-    let artifacts = build_completed_artifacts(detail);
-    for artifact in artifacts {
-        let _ = tx
-            .send(sse_jsonrpc_event(
-                req_id,
-                json!({
-                    "kind": "artifact-update",
-                    "taskId": detail.run.trace_id,
-                    "contextId": context_id,
-                    "artifact": artifact,
-                    "lastChunk": true
-                }),
-            ))
-            .await;
-    }
-    let task = build_a2a_task_from_detail(detail);
-    let _ = tx
-        .send(sse_jsonrpc_event(
-            req_id,
-            json!({
-                "kind": "status-update",
-                "taskId": detail.run.trace_id,
-                "contextId": context_id,
-                "status": task["status"],
-                "final": true
-            }),
-        ))
-        .await;
 }
 
 fn extract_task_id(params: &Value) -> Option<String> {
@@ -1234,59 +1608,4 @@ async fn load_caller_owned_task(
     }
 
     Ok(detail)
-}
-
-async fn handle_a2a_tasks_get(
-    state: Arc<DaemonState>,
-    workspace_id: Option<&str>,
-    auth: &GatewayAuthContext,
-    id: Option<Value>,
-    params: Value,
-) -> Response {
-    let Some(task_id) = extract_task_id(&params) else {
-        return jsonrpc_err(id, -32602, "Invalid params: missing `id` / `taskId`");
-    };
-    match load_caller_owned_task(&state, workspace_id, &auth.actor, &task_id).await {
-        Ok(detail) => jsonrpc_ok(id, build_a2a_task_from_detail(&detail)),
-        Err(err) => gateway_err(id, err),
-    }
-}
-
-async fn handle_a2a_tasks_cancel(
-    state: Arc<DaemonState>,
-    workspace_id: Option<&str>,
-    auth: &GatewayAuthContext,
-    id: Option<Value>,
-    params: Value,
-) -> Response {
-    let Some(task_id) = extract_task_id(&params) else {
-        return jsonrpc_err(id, -32602, "Invalid params: missing `id` / `taskId`");
-    };
-    let detail = match load_caller_owned_task(&state, workspace_id, &auth.actor, &task_id).await {
-        Ok(d) => d,
-        Err(err) => return gateway_err(id, err),
-    };
-
-    if is_terminal_run_status(detail.run.status) {
-        return gateway_err(
-            id,
-            GatewayError::TaskNotCancelable(format!(
-                "task_not_cancelable: task `{task_id}` is already in terminal state `{}`",
-                map_run_status_to_a2a_state(detail.run.status)
-            )),
-        );
-    }
-
-    if let Err(err) = state.cancel_run(&task_id).await {
-        return gateway_err(id, GatewayError::Internal(err));
-    }
-
-    match state.store.get_run_detail(&task_id).await {
-        Ok(Some(updated)) => jsonrpc_ok(id, build_a2a_task_from_detail(&updated)),
-        _ => {
-            let mut canceled = detail;
-            canceled.run.status = RunStatus::Cancelled;
-            jsonrpc_ok(id, build_a2a_task_from_detail(&canceled))
-        }
-    }
 }

@@ -774,17 +774,12 @@ pub fn sign_eddsa_jwt_with_iss(
 /// Signs a standard 30-second request-bound `EdDSA` JWT at the current UTC timestamp.
 pub fn sign_request_eddsa_jwt(
     identity: &NodeIdentity,
-    iss_override: Option<&str>,
     aud: &str,
     body_bytes: &[u8],
 ) -> Result<String, String> {
-    let iss = iss_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| identity.agent_id());
     sign_eddsa_jwt_with_iss(
         identity,
-        iss,
+        identity.agent_id(),
         aud,
         body_bytes,
         Utc::now().timestamp(),
@@ -1035,17 +1030,9 @@ pub fn probe_challenge_message(agent_id: &str, nonce: &str) -> String {
 }
 
 /// Signs `"marklet-a2a-probe:v1:{agent_id}:{nonce}"` and returns Base64 Ed25519 signature.
-pub fn sign_probe_challenge(
-    identity: &NodeIdentity,
-    agent_id_override: Option<&str>,
-    nonce: &str,
-) -> Result<String, String> {
+pub fn sign_probe_challenge(identity: &NodeIdentity, nonce: &str) -> Result<String, String> {
     validate_probe_nonce(nonce)?;
-    let agent_id = match agent_id_override.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => validate_agent_id(id)?,
-        None => identity.agent_id().to_string(),
-    };
-    let msg = probe_challenge_message(&agent_id, nonce);
+    let msg = probe_challenge_message(identity.agent_id(), nonce);
     let sig = identity.sign_bytes(msg.as_bytes());
     Ok(STANDARD.encode(sig))
 }
@@ -1076,6 +1063,12 @@ pub fn verify_probe_challenge(
     vk.verify_strict(msg.as_bytes(), &sig)
         .map_err(|_| "invalid Ed25519 probe signature".to_string())
 }
+
+mod authority;
+pub use authority::{
+    AuthoritySnapshot, IdentityAuthority, IdentityEvent, OfflineAuthOutcome, ResolvedNodeIdentity,
+    VerifiedExternalActor,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1243,7 +1236,7 @@ mod tests {
     fn probe_challenge_sign_and_verify() {
         let dir = TempDir::new().unwrap();
         let alice = load_or_init_identity(dir.path(), Some("agent-alice")).unwrap();
-        let sig = sign_probe_challenge(&alice, None, "nonce-1234").unwrap();
+        let sig = sign_probe_challenge(&alice, "nonce-1234").unwrap();
         verify_probe_challenge(alice.public_key_b64(), "agent-alice", "nonce-1234", &sig)
             .expect("valid probe signature");
 
@@ -1255,8 +1248,8 @@ mod tests {
             verify_probe_challenge(alice.public_key_b64(), "agent-bob", "nonce-1234", &sig)
                 .is_err()
         );
-        assert!(sign_probe_challenge(&alice, None, "").is_err());
-        assert!(sign_probe_challenge(&alice, None, &"a".repeat(129)).is_err());
+        assert!(sign_probe_challenge(&alice, "").is_err());
+        assert!(sign_probe_challenge(&alice, &"a".repeat(129)).is_err());
     }
 
     #[test]

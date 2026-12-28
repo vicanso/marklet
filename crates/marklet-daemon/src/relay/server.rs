@@ -17,6 +17,9 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
+use marklet_core::config::a2a_card::{
+    build_agent_card, rewrite_agent_card_url, AgentCardSkill, AgentCardSpec,
+};
 use marklet_core::config::actors::{check_actor_allowed, Actor, ActorKind};
 use marklet_core::config::gateway::{
     gateway_token_sha256_hex, DEFAULT_RELAY_HEARTBEAT_TIMEOUT_MS, DEFAULT_RELAY_PORT,
@@ -1833,9 +1836,7 @@ async fn handle_relay_agent_card(
                 let (parts, body) = resp.into_parts();
                 if let Ok(bytes) = axum::body::to_bytes(body, MAX_RELAY_BODY_BYTES).await {
                     if let Ok(mut card) = serde_json::from_slice::<Value>(&bytes) {
-                        if let Some(obj) = card.as_object_mut() {
-                            obj.insert("url".to_string(), Value::String(relay_url));
-                        }
+                        rewrite_agent_card_url(&mut card, relay_url);
                         let mut out = (parts.status, crate::Json(card)).into_response();
                         *out.headers_mut() = parts.headers;
                         out.headers_mut().remove(header::CONTENT_LENGTH);
@@ -1854,23 +1855,17 @@ async fn handle_relay_agent_card(
 
     let mut card = agent.card;
     if !card.is_object() || card.as_object().is_some_and(|o| o.is_empty()) {
-        card = json!({
-            "name": agent.display_name.unwrap_or_else(|| target_id.clone()),
-            "description": "Marklet Published Workflows A2A Gateway",
-            "url": relay_url,
-            "version": marklet_core::engine_version(),
-            "capabilities": { "streaming": true, "pushNotifications": false, "stateTransitionHistory": true },
-            "defaultInputModes": ["application/json", "text/plain"],
-            "defaultOutputModes": ["application/json", "text/plain"],
-            "securitySchemes": {
-                "agentJwt": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" },
-                "staticBearer": { "type": "http", "scheme": "bearer" }
-            },
-            "security": [{ "agentJwt": [] }, { "staticBearer": [] }],
-            "skills": []
+        let name = agent.display_name.unwrap_or_else(|| target_id.clone());
+        let version = marklet_core::engine_version().to_string();
+        card = build_agent_card(&AgentCardSpec {
+            name: &name,
+            description: "Marklet Published Workflows A2A Gateway",
+            version: &version,
+            url: Some(&relay_url),
+            skills: &[],
         });
-    } else if let Some(obj) = card.as_object_mut() {
-        obj.insert("url".to_string(), Value::String(relay_url));
+    } else {
+        rewrite_agent_card_url(&mut card, relay_url);
     }
     crate::Json(card).into_response()
 }
@@ -2660,49 +2655,43 @@ async fn handle_legacy_agent_card_inner(
     let hub_base = rewrite_hub_base_url(&state, &headers).await;
     let url = format!("{hub_base}{suffix}");
 
-    let skills: Vec<Value> = permitted
+    let skills: Vec<AgentCardSkill> = permitted
         .into_iter()
-        .map(|w| {
-            let mut tags = vec!["published".to_string()];
-            if w.can_pause_for_operator {
-                tags.push("operator-gated".to_string());
-            } else {
-                tags.push("pause-free".to_string());
-            }
-            if w.has_conversation {
-                tags.push("conversational".to_string());
-            }
-            json!({
-                "id": w.exposed_name,
-                "name": w.title.clone().unwrap_or_else(|| w.workflow_name.clone()),
-                "description": w.description,
-                "tags": tags,
-                "inputModes": ["application/json", "text/plain"],
-                "outputModes": ["application/json", "text/plain"],
-                "inputSchema": w.input_schema,
-                "outputSchema": w.output_schema
-            })
+        .map(|w| AgentCardSkill {
+            id: w.exposed_name.clone(),
+            name: w.title.clone().unwrap_or_else(|| w.workflow_name.clone()),
+            description: w.description.clone(),
+            can_pause_for_operator: w.can_pause_for_operator,
+            has_conversation: w.has_conversation,
+            input_schema: w.input_schema.clone(),
+            output_schema: w.output_schema.clone(),
         })
         .collect();
+    let name = state
+        .config
+        .agent_name
+        .clone()
+        .or(cat.agent_name)
+        .unwrap_or_else(|| "Marklet Relay".to_string());
+    let description = state
+        .config
+        .agent_description
+        .clone()
+        .or(cat.agent_description)
+        .unwrap_or_else(|| "Marklet Store-and-Forward Relay".to_string());
+    let version = state
+        .config
+        .agent_version
+        .clone()
+        .or(cat.agent_version)
+        .unwrap_or_else(|| marklet_core::engine_version().to_string());
 
-    crate::Json(json!({
-        "name": state.config.agent_name.clone().or(cat.agent_name).unwrap_or_else(|| "Marklet Relay".to_string()),
-        "description": state.config.agent_description.clone().or(cat.agent_description).unwrap_or_else(|| "Marklet Store-and-Forward Relay".to_string()),
-        "url": url,
-        "version": state.config.agent_version.clone().or(cat.agent_version).unwrap_or_else(|| marklet_core::engine_version().to_string()),
-        "capabilities": {
-            "streaming": true,
-            "pushNotifications": false,
-            "stateTransitionHistory": true
-        },
-        "defaultInputModes": ["application/json", "text/plain"],
-        "defaultOutputModes": ["application/json", "text/plain"],
-        "securitySchemes": {
-            "agentJwt": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" },
-            "staticBearer": { "type": "http", "scheme": "bearer" }
-        },
-        "security": [{ "agentJwt": [] }, { "staticBearer": [] }],
-        "skills": skills
+    crate::Json(build_agent_card(&AgentCardSpec {
+        name: &name,
+        description: &description,
+        version: &version,
+        url: Some(&url),
+        skills: &skills,
     }))
     .into_response()
 }

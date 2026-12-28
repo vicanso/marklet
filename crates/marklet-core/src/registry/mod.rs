@@ -1,4 +1,5 @@
 pub mod a2a;
+pub mod a2a_transport;
 pub mod bash;
 pub mod builtins;
 mod builtins_search;
@@ -139,6 +140,7 @@ pub struct ToolRegistryBuilder {
     marklet_home: Option<PathBuf>,
     store: Option<Arc<TursoStore>>,
     models: BTreeMap<String, ModelConfig>,
+    a2a_client: Option<Arc<self::a2a::HybridA2AClient>>,
 }
 
 impl ToolRegistryBuilder {
@@ -170,6 +172,11 @@ impl ToolRegistryBuilder {
         self
     }
 
+    pub fn a2a_client(mut self, client: Arc<self::a2a::HybridA2AClient>) -> Self {
+        self.a2a_client = Some(client);
+        self
+    }
+
     pub fn build(self) -> ToolRegistry {
         crate::ensure_tls_provider();
         let workspace_id = self
@@ -178,6 +185,10 @@ impl ToolRegistryBuilder {
             .unwrap_or_else(|| ToolRegistry::deterministic_workspace_id(&self.workspace_dir));
         let marklet_home = self.marklet_home.unwrap_or_else(default_marklet_home);
         let initial_tools = build_registered_map(&[], &[], Vec::new(), Vec::new());
+        let a2a_pool = match self.a2a_client {
+            Some(client) => Arc::new(A2aPeerPool::with_client(client)),
+            None => Arc::new(A2aPeerPool::new(marklet_home.clone())),
+        };
         ToolRegistry {
             workspace_dir: self.workspace_dir,
             workspace_id,
@@ -190,7 +201,7 @@ impl ToolRegistryBuilder {
             workspace_config: RwLock::new(WorkspaceConfig::default()),
             sandbox_allowed_hosts: RwLock::new(Vec::new()),
             mcp_pool: Arc::new(McpPool::new()),
-            a2a_pool: Arc::new(A2aPeerPool::new(marklet_home)),
+            a2a_pool,
             http_client: ts_http::shared_http_client(),
             rebuild_lock: AsyncMutex::new(()),
         }
@@ -228,6 +239,7 @@ impl ToolRegistry {
             marklet_home: None,
             store: None,
             models: BTreeMap::new(),
+            a2a_client: None,
         }
     }
 

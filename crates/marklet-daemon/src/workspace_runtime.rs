@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use marklet_core::config::actors::{load_actors_yaml, ActorsYamlFile};
 use marklet_core::config::connections::{load_connections_yaml, ConnectionsYamlFile};
+use marklet_core::config::identity::{IdentityAuthority, IdentityEvent};
 use marklet_core::config::models::{
     load_default_model_for_workspace, load_models_for_workspace, ModelConfig,
 };
@@ -20,6 +21,8 @@ use marklet_core::config::workflow::ParsedWorkflow;
 use marklet_core::config::workspace::{load_workspace_config, WorkspaceConfig};
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::RunEvent;
+use marklet_core::registry::a2a::HybridA2AClient;
+use marklet_core::registry::a2a_transport::{A2aTransport, ReqwestA2aTransport};
 use marklet_core::registry::mcp::{McpRefreshOutcome, McpServerState};
 use marklet_core::registry::{register_connection_secrets, ToolRegistry};
 use marklet_core::store::starter::{
@@ -266,6 +269,10 @@ impl DaemonState {
 
         let (trigger_watcher_tx, trigger_watcher_rx) = tokio::sync::mpsc::unbounded_channel();
         let (knowledge_watcher_tx, knowledge_watcher_rx) = tokio::sync::mpsc::unbounded_channel();
+        let transport: Arc<dyn A2aTransport> = Arc::new(ReqwestA2aTransport::new());
+        let identity =
+            IdentityAuthority::with_transport(config.marklet_home.clone(), transport.clone());
+        let a2a_client = HybridA2AClient::new(identity.clone(), transport);
         let lease_policy = marklet_core::supervisor::LeasePolicy::Recoverable {
             executor_id: executor_id.clone(),
             lease_ttl_ms,
@@ -327,13 +334,9 @@ impl DaemonState {
                 _scheduler_stop: RwLock::new(None),
                 _lease_adopt_stop: RwLock::new(None),
                 relay_stop: RwLock::new(None),
-                cli_agent_id_override: RwLock::new(None),
-                self_egress_hash: RwLock::new(None),
-                jti_replay_cache: Arc::new(marklet_core::config::identity::ReplayJtiCache::new()),
-                pki_cache: RwLock::new(crate::CachedPkiDirectory::default()),
-                pki_miss_cooldown: RwLock::new(HashMap::new()),
-                identity_cache: RwLock::new(crate::CachedNodeIdentity::default()),
-                hub_connected: AtomicBool::new(false),
+                identity,
+                a2a_client,
+                _identity_events_stop: RwLock::new(None),
                 panel_sessions: RwLock::new(HashMap::new()),
                 active_panel_workspace: RwLock::new(None),
                 active_panel_workbench: RwLock::new(HashMap::new()),
@@ -359,6 +362,7 @@ impl DaemonState {
         state.start_trigger_watcher().await;
         state.start_knowledge_watcher().await;
         state.start_panel_event_forwarder().await;
+        state.start_identity_event_forwarder().await;
         state.adopt_expired_runs().await;
         state.start_lease_adoption_sweep().await;
         if std::env::var("MARKLET_DISABLE_SCHEDULER").ok().as_deref() != Some("1") {
@@ -444,6 +448,12 @@ impl DaemonState {
                 let _ = tx.send(());
             }
         }
+        {
+            let mut id_stop = self._identity_events_stop.write().await;
+            if let Some(tx) = id_stop.take() {
+                let _ = tx.send(());
+            }
+        }
         self.dispose_panels(None).await;
         {
             let rts: Vec<Arc<WorkspaceRuntime>> = self.runtimes.read().await.values().cloned().collect();
@@ -455,6 +465,50 @@ impl DaemonState {
         if let Ok(mut guard) = self.in_process_router.lock() {
             *guard = None;
         }
+    }
+
+    pub(crate) async fn start_identity_event_forwarder(self: &Arc<Self>) {
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut guard = self._identity_events_stop.write().await;
+            if let Some(prev) = guard.take() {
+                let _ = prev.send(());
+            }
+            *guard = Some(stop_tx);
+        }
+        let mut rx = self.identity.subscribe_events();
+        let state_weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    evt = rx.recv() => {
+                        match evt {
+                            Ok(IdentityEvent::PeerRevoked { agent_id, .. }) => {
+                                let Some(state) = state_weak.upgrade() else { break; };
+                                let runtimes: Vec<(String, Arc<WorkspaceRuntime>)> = state
+                                    .runtimes
+                                    .read()
+                                    .await
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect();
+                                for (ws_id, rt) in runtimes {
+                                    rt.registry.a2a_pool().handle_pki_revoked(&agent_id).await;
+                                    let peers = rt.registry.a2a_statuses().await;
+                                    let _ = state.events_tx.send(RunEvent::A2aPeerStatusChanged {
+                                        workspace_id: ws_id,
+                                        peers,
+                                    });
+                                }
+                            }
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub(crate) async fn mark_self_config_write(&self, workspace_id: &str) {
@@ -940,18 +994,9 @@ impl DaemonState {
                 .store(workspace_id.to_string(), self.store.clone())
                 .marklet_home(self.marklet_home.clone())
                 .models(cfg.models.clone())
+                .a2a_client(self.a2a_client.clone())
                 .build(),
         );
-        registry
-            .a2a_pool()
-            .client()
-            .set_agent_id_override(self.cli_agent_id_override.read().await.clone())
-            .await;
-        registry
-            .a2a_pool()
-            .client()
-            .set_self_egress_hash(self.self_egress_hash.read().await.clone())
-            .await;
         registry
             .load_local_and_seed_mcp(&cfg.ws_dir, &cfg.tools_file)
             .await;
@@ -1142,22 +1187,14 @@ impl DaemonState {
         let registry = if let Some(prev) = prev_rt.as_ref() {
             prev.registry.clone()
         } else {
-            let r = Arc::new(
+            Arc::new(
                 ToolRegistry::builder(cfg.ws_dir.clone())
                     .store(workspace_id.to_string(), self.store.clone())
                     .marklet_home(self.marklet_home.clone())
                     .models(cfg.models.clone())
+                    .a2a_client(self.a2a_client.clone())
                     .build(),
-            );
-            r.a2a_pool()
-                .client()
-                .set_agent_id_override(self.cli_agent_id_override.read().await.clone())
-                .await;
-            r.a2a_pool()
-                .client()
-                .set_self_egress_hash(self.self_egress_hash.read().await.clone())
-                .await;
-            r
+            )
         };
         registry
             .sync_with_connections(

@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
@@ -12,13 +11,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::gateway::load_gateway_config;
 use crate::config::identity::{
-    load_or_init_identity, load_pki_directory, revoke_pki_entry, sha256_hex,
-    sign_request_eddsa_jwt, upsert_pki_entry, validate_agent_id, verify_probe_challenge,
-    NodeIdentity, PkiAgentEntry, PkiKeyStatus,
+    sha256_hex, validate_agent_id, verify_probe_challenge, IdentityAuthority, PkiAgentEntry,
+    PkiKeyStatus, ResolvedNodeIdentity,
 };
 use crate::config::networks::is_lan_url_allowed_for_egress;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::A2aPeerConfig;
+use crate::registry::a2a_transport::{
+    A2aTransport, ReqwestA2aTransport, TransportBody, TransportFaultKind, TransportMethod,
+    TransportProfile, TransportRequest, TransportResponse,
+};
 use crate::registry::connections::resolve_connection_secret_str;
 use crate::registry::ToolExecOutcome;
 
@@ -115,6 +117,7 @@ pub struct TargetAgentMetadata {
 struct CachedTargetMetadata {
     meta: TargetAgentMetadata,
     fetched_at: Instant,
+    identity_epoch: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +151,7 @@ impl VerifiedEndpoint {
 struct CachedRoute {
     endpoint: VerifiedEndpoint,
     cached_at: Instant,
+    identity_epoch: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -214,89 +218,44 @@ struct ResolvedHubTarget {
 /// pre-filtering, identity-verified 200ms LAN probes, Hub relay fallback, and
 /// streaming/polling task lifecycles.
 pub struct HybridA2AClient {
-    marklet_home: RwLock<PathBuf>,
-    lan_probe_client: reqwest::Client,
-    lan_rpc_client: reqwest::Client,
-    hub_client: reqwest::Client,
-    external_client: reqwest::Client,
-    agent_id_override: RwLock<Option<String>>,
-    self_egress_hash: RwLock<Option<String>>,
+    authority: Arc<IdentityAuthority>,
+    transport: Arc<dyn A2aTransport>,
     metadata_cache: RwLock<HashMap<String, CachedTargetMetadata>>,
     route_cache: RwLock<HashMap<String, CachedRoute>>,
 }
 
 impl HybridA2AClient {
-    pub fn new(marklet_home: PathBuf) -> Self {
-        let lan_probe_client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_millis(LAN_PROBE_CONNECT_TIMEOUT_MS))
-            .timeout(Duration::from_millis(LAN_PROBE_TOTAL_TIMEOUT_MS))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
-        let lan_rpc_client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_millis(LAN_PROBE_CONNECT_TIMEOUT_MS))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
-        let hub_client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
-        let external_client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
-        Self {
-            marklet_home: RwLock::new(marklet_home),
-            lan_probe_client,
-            lan_rpc_client,
-            hub_client,
-            external_client,
-            agent_id_override: RwLock::new(None),
-            self_egress_hash: RwLock::new(None),
+    pub fn new(authority: Arc<IdentityAuthority>, transport: Arc<dyn A2aTransport>) -> Arc<Self> {
+        Arc::new(Self {
+            authority,
+            transport,
             metadata_cache: RwLock::new(HashMap::new()),
             route_cache: RwLock::new(HashMap::new()),
-        }
+        })
     }
 
-    pub async fn current_marklet_home(&self) -> PathBuf {
-        self.marklet_home.read().await.clone()
+    pub fn with_authority(authority: Arc<IdentityAuthority>) -> Arc<Self> {
+        let transport = authority.transport().clone();
+        Self::new(authority, transport)
     }
 
-    pub async fn set_marklet_home(&self, marklet_home: PathBuf) {
-        let mut guard = self.marklet_home.write().await;
-        if *guard != marklet_home {
-            *guard = marklet_home;
-            drop(guard);
-            self.clear_caches().await;
-        }
+    pub fn from_home(marklet_home: PathBuf) -> Arc<Self> {
+        let transport: Arc<dyn A2aTransport> = Arc::new(ReqwestA2aTransport::new());
+        let authority = IdentityAuthority::with_transport(marklet_home, transport.clone());
+        Self::new(authority, transport)
     }
 
-    pub async fn set_agent_id_override(&self, agent_id: Option<String>) {
-        let normalized = agent_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        *self.agent_id_override.write().await = normalized;
-    }
-
-    pub async fn set_self_egress_hash(&self, hash: Option<String>) {
-        let normalized = hash.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        *self.self_egress_hash.write().await = normalized;
+    pub fn authority(&self) -> &Arc<IdentityAuthority> {
+        &self.authority
     }
 
     pub async fn invalidate_agent(&self, agent_id: &str) {
+        let suffix = format!("::{agent_id}");
         let prefix = format!("{agent_id}::");
         self.metadata_cache
             .write()
             .await
-            .retain(|k, _| !k.ends_with(&format!("::{agent_id}")));
+            .retain(|k, _| !k.ends_with(&suffix));
         self.route_cache
             .write()
             .await
@@ -308,23 +267,8 @@ impl HybridA2AClient {
         self.route_cache.write().await.clear();
     }
 
-    async fn load_caller_identity(&self) -> Result<(NodeIdentity, String), A2aTransportError> {
-        let home = self.current_marklet_home().await;
-        let override_id = self.agent_id_override.read().await.clone();
-        let (gw_cfg, _) = load_gateway_config(&home).unwrap_or_default();
-        let preferred = override_id
-            .as_deref()
-            .or(gw_cfg.agent_id.as_deref())
-            .filter(|s| !s.trim().is_empty());
-        let identity = load_or_init_identity(&home, preferred)
-            .map_err(|e| A2aTransportError::new(format!("Failed to load node identity: {e}")))?;
-        let eff_id = gw_cfg.effective_agent_id(&identity).to_string();
-        Ok((identity, eff_id))
-    }
-
     async fn resolve_hub_config(&self, hub_override: Option<&str>) -> Option<ResolvedHubTarget> {
-        let home = self.current_marklet_home().await;
-        let (gw_cfg, _) = load_gateway_config(&home).unwrap_or_default();
+        let (gw_cfg, _) = load_gateway_config(self.authority.marklet_home()).unwrap_or_default();
         let configured = gw_cfg.effective_hub().and_then(|c| {
             let url = c
                 .url
@@ -361,9 +305,20 @@ impl HybridA2AClient {
         hub_override: Option<&str>,
         force_refresh: bool,
     ) -> Result<TargetAgentMetadata, A2aTransportError> {
-        let home = self.current_marklet_home().await;
         let target_id = validate_agent_id(raw_agent_id)
             .map_err(|e| A2aTransportError::new(format!("Invalid A2A peer agent_id: {e}")))?;
+        let auth_snap = self.authority.snapshot();
+        if auth_snap
+            .pki
+            .agents
+            .get(&target_id)
+            .is_some_and(|e| e.status == PkiKeyStatus::Revoked)
+        {
+            return Err(A2aTransportError::new(format!(
+                "peer_revoked: agent `{target_id}` is revoked"
+            )));
+        }
+
         let hub = self.resolve_hub_config(hub_override).await;
         let hub_key = hub.as_ref().map(|h| h.url.clone()).unwrap_or_default();
         let cache_key = format!("{hub_key}::{target_id}");
@@ -371,7 +326,9 @@ impl HybridA2AClient {
         if !force_refresh {
             let guard = self.metadata_cache.read().await;
             if let Some(cached) = guard.get(&cache_key) {
-                if cached.fetched_at.elapsed() < Duration::from_secs(A2A_METADATA_CACHE_TTL_SECS) {
+                if cached.identity_epoch == auth_snap.identity_epoch
+                    && cached.fetched_at.elapsed() < Duration::from_secs(A2A_METADATA_CACHE_TTL_SECS)
+                {
                     if cached.meta.status == PkiKeyStatus::Revoked {
                         return Err(A2aTransportError::new(format!(
                             "peer_revoked: agent `{target_id}` is revoked"
@@ -382,29 +339,54 @@ impl HybridA2AClient {
             }
         }
 
-        let (identity, eff_agent_id) = self.load_caller_identity().await?;
+        let resolved_id = self
+            .authority
+            .resolve_identity(None)
+            .await
+            .map_err(|e| A2aTransportError::new(format!("Failed to load node identity: {e}")))?;
         let mut hub_fetch_error: Option<String> = None;
 
         if let Some(ref hub_cfg) = hub {
             let hub_base = hub_cfg.url.as_str();
             let endpoint = format!("{hub_base}/agents/{target_id}");
-            let mut req = self.hub_client.get(&endpoint);
-            if let Ok(jwt) = sign_request_eddsa_jwt(&identity, Some(&eff_agent_id), &target_id, b"") {
-                req = req.header(AUTHORIZATION, format!("Bearer {jwt}"));
+            let mut headers = Vec::new();
+            if let Ok(jwt) = resolved_id.sign_request_jwt(&target_id, b"") {
+                headers.push(("authorization".to_string(), format!("Bearer {jwt}")));
             } else if let Some(tok) = hub_cfg.token.as_deref() {
-                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+                headers.push(("authorization".to_string(), format!("Bearer {tok}")));
             }
 
-            match req.timeout(Duration::from_secs(8)).send().await {
+            let resp_res = self
+                .transport
+                .exchange(TransportRequest {
+                    profile: TransportProfile::Hub,
+                    method: TransportMethod::Get,
+                    url: endpoint.clone(),
+                    headers,
+                    body: Vec::new(),
+                    timeout: Duration::from_secs(8),
+                    stream_sse: false,
+                })
+                .await;
+
+            match resp_res {
                 Ok(mut resp) => {
-                    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    if resp.status == 401 {
                         if let Some(tok) = hub_cfg.token.as_deref() {
                             if let Ok(retry_resp) = self
-                                .hub_client
-                                .get(&endpoint)
-                                .header(AUTHORIZATION, format!("Bearer {tok}"))
-                                .timeout(Duration::from_secs(8))
-                                .send()
+                                .transport
+                                .exchange(TransportRequest {
+                                    profile: TransportProfile::Hub,
+                                    method: TransportMethod::Get,
+                                    url: endpoint.clone(),
+                                    headers: vec![(
+                                        "authorization".to_string(),
+                                        format!("Bearer {tok}"),
+                                    )],
+                                    body: Vec::new(),
+                                    timeout: Duration::from_secs(8),
+                                    stream_sse: false,
+                                })
                                 .await
                             {
                                 resp = retry_resp;
@@ -412,24 +394,26 @@ impl HybridA2AClient {
                         }
                     }
 
-                    let status = resp.status();
-                    if status.is_success() {
-                        match resp.json::<HubAgentResponse>().await {
+                    let status = resp.status;
+                    if resp.is_success() {
+                        let bytes = resp.into_bytes().await.map_err(|e| {
+                            A2aTransportError::new(format!("Hub /agents/{target_id} read error: {e}"))
+                        })?;
+                        match serde_json::from_slice::<HubAgentResponse>(&bytes) {
                             Ok(body) => {
                                 if let Some(caller_hash) = body.caller_egress_hash.clone() {
-                                    self.set_self_egress_hash(Some(caller_hash)).await;
+                                    self.authority.set_self_egress_hash(Some(caller_hash));
                                 }
                                 let key_status = if body.status.eq_ignore_ascii_case("revoked") {
-                                    let _ = revoke_pki_entry(
-                                        &home,
-                                        &body.agent_id,
-                                        body.updated_at,
-                                    );
+                                    let _ = self
+                                        .authority
+                                        .revoke_pki_entry(&body.agent_id, body.updated_at)
+                                        .await;
                                     PkiKeyStatus::Revoked
                                 } else {
-                                    let _ = upsert_pki_entry(
-                                        &home,
-                                        PkiAgentEntry {
+                                    let _ = self
+                                        .authority
+                                        .upsert_pki_entry(PkiAgentEntry {
                                             agent_id: body.agent_id.clone(),
                                             public_key: body.public_key.clone(),
                                             status: PkiKeyStatus::Active,
@@ -438,8 +422,8 @@ impl HybridA2AClient {
                                             egress_hash: body.egress_hash.clone(),
                                             updated_at: body.updated_at,
                                             revoked_at: None,
-                                        },
-                                    );
+                                        })
+                                        .await;
                                     PkiKeyStatus::Active
                                 };
 
@@ -459,6 +443,7 @@ impl HybridA2AClient {
                                     CachedTargetMetadata {
                                         meta: meta.clone(),
                                         fetched_at: Instant::now(),
+                                        identity_epoch: resolved_id.identity_epoch(),
                                     },
                                 );
                                 if meta.status == PkiKeyStatus::Revoked {
@@ -472,17 +457,19 @@ impl HybridA2AClient {
                                 hub_fetch_error = Some(format!("invalid Hub /agents/{target_id} JSON: {e}"));
                             }
                         }
-                    } else if status == reqwest::StatusCode::FORBIDDEN {
-                        let msg = resp.text().await.unwrap_or_default();
+                    } else if status == 403 {
+                        let bytes = resp.into_bytes().await.unwrap_or_default();
+                        let msg = String::from_utf8_lossy(&bytes).to_string();
                         if msg.contains("revoked") {
-                            let _ = revoke_pki_entry(&home, &target_id, None);
+                            let _ = self.authority.revoke_pki_entry(&target_id, None).await;
                             return Err(A2aTransportError::new(format!(
                                 "peer_revoked: agent `{target_id}` is revoked"
                             )));
                         }
                         hub_fetch_error = Some(format!("Hub /agents/{target_id} returned {status}: {msg}"));
                     } else {
-                        let msg = resp.text().await.unwrap_or_default();
+                        let bytes = resp.into_bytes().await.unwrap_or_default();
+                        let msg = String::from_utf8_lossy(&bytes).to_string();
                         hub_fetch_error = Some(format!("Hub /agents/{target_id} returned {status}: {msg}"));
                     }
                 }
@@ -493,8 +480,7 @@ impl HybridA2AClient {
         }
 
         // Fall back to local `<marklet_home>/cache/pki_directory.json`.
-        let pki = load_pki_directory(&home)
-            .map_err(|e| A2aTransportError::new(format!("Failed to load PKI cache: {e}")))?;
+        let pki = self.authority.pki_directory().await;
         if let Some(entry) = pki.agents.get(&target_id) {
             if entry.status == PkiKeyStatus::Revoked {
                 return Err(A2aTransportError::new(format!(
@@ -517,6 +503,7 @@ impl HybridA2AClient {
                 CachedTargetMetadata {
                     meta: meta.clone(),
                     fetched_at: Instant::now(),
+                    identity_epoch: resolved_id.identity_epoch(),
                 },
             );
             return Ok(meta);
@@ -535,31 +522,35 @@ impl HybridA2AClient {
         raw_url: &str,
         target_id: &str,
         public_key_b64: &str,
-        identity: &NodeIdentity,
-        eff_agent_id: &str,
+        resolved_id: &ResolvedNodeIdentity,
     ) -> Result<(String, Value), String> {
         let origin = origin_from_url(raw_url)?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let probe_url = format!("{origin}/.well-known/agent-card.json?challenge={nonce}");
-        let jwt = sign_request_eddsa_jwt(identity, Some(eff_agent_id), target_id, b"")
+        let jwt = resolved_id
+            .sign_request_jwt(target_id, b"")
             .map_err(|e| format!("JWT signing failed: {e}"))?;
 
         let resp = self
-            .lan_probe_client
-            .get(&probe_url)
-            .header(AUTHORIZATION, format!("Bearer {jwt}"))
-            .send()
+            .transport
+            .exchange(TransportRequest {
+                profile: TransportProfile::LanProbe,
+                method: TransportMethod::Get,
+                url: probe_url,
+                headers: vec![("authorization".to_string(), format!("Bearer {jwt}"))],
+                body: Vec::new(),
+                timeout: Duration::from_millis(LAN_PROBE_TOTAL_TIMEOUT_MS),
+                stream_sse: false,
+            })
             .await
             .map_err(|e| format!("LAN probe error for {origin}: {e}"))?;
 
-        if !resp.status().is_success() {
-            return Err(format!("LAN probe HTTP {} for {origin}", resp.status()));
+        if !resp.is_success() {
+            return Err(format!("LAN probe HTTP {} for {origin}", resp.status));
         }
 
         let content_type = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
+            .header("content-type")
             .unwrap_or("")
             .to_ascii_lowercase();
         if !content_type.is_empty() && !content_type.contains("json") {
@@ -569,9 +560,7 @@ impl HybridA2AClient {
         }
 
         if let Some(hdr_agent_id) = resp
-            .headers()
-            .get("x-marklet-agent-id")
-            .and_then(|v| v.to_str().ok())
+            .header("x-marklet-agent-id")
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -583,16 +572,14 @@ impl HybridA2AClient {
         }
 
         let sig_b64 = resp
-            .headers()
-            .get("x-marklet-probe-signature")
-            .and_then(|v| v.to_str().ok())
+            .header("x-marklet-probe-signature")
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("LAN probe missing X-Marklet-Probe-Signature from {origin}"))?
             .to_string();
 
         let body_bytes = resp
-            .bytes()
+            .into_bytes()
             .await
             .map_err(|e| format!("LAN probe body read error for {origin}: {e}"))?;
         let card: Value = serde_json::from_slice(&body_bytes)
@@ -635,11 +622,25 @@ impl HybridA2AClient {
             .resolve_target_metadata(&target_id, peer.hub_url.as_deref(), force_refresh)
             .await?;
 
+        let auth_snap = self.authority.snapshot();
+        if auth_snap
+            .pki
+            .agents
+            .get(&target_id)
+            .is_some_and(|e| e.status == PkiKeyStatus::Revoked)
+        {
+            return Err(A2aTransportError::new(format!(
+                "peer_revoked: agent `{target_id}` is revoked"
+            )));
+        }
+
         let route_key = route_cache_key(&target_id, peer.url.as_deref());
         if !force_refresh {
             let guard = self.route_cache.read().await;
             if let Some(cached) = guard.get(&route_key) {
-                if cached.cached_at.elapsed() < Duration::from_secs(A2A_ROUTE_CACHE_TTL_SECS) {
+                if cached.identity_epoch == auth_snap.identity_epoch
+                    && cached.cached_at.elapsed() < Duration::from_secs(A2A_ROUTE_CACHE_TTL_SECS)
+                {
                     let cached_card = match &cached.endpoint {
                         VerifiedEndpoint::VerifiedLan { card, .. } => {
                             card.clone().or_else(|| meta.card.clone())
@@ -652,8 +653,12 @@ impl HybridA2AClient {
             }
         }
 
-        let (identity, eff_agent_id) = self.load_caller_identity().await?;
-        let self_egress = self.self_egress_hash.read().await.clone();
+        let resolved_id = self
+            .authority
+            .resolve_identity(None)
+            .await
+            .map_err(|e| A2aTransportError::new(format!("Failed to load node identity: {e}")))?;
+        let self_egress = self.authority.snapshot().self_egress_hash;
         let same_egress = match (self_egress.as_deref(), meta.egress_hash.as_deref()) {
             (Some(a), Some(b)) => a == b,
             _ => true,
@@ -682,7 +687,7 @@ impl HybridA2AClient {
         let mut probe_failures = Vec::new();
         for cand in &candidates {
             match self
-                .probe_lan_origin(cand, &target_id, &meta.public_key, &identity, &eff_agent_id)
+                .probe_lan_origin(cand, &target_id, &meta.public_key, &resolved_id)
                 .await
             {
                 Ok((rpc_url, card)) => {
@@ -697,6 +702,7 @@ impl HybridA2AClient {
                         CachedRoute {
                             endpoint: endpoint.clone(),
                             cached_at: Instant::now(),
+                            identity_epoch: resolved_id.identity_epoch(),
                         },
                     );
                     return Ok((endpoint, Some(card), Some(true)));
@@ -719,22 +725,31 @@ impl HybridA2AClient {
             let mut online_flag = meta.online;
             if resolved_card.is_none() || force_refresh {
                 let card_url = format!("{hub_base_trimmed}/relay/{target_id}/.well-known/agent-card.json");
-                let jwt = sign_request_eddsa_jwt(&identity, Some(&eff_agent_id), &target_id, b"")
+                let jwt = resolved_id
+                    .sign_request_jwt(&target_id, b"")
                     .map_err(|e| A2aTransportError::new(format!("JWT signing failed: {e}")))?;
                 if let Ok(resp) = self
-                    .hub_client
-                    .get(&card_url)
-                    .header(AUTHORIZATION, format!("Bearer {jwt}"))
-                    .timeout(Duration::from_secs(10))
-                    .send()
+                    .transport
+                    .exchange(TransportRequest {
+                        profile: TransportProfile::Hub,
+                        method: TransportMethod::Get,
+                        url: card_url,
+                        headers: vec![("authorization".to_string(), format!("Bearer {jwt}"))],
+                        body: Vec::new(),
+                        timeout: Duration::from_secs(10),
+                        stream_sse: false,
+                    })
                     .await
                 {
-                    if resp.status().is_success() {
-                        if let Ok(card) = resp.json::<Value>().await {
-                            resolved_card = Some(card);
-                            online_flag = Some(true);
+                    let st = resp.status;
+                    if resp.is_success() {
+                        if let Ok(bytes) = resp.into_bytes().await {
+                            if let Ok(card) = serde_json::from_slice::<Value>(&bytes) {
+                                resolved_card = Some(card);
+                                online_flag = Some(true);
+                            }
                         }
-                    } else if meta.online.is_none() && resp.status() == reqwest::StatusCode::BAD_GATEWAY {
+                    } else if meta.online.is_none() && st == 502 {
                         online_flag = Some(false);
                     }
                 }
@@ -746,6 +761,7 @@ impl HybridA2AClient {
                     CachedRoute {
                         endpoint: endpoint.clone(),
                         cached_at: Instant::now(),
+                        identity_epoch: resolved_id.identity_epoch(),
                     },
                 );
             }
@@ -771,11 +787,14 @@ impl HybridA2AClient {
         force_refresh: bool,
     ) -> Result<(VerifiedEndpoint, Option<Value>, Option<bool>), A2aTransportError> {
         let origin = origin_from_url(raw_url).map_err(A2aTransportError::new)?;
+        let auth_snap = self.authority.snapshot();
         let cache_key = format!("external::{origin}");
         if !force_refresh {
             let guard = self.route_cache.read().await;
             if let Some(cached) = guard.get(&cache_key) {
-                if cached.cached_at.elapsed() < Duration::from_secs(A2A_ROUTE_CACHE_TTL_SECS) {
+                if cached.identity_epoch == auth_snap.identity_epoch
+                    && cached.cached_at.elapsed() < Duration::from_secs(A2A_ROUTE_CACHE_TTL_SECS)
+                {
                     if let VerifiedEndpoint::DirectExternal { card, .. } = &cached.endpoint {
                         return Ok((cached.endpoint.clone(), card.clone(), Some(true)));
                     }
@@ -789,13 +808,31 @@ impl HybridA2AClient {
         ];
         let mut last_err = None;
         for card_url in &card_candidates {
-            let mut req = self.external_client.get(card_url).timeout(Duration::from_secs(10));
+            let mut headers = Vec::new();
             if let Some(tok) = resolved_auth_token.map(str::trim).filter(|s| !s.is_empty()) {
-                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+                headers.push(("authorization".to_string(), format!("Bearer {tok}")));
             }
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let card = resp.json::<Value>().await.map_err(|e| {
+            match self
+                .transport
+                .exchange(TransportRequest {
+                    profile: TransportProfile::External,
+                    method: TransportMethod::Get,
+                    url: card_url.clone(),
+                    headers,
+                    body: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    stream_sse: false,
+                })
+                .await
+            {
+                Ok(resp) if resp.is_success() => {
+                    let bytes = resp.into_bytes().await.map_err(|e| {
+                        A2aTransportError::new(format!(
+                            "Failed reading Agent Card from `{}`: {e}",
+                            peer.name
+                        ))
+                    })?;
+                    let card: Value = serde_json::from_slice(&bytes).map_err(|e| {
                         A2aTransportError::new(format!(
                             "Invalid Agent Card JSON from `{}`: {e}",
                             peer.name
@@ -811,20 +848,22 @@ impl HybridA2AClient {
                         CachedRoute {
                             endpoint: endpoint.clone(),
                             cached_at: Instant::now(),
+                            identity_epoch: auth_snap.identity_epoch,
                         },
                     );
                     return Ok((endpoint, Some(card), Some(true)));
                 }
-                Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                Ok(resp) if resp.status == 404 => {
                     last_err = Some(format!("{card_url} returned 404"));
                 }
                 Ok(resp) => {
-                    let status = resp.status();
-                    let text = resp.text().await.unwrap_or_default();
+                    let status = resp.status;
+                    let bytes = resp.into_bytes().await.unwrap_or_default();
+                    let text = String::from_utf8_lossy(&bytes).to_string();
                     return Err(A2aTransportError {
                         message: format!("External A2A peer `{}` card fetch HTTP {status}: {text}", peer.name),
                         code: None,
-                        http_status: Some(status.as_u16()),
+                        http_status: Some(status),
                         from_verified_peer: true,
                     });
                 }
@@ -914,7 +953,7 @@ impl HybridA2AClient {
             VerifiedEndpoint::VerifiedLan { rpc_url, .. } => {
                 match self
                     .post_signed_json_rpc(
-                        &self.lan_rpc_client,
+                        TransportProfile::LanRpc,
                         rpc_url,
                         peer.agent_id.as_deref(),
                         resolved_auth_token,
@@ -945,7 +984,7 @@ impl HybridA2AClient {
                                     self.enforce_relay_size_cap(&body_bytes)?;
                                     let res = self
                                         .post_signed_json_rpc(
-                                            &self.hub_client,
+                                            TransportProfile::Hub,
                                             &relay_url,
                                             Some(target_id),
                                             resolved_auth_token,
@@ -966,7 +1005,7 @@ impl HybridA2AClient {
                 self.enforce_relay_size_cap(&body_bytes)?;
                 let res = self
                     .post_signed_json_rpc(
-                        &self.hub_client,
+                        TransportProfile::Hub,
                         relay_url,
                         peer.agent_id.as_deref(),
                         resolved_auth_token,
@@ -980,7 +1019,7 @@ impl HybridA2AClient {
             VerifiedEndpoint::DirectExternal { rpc_url, .. } => {
                 let res = self
                     .post_signed_json_rpc(
-                        &self.external_client,
+                        TransportProfile::External,
                         rpc_url,
                         None,
                         resolved_auth_token,
@@ -1018,36 +1057,35 @@ impl HybridA2AClient {
         resolved_auth_token: Option<&str>,
         body_bytes: &[u8],
         accept_sse: bool,
-    ) -> Result<HeaderMap, A2aTransportError> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(
-            ACCEPT,
-            HeaderValue::from_static(if accept_sse {
-                "text/event-stream, application/json"
-            } else {
-                "application/json"
-            }),
-        );
+    ) -> Result<Vec<(String, String)>, A2aTransportError> {
+        let mut headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            (
+                "accept".to_string(),
+                if accept_sse {
+                    "text/event-stream, application/json"
+                } else {
+                    "application/json"
+                }
+                .to_string(),
+            ),
+        ];
         if let Some(target_id) = target_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let (identity, eff_agent_id) = self.load_caller_identity().await?;
-            let jwt =
-                sign_request_eddsa_jwt(&identity, Some(&eff_agent_id), target_id, body_bytes)
-                    .map_err(|e| A2aTransportError::new(format!("EdDSA JWT signing failed: {e}")))?;
-            let hv = HeaderValue::from_str(&format!("Bearer {jwt}"))
-                .map_err(|e| A2aTransportError::new(format!("Invalid auth header: {e}")))?;
-            headers.insert(AUTHORIZATION, hv);
+            let jwt = self
+                .authority
+                .sign_request_jwt(None, target_id, body_bytes)
+                .await
+                .map_err(|e| A2aTransportError::new(format!("EdDSA JWT signing failed: {e}")))?;
+            headers.push(("authorization".to_string(), format!("Bearer {jwt}")));
         } else if let Some(tok) = resolved_auth_token.map(str::trim).filter(|s| !s.is_empty()) {
-            let hv = HeaderValue::from_str(&format!("Bearer {tok}"))
-                .map_err(|e| A2aTransportError::new(format!("Invalid auth_token header: {e}")))?;
-            headers.insert(AUTHORIZATION, hv);
+            headers.push(("authorization".to_string(), format!("Bearer {tok}")));
         }
         Ok(headers)
     }
 
     async fn post_signed_json_rpc(
         &self,
-        client: &reqwest::Client,
+        profile: TransportProfile,
         url: &str,
         target_agent_id: Option<&str>,
         resolved_auth_token: Option<&str>,
@@ -1058,28 +1096,34 @@ impl HybridA2AClient {
         let headers = self
             .build_rpc_headers(target_agent_id, resolved_auth_token, body_bytes, false)
             .await?;
-        let resp = client
-            .post(url)
-            .headers(headers)
-            .body(body_bytes.to_vec())
-            .timeout(timeout)
-            .send()
+        let resp = self
+            .transport
+            .exchange(TransportRequest {
+                profile,
+                method: TransportMethod::Post,
+                url: url.to_string(),
+                headers,
+                body: body_bytes.to_vec(),
+                timeout,
+                stream_sse: false,
+            })
             .await
             .map_err(|e| A2aTransportError {
                 message: format!("A2A request to {url} failed: {e}"),
                 code: None,
                 http_status: None,
-                // If TCP connect failed (`e.is_connect()`), no request left to the peer, so
-                // route cache eviction + Hub fallback is safe. Otherwise mark `from_verified_peer`
-                // to prevent duplicate sends to Hub.
-                from_verified_peer: mark_verified && !e.is_connect(),
+                // If TCP connect failed (`TransportFaultKind::Connect`), no request left to the
+                // peer, so route cache eviction + Hub fallback is safe. Otherwise mark
+                // `from_verified_peer` to prevent duplicate sends to Hub.
+                from_verified_peer: mark_verified && e.kind != TransportFaultKind::Connect,
             })?;
 
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| A2aTransportError {
+        let status = resp.status;
+        let success = resp.is_success();
+        let bytes = resp.into_bytes().await.map_err(|e| A2aTransportError {
             message: format!("A2A response read error from {url}: {e}"),
             code: None,
-            http_status: Some(status.as_u16()),
+            http_status: Some(status),
             from_verified_peer: mark_verified,
         })?;
 
@@ -1092,7 +1136,7 @@ impl HybridA2AClient {
                     mark_verified,
                 ));
             }
-            if status.is_success() {
+            if success {
                 if let Some(res) = val.get("result") {
                     return Ok(res.clone());
                 }
@@ -1100,13 +1144,13 @@ impl HybridA2AClient {
             }
         }
 
-        if !status.is_success() {
+        if !success {
             let text = String::from_utf8_lossy(&bytes);
             let snippet: String = text.chars().take(400).collect();
             return Err(A2aTransportError {
                 message: format!("A2A peer HTTP {status}: {snippet}"),
                 code: None,
-                http_status: Some(status.as_u16()),
+                http_status: Some(status),
                 from_verified_peer: mark_verified,
             });
         }
@@ -1114,7 +1158,7 @@ impl HybridA2AClient {
         Err(A2aTransportError {
             message: "A2A peer returned empty or non-JSON response".to_string(),
             code: None,
-            http_status: Some(status.as_u16()),
+            http_status: Some(status),
             from_verified_peer: mark_verified,
         })
     }
@@ -1140,16 +1184,16 @@ impl HybridA2AClient {
         let body_bytes = serde_json::to_vec(&rpc_body)
             .map_err(|e| A2aTransportError::new(format!("JSON-RPC encode failed: {e}")))?;
 
-        let (client, target_url, transport_label, is_hub) = match &endpoint {
+        let (profile, target_url, transport_label, is_hub) = match &endpoint {
             VerifiedEndpoint::VerifiedLan { rpc_url, .. } => {
-                (&self.lan_rpc_client, rpc_url.clone(), "lan", false)
+                (TransportProfile::LanRpc, rpc_url.clone(), "lan", false)
             }
             VerifiedEndpoint::HubRelay { relay_url, .. } => {
                 self.enforce_relay_size_cap(&body_bytes)?;
-                (&self.hub_client, relay_url.clone(), "hub", true)
+                (TransportProfile::Hub, relay_url.clone(), "hub", true)
             }
             VerifiedEndpoint::DirectExternal { rpc_url, .. } => {
-                (&self.external_client, rpc_url.clone(), "direct", false)
+                (TransportProfile::External, rpc_url.clone(), "direct", false)
             }
         };
 
@@ -1157,17 +1201,22 @@ impl HybridA2AClient {
             .build_rpc_headers(peer.agent_id.as_deref(), resolved_auth_token, &body_bytes, true)
             .await?;
 
-        let resp_res = client
-            .post(&target_url)
-            .headers(headers)
-            .body(body_bytes.clone())
-            .timeout(wait_timeout)
-            .send()
+        let resp_res = self
+            .transport
+            .exchange(TransportRequest {
+                profile,
+                method: TransportMethod::Post,
+                url: target_url,
+                headers,
+                body: body_bytes.clone(),
+                timeout: wait_timeout,
+                stream_sse: true,
+            })
             .await;
 
         let resp = match resp_res {
             Ok(r) => r,
-            Err(e) if !is_hub && e.is_connect() && peer.agent_id.is_some() => {
+            Err(e) if !is_hub && e.kind == TransportFaultKind::Connect && peer.agent_id.is_some() => {
                 // Unreachable cached LAN socket: evict cache and try Hub fallback.
                 let Some(target_id) = peer.agent_id.as_deref() else {
                     return Err(A2aTransportError {
@@ -1190,18 +1239,22 @@ impl HybridA2AClient {
                     .build_rpc_headers(Some(target_id), resolved_auth_token, &body_bytes, true)
                     .await?;
                 let hub_resp = self
-                    .hub_client
-                    .post(&relay_url)
-                    .headers(hub_headers)
-                    .body(body_bytes)
-                    .timeout(wait_timeout)
-                    .send()
+                    .transport
+                    .exchange(TransportRequest {
+                        profile: TransportProfile::Hub,
+                        method: TransportMethod::Post,
+                        url: relay_url,
+                        headers: hub_headers,
+                        body: body_bytes,
+                        timeout: wait_timeout,
+                        stream_sse: true,
+                    })
                     .await
                     .map_err(|he| A2aTransportError {
                         message: format!("A2A Hub streaming request failed: {he}"),
                         code: None,
                         http_status: None,
-                        from_verified_peer: !he.is_connect(),
+                        from_verified_peer: he.kind != TransportFaultKind::Connect,
                     })?;
                 return self
                     .consume_streaming_response(hub_resp, "hub", wait_timeout, cancel)
@@ -1212,7 +1265,7 @@ impl HybridA2AClient {
                     message: format!("A2A streaming request failed: {e}"),
                     code: None,
                     http_status: None,
-                    from_verified_peer: !e.is_connect(),
+                    from_verified_peer: e.kind != TransportFaultKind::Connect,
                 });
             }
         };
@@ -1223,31 +1276,33 @@ impl HybridA2AClient {
 
     async fn consume_streaming_response(
         &self,
-        resp: reqwest::Response,
+        resp: TransportResponse,
         transport: &'static str,
         wait_timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<(Option<Value>, &'static str), A2aTransportError> {
-        let status = resp.status();
+        let status = resp.status;
+        let success = resp.is_success();
         let content_type = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
+            .header("content-type")
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        if !status.is_success() || !content_type.contains("text/event-stream") {
-            let bytes = resp.bytes().await.map_err(|e| A2aTransportError {
+        if !success
+            || !content_type.contains("text/event-stream")
+            || !matches!(resp.body, TransportBody::Streaming(_))
+        {
+            let bytes = resp.into_bytes().await.map_err(|e| A2aTransportError {
                 message: format!("A2A streaming body error: {e}"),
                 code: None,
-                http_status: Some(status.as_u16()),
+                http_status: Some(status),
                 from_verified_peer: true,
             })?;
             if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
                 if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
                     return Err(extract_json_rpc_or_http_error(err_val, Some(status), true));
                 }
-                if status.is_success() {
+                if success {
                     let res = val.get("result").cloned().unwrap_or(val);
                     return Ok((Some(res), transport));
                 }
@@ -1256,13 +1311,16 @@ impl HybridA2AClient {
             return Err(A2aTransportError {
                 message: format!("A2A streaming HTTP {status}: {snippet}"),
                 code: None,
-                http_status: Some(status.as_u16()),
+                http_status: Some(status),
                 from_verified_peer: true,
             });
         }
 
+        let TransportBody::Streaming(mut stream) = resp.body else {
+            unreachable!()
+        };
+
         let deadline = tokio::time::Instant::now() + wait_timeout;
-        let mut stream = resp.bytes_stream();
         let mut buf = String::new();
         let mut last_task_id: Option<String> = None;
         let mut last_context_id: Option<String> = None;
@@ -1292,7 +1350,7 @@ impl HybridA2AClient {
             let bytes = item.map_err(|e| A2aTransportError {
                 message: format!("A2A SSE stream read error: {e}"),
                 code: None,
-                http_status: Some(status.as_u16()),
+                http_status: Some(status),
                 from_verified_peer: true,
             })?;
             buf.push_str(&String::from_utf8_lossy(&bytes).replace("\r\n", "\n"));
@@ -1640,7 +1698,7 @@ struct ManagedA2aPeer {
 impl A2aPeerPool {
     pub fn new(marklet_home: PathBuf) -> Self {
         Self {
-            client: Arc::new(HybridA2AClient::new(marklet_home)),
+            client: HybridA2AClient::from_home(marklet_home),
             peers: RwLock::new(HashMap::new()),
         }
     }
@@ -1836,40 +1894,20 @@ impl A2aPeerPool {
     }
 
     pub async fn statuses(&self) -> Vec<A2aPeerStatus> {
+        let pki = self.client.authority().snapshot().pki;
         let guard = self.peers.read().await;
         let mut out: Vec<A2aPeerStatus> = guard
             .values()
-            .map(|p| A2aPeerStatus {
-                name: p.config.name.clone(),
-                agent_id: p.config.agent_id.clone(),
-                url: p.config.url.clone(),
-                hub_url: p.config.hub_url.clone(),
-                state: p.state,
-                transport: p.transport.clone(),
-                error: p.error.clone(),
-                tool_count: p.tools.len(),
-                skills: p.skills.clone(),
-                last_updated_ms: p.last_updated_ms,
-            })
+            .map(|p| project_peer_status(p, &pki))
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 
     pub async fn status(&self, peer_name: &str) -> Option<A2aPeerStatus> {
+        let pki = self.client.authority().snapshot().pki;
         let guard = self.peers.read().await;
-        guard.get(peer_name).map(|p| A2aPeerStatus {
-            name: p.config.name.clone(),
-            agent_id: p.config.agent_id.clone(),
-            url: p.config.url.clone(),
-            hub_url: p.config.hub_url.clone(),
-            state: p.state,
-            transport: p.transport.clone(),
-            error: p.error.clone(),
-            tool_count: p.tools.len(),
-            skills: p.skills.clone(),
-            last_updated_ms: p.last_updated_ms,
-        })
+        guard.get(peer_name).map(|p| project_peer_status(p, &pki))
     }
 
     pub async fn all_tools(&self) -> Vec<(String, A2aDiscoveredTool)> {
@@ -2280,7 +2318,7 @@ pub fn is_terminal_a2a_state(state: &str) -> bool {
 
 fn extract_json_rpc_or_http_error(
     err_val: &Value,
-    status: Option<reqwest::StatusCode>,
+    status: Option<u16>,
     from_verified_peer: bool,
 ) -> A2aTransportError {
     let code = err_val.get("code").and_then(|v| v.as_i64());
@@ -2292,7 +2330,7 @@ fn extract_json_rpc_or_http_error(
         err_val.to_string()
     };
     let status_prefix = status
-        .filter(|s| !s.is_success())
+        .filter(|s| !(200..300).contains(s))
         .map(|s| format!("HTTP {s} "))
         .unwrap_or_default();
     let formatted = match code {
@@ -2302,8 +2340,45 @@ fn extract_json_rpc_or_http_error(
     A2aTransportError {
         message: formatted,
         code,
-        http_status: status.map(|s| s.as_u16()),
+        http_status: status,
         from_verified_peer,
+    }
+}
+
+fn project_peer_status(
+    p: &ManagedA2aPeer,
+    pki: &crate::config::identity::PkiDirectorySnapshot,
+) -> A2aPeerStatus {
+    let revoked_id = p.config.agent_id.as_deref().filter(|aid| {
+        pki.agents
+            .get(*aid)
+            .is_some_and(|e| e.status == PkiKeyStatus::Revoked)
+    });
+    if let Some(aid) = revoked_id {
+        return A2aPeerStatus {
+            name: p.config.name.clone(),
+            agent_id: p.config.agent_id.clone(),
+            url: p.config.url.clone(),
+            hub_url: p.config.hub_url.clone(),
+            state: A2aPeerState::Error,
+            transport: None,
+            error: Some(format!("peer_revoked: agent `{aid}` is revoked")),
+            tool_count: p.tools.len(),
+            skills: p.skills.clone(),
+            last_updated_ms: p.last_updated_ms,
+        };
+    }
+    A2aPeerStatus {
+        name: p.config.name.clone(),
+        agent_id: p.config.agent_id.clone(),
+        url: p.config.url.clone(),
+        hub_url: p.config.hub_url.clone(),
+        state: p.state,
+        transport: p.transport.clone(),
+        error: p.error.clone(),
+        tool_count: p.tools.len(),
+        skills: p.skills.clone(),
+        last_updated_ms: p.last_updated_ms,
     }
 }
 

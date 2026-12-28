@@ -410,7 +410,7 @@ pub async fn dispatch_published_run(
 }
 
 /// Dispatches a Published Workflow run with an optional deterministic `trace_id`.
-pub async fn dispatch_published_run_with_trace_id(
+pub(super) async fn dispatch_published_run_with_trace_id(
     state: &Arc<DaemonState>,
     target: &PublishedWorkflowView,
     input: Value,

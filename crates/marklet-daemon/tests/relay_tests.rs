@@ -1132,7 +1132,7 @@ async fn wait_for_agent_online(
     expected: bool,
 ) -> Value {
     for _ in 0..80 {
-        let jwt = sign_request_eddsa_jwt(caller, None, "hub", b"").unwrap();
+        let jwt = sign_request_eddsa_jwt(caller, "hub", b"").unwrap();
         if let Ok(resp) = client
             .get(format!("{hub_url}/agents/{target_id}"))
             .bearer_auth(&jwt)
@@ -1449,7 +1449,7 @@ async fn hub_two_stage_offline_jwt_replay_2h_persistence_and_task_snapshots() {
             "params": { "id": "tsk_2h_1" }
         }))
         .unwrap();
-        let jwt_get = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &get_body).unwrap();
+        let jwt_get = sign_request_eddsa_jwt(&alice_id, "agent-bob", &get_body).unwrap();
         let val: Value = client
             .post(format!("{hub_url2}/relay/agent-bob"))
             .bearer_auth(&jwt_get)
@@ -1482,7 +1482,7 @@ async fn hub_two_stage_offline_jwt_replay_2h_persistence_and_task_snapshots() {
         .is_a2a_jti_processed("agent-alice", "jti-offline-2h-1")
         .await
         .unwrap());
-    let pki_bob = bob_state.get_pki_directory().await;
+    let pki_bob = bob_state.identity.pki_directory().await;
     let dup_check = verify_offline_eddsa_jwt_with_store(
         &jwt_2h_1,
         &pki_bob,
@@ -1507,7 +1507,7 @@ async fn hub_two_stage_offline_jwt_replay_2h_persistence_and_task_snapshots() {
             "params": { "id": "tsk_too_old_25h" }
         }))
         .unwrap();
-        let jwt_get_old = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &get_old).unwrap();
+        let jwt_get_old = sign_request_eddsa_jwt(&alice_id, "agent-bob", &get_old).unwrap();
         let val: Value = client
             .post(format!("{hub_url2}/relay/agent-bob"))
             .bearer_auth(&jwt_get_old)
@@ -1551,7 +1551,7 @@ async fn hub_two_stage_offline_jwt_replay_2h_persistence_and_task_snapshots() {
         }
     }))
     .unwrap();
-    let live_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &live_body).unwrap();
+    let live_jwt = sign_request_eddsa_jwt(&alice_id, "agent-bob", &live_body).unwrap();
     let live_resp: Value = client
         .post(format!("{hub_url2}/relay/agent-bob"))
         .bearer_auth(&live_jwt)
@@ -1577,7 +1577,7 @@ async fn hub_two_stage_offline_jwt_replay_2h_persistence_and_task_snapshots() {
             "params": { "id": tid }
         }))
         .unwrap();
-        let alice_get_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &get_after).unwrap();
+        let alice_get_jwt = sign_request_eddsa_jwt(&alice_id, "agent-bob", &get_after).unwrap();
         let alice_snap: Value = client
             .post(format!("{hub_url2}/relay/agent-bob"))
             .bearer_auth(&alice_get_jwt)
@@ -1591,7 +1591,7 @@ async fn hub_two_stage_offline_jwt_replay_2h_persistence_and_task_snapshots() {
         assert_eq!(alice_snap["result"]["status"]["state"], json!("completed"), "tid={tid}");
 
         // Cross-caller GetTask returns TaskNotFound (-32001)
-        let charlie_get_jwt = sign_request_eddsa_jwt(&charlie_id, None, "agent-bob", &get_after).unwrap();
+        let charlie_get_jwt = sign_request_eddsa_jwt(&charlie_id, "agent-bob", &get_after).unwrap();
         let charlie_snap: Value = client
             .post(format!("{hub_url2}/relay/agent-bob"))
             .bearer_auth(&charlie_get_jwt)
@@ -1652,7 +1652,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
 
     // 1. Offline checks: 900 KiB limit (921_601 bytes -> 413), offline /mcp -> 503 -32010, offline SendStreamingMessage -> 503 -32010
     let oversized = vec![b'x'; MAX_RELAY_BODY_BYTES + 1];
-    let oversized_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &oversized).unwrap();
+    let oversized_jwt = sign_request_eddsa_jwt(&alice_id, "agent-bob", &oversized).unwrap();
     let resp_413 = client
         .post(format!("{hub_url}/relay/agent-bob"))
         .bearer_auth(&oversized_jwt)
@@ -1669,7 +1669,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
         .contains("relay_payload_too_large"));
 
     let mcp_body = serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
-    let mcp_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &mcp_body).unwrap();
+    let mcp_jwt = sign_request_eddsa_jwt(&alice_id, "agent-bob", &mcp_body).unwrap();
     let mcp_off = client
         .post(format!("{hub_url}/relay/agent-bob/mcp"))
         .bearer_auth(&mcp_jwt)
@@ -1691,7 +1691,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
         }
     }))
     .unwrap();
-    let stream_off_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &stream_body).unwrap();
+    let stream_off_jwt = sign_request_eddsa_jwt(&alice_id, "agent-bob", &stream_body).unwrap();
     let stream_off = client
         .post(format!("{hub_url}/relay/agent-bob"))
         .bearer_auth(&stream_off_jwt)
@@ -1715,7 +1715,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
         }
     }))
     .unwrap();
-    let dave_send_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-dave", &dave_body).unwrap();
+    let dave_send_jwt = sign_request_eddsa_jwt(&alice_id, "agent-dave", &dave_body).unwrap();
     let dave_queued: Value = client
         .post(format!("{hub_url}/relay/agent-dave"))
         .bearer_auth(&dave_send_jwt)
@@ -1745,7 +1745,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
         "params": { "id": "tsk_dave_purged" }
     }))
     .unwrap();
-    let dave_get_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-dave", &dave_get_body).unwrap();
+    let dave_get_jwt = sign_request_eddsa_jwt(&alice_id, "agent-dave", &dave_get_body).unwrap();
     let dave_revoked_get = client
         .post(format!("{hub_url}/relay/agent-dave"))
         .bearer_auth(&dave_get_jwt)
@@ -1788,7 +1788,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
     assert!(!bob_info["egress_hash"].as_str().unwrap_or("").is_empty());
 
     // Salted egress_hash comparison using CF-Connecting-IP header
-    let jwt_hub_1 = sign_request_eddsa_jwt(&alice_id, None, "hub", b"").unwrap();
+    let jwt_hub_1 = sign_request_eddsa_jwt(&alice_id, "hub", b"").unwrap();
     let same_ip_info: Value = client
         .get(format!("{hub_url}/agents/agent-bob"))
         .header("CF-Connecting-IP", "127.0.0.1")
@@ -1799,7 +1799,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
         .json()
         .await
         .unwrap();
-    let jwt_hub_2 = sign_request_eddsa_jwt(&alice_id, None, "hub", b"").unwrap();
+    let jwt_hub_2 = sign_request_eddsa_jwt(&alice_id, "hub", b"").unwrap();
     let diff_ip_info: Value = client
         .get(format!("{hub_url}/agents/agent-bob"))
         .header("CF-Connecting-IP", "203.0.113.99")
@@ -1818,7 +1818,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
         format!("{hub_url}/relay/agent-bob/.well-known/agent-card.json"),
         format!("{hub_url}/relay/agent-bob/.well-known/agent.json"),
     ] {
-        let jwt_card = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", b"").unwrap();
+        let jwt_card = sign_request_eddsa_jwt(&alice_id, "agent-bob", b"").unwrap();
         let card: Value = client
             .get(&card_path)
             .bearer_auth(&jwt_card)
@@ -1844,7 +1844,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
             }
         }))
         .unwrap();
-        let jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &body).unwrap();
+        let jwt = sign_request_eddsa_jwt(&alice_id, "agent-bob", &body).unwrap();
         (body, jwt)
     };
     let (sbody1, sjwt1) = make_stream_req(101, "mux-one", 80);
@@ -1892,7 +1892,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
     // 3. Real-time revocation of connected `agent-charlie`
     for _ in 0..40 {
         if pki_directory_path(bob_state.marklet_home.as_path()).exists() {
-            let snap = bob_state.get_pki_directory().await;
+            let snap = bob_state.identity.pki_directory().await;
             if snap.get_active_public_key("agent-charlie").is_some()
                 && snap.get_active_public_key("agent-alice").is_some()
             {
@@ -1916,7 +1916,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
     // Bob receives `pki_revoked` WS push and evicts Charlie immediately
     let mut bob_evicted_charlie = false;
     for _ in 0..60 {
-        let snap = bob_state.get_pki_directory().await;
+        let snap = bob_state.identity.pki_directory().await;
         if snap.get_active_public_key("agent-charlie").is_none() {
             bob_evicted_charlie = true;
             break;
@@ -1936,7 +1936,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
         }
     }))
     .unwrap();
-    let charlie_lan_jwt = sign_request_eddsa_jwt(&charlie_id, None, "agent-bob", &charlie_lan_body).unwrap();
+    let charlie_lan_jwt = sign_request_eddsa_jwt(&charlie_id, "agent-bob", &charlie_lan_body).unwrap();
     assert_eq!(
         client
             .post(format!("{bob_lan_url}/a2a"))
@@ -1959,7 +1959,7 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
     hub_state.shutdown().await;
     hub_handle.abort();
 
-    let alice_lan_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &charlie_lan_body).unwrap();
+    let alice_lan_jwt = sign_request_eddsa_jwt(&alice_id, "agent-bob", &charlie_lan_body).unwrap();
     let alice_lan_resp = client
         .post(format!("{bob_lan_url}/a2a"))
         .bearer_auth(&alice_lan_jwt)

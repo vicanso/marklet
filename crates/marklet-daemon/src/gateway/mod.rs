@@ -14,6 +14,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use marklet_core::config::actors::Actor;
 use marklet_core::config::gateway::GatewayConfigFile;
+use marklet_core::config::identity::VerifiedExternalActor;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
 use tower_http::cors::CorsLayer;
@@ -65,13 +66,14 @@ pub(crate) fn router_for_relay_actor(
     actor: Actor,
     config: GatewayConfigFile,
 ) -> Router {
-    let ctx = auth::GatewayAuthContext { actor, config };
+    let verified = VerifiedExternalActor::from_relay_preverified(actor);
     gateway_routes()
         .route_layer(axum::middleware::from_fn(
             move |mut req: Request<Body>, next: Next| {
-                let ctx = ctx.clone();
+                let verified = verified.clone();
+                let config = config.clone();
                 async move {
-                    if ctx.actor.is_local() || ctx.actor.id.eq_ignore_ascii_case("local") {
+                    let Ok(actor) = verified else {
                         return (
                             StatusCode::UNAUTHORIZED,
                             crate::Json(serde_json::json!({
@@ -79,8 +81,9 @@ pub(crate) fn router_for_relay_actor(
                             })),
                         )
                             .into_response();
-                    }
-                    req.extensions_mut().insert(ctx);
+                    };
+                    req.extensions_mut()
+                        .insert(auth::GatewayAuthContext { actor, config });
                     next.run(req).await
                 }
             },
@@ -94,7 +97,7 @@ pub async fn start_gateway_server(
     host: &str,
     port: u16,
 ) -> Result<(SocketAddr, JoinHandle<()>), String> {
-    let _ = state.effective_identity().await?;
+    let _ = state.identity.resolve_identity(None).await?;
     let bind_addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await

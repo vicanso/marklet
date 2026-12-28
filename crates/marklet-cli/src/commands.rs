@@ -57,7 +57,7 @@ pub(super) async fn cmd_serve(
     })
     .await?;
 
-    state.set_cli_agent_id_override(agent_id.clone()).await?;
+    state.identity.set_cli_agent_id_override(agent_id.clone())?;
 
     if let Some(ws_path) = workspace {
         let _ = state
@@ -116,7 +116,12 @@ pub(super) async fn cmd_serve(
                 .map_err(|e| format!("failed to resolve relay token: {e}"))?,
             None => String::new(),
         };
-        let eff_agent_id = state.effective_agent_id(&gw_cfg).await?;
+        let eff_agent_id = state
+            .identity
+            .resolve_identity(Some(&gw_cfg))
+            .await?
+            .agent_id()
+            .to_string();
         let stop_tok = tokio_util::sync::CancellationToken::new();
         {
             let mut guard = state.relay_stop.write().await;
@@ -1007,22 +1012,27 @@ pub(super) fn cmd_identity_init(
     print_identity_output(&identity, identity.agent_id(), &marklet_home, json_out)
 }
 
-pub(super) fn cmd_identity_show(json_out: bool) -> Result<(), String> {
+pub(super) async fn cmd_identity_show(json_out: bool) -> Result<(), String> {
     let marklet_home = default_marklet_home();
-    let identity = marklet_core::config::identity::load_identity(&marklet_home)?.ok_or_else(|| {
-        format!(
-            "node identity not initialized in `{}`; run `marklet identity init`",
-            marklet_core::config::identity::identity_dir(&marklet_home).display()
-        )
-    })?;
     let resolver = SecretResolver::new(marklet_home.clone(), None);
     let redactor = SecretRedactor::new();
     let (gw_cfg, _) =
         marklet_core::config::gateway::load_gateway_runtime(&marklet_home, &resolver, &redactor);
-    let effective_agent_id =
-        marklet_core::config::identity::validate_agent_id(gw_cfg.effective_agent_id(&identity))
-            .unwrap_or_else(|_| identity.agent_id().to_string());
-    print_identity_output(&identity, &effective_agent_id, &marklet_home, json_out)
+    let resolved = marklet_core::config::identity::IdentityAuthority::open(marklet_home.clone())
+        .resolve_existing_identity(Some(&gw_cfg))
+        .await?
+        .ok_or_else(|| {
+            format!(
+                "node identity not initialized in `{}`; run `marklet identity init`",
+                marklet_core::config::identity::identity_dir(&marklet_home).display()
+            )
+        })?;
+    print_identity_output(
+        resolved.node_identity(),
+        resolved.agent_id(),
+        &marklet_home,
+        json_out,
+    )
 }
 
 fn resolve_cli_hub_url(
@@ -1189,9 +1199,12 @@ pub(super) async fn cmd_hub_agents(
 
     let bearer = if let Ok(adm) = resolve_cli_hub_admin_token(&marklet_home, &gw_cfg, admin_token) {
         adm
-    } else if let Some(identity) = marklet_core::config::identity::load_identity(&marklet_home)? {
-        let eff_id = gw_cfg.effective_agent_id(&identity);
-        marklet_core::config::identity::sign_request_eddsa_jwt(&identity, Some(eff_id), "hub", b"")?
+    } else if let Some(resolved) =
+        marklet_core::config::identity::IdentityAuthority::open(marklet_home.clone())
+            .resolve_existing_identity(Some(&gw_cfg))
+            .await?
+    {
+        resolved.sign_request_jwt("hub", b"")?
     } else {
         return Err(
             "cannot authenticate to Hub GET /agents: pass --admin-token or initialize node identity (`marklet identity init`)"

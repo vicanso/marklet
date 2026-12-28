@@ -522,7 +522,7 @@ async fn main() {
                 force,
                 json,
             } => cmd_identity_init(agent_id, force, json),
-            IdentityCommands::Show { json } => cmd_identity_show(json),
+            IdentityCommands::Show { json } => cmd_identity_show(json).await,
         },
         Commands::Evolve {
             workflow,
