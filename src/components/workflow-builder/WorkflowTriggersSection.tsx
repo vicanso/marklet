@@ -2,7 +2,7 @@ import { Clipboard, computed, linkedSignal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { formatScheduleBadgeLabel } from "../../lib/workflowI18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
-import { getActiveWorkspaceId, getDaemonUrl, previewSchedule } from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { TriggerConfig } from "../../store/types";
 import {
   alpha,
@@ -37,6 +37,7 @@ export interface WorkflowTriggersSectionProps {
 const FILE_WATCH_EVENTS = ["create", "modify", "delete"] as const;
 
 export function WorkflowTriggersSection(props: WorkflowTriggersSectionProps) {
+  const store = useWorkbenchStore();
   const wfNameKey = computed(() => props.doc.name);
   const copiedTriggerIdx = linkedSignal<number | null>(() => {
     void wfNameKey();
@@ -103,12 +104,12 @@ export function WorkflowTriggersSection(props: WorkflowTriggersSectionProps) {
   };
 
   const webhookUrlFor = (trigger: TriggerConfig) => {
-    const rawBase = getDaemonUrl();
+    const rawBase = store.daemonUrl();
     const base =
       !rawBase || rawBase === "in-process"
         ? "http://127.0.0.1:41990"
         : rawBase.replace(/\/+$/, "");
-    const ws = encodeURIComponent(getActiveWorkspaceId() || "starter");
+    const ws = encodeURIComponent(store.workspaces.activeWorkspaceId() || "starter");
     const wf = encodeURIComponent(props.doc.name.trim() || "workflow");
     const tid = encodeURIComponent((trigger.id ?? "").trim() || "default");
     return `${base}/hooks/${ws}/${wf}/${tid}`;
@@ -185,7 +186,7 @@ export function WorkflowTriggersSection(props: WorkflowTriggersSectionProps) {
           <ScheduleEditor
             value={props.doc.schedule!}
             showInputOverride
-            previewFetcher={previewSchedule}
+            previewFetcher={(s, c) => store.catalog.previewSchedule(s, c)}
             expressionTestID="wf-schedule-expr-input"
             onChange={(nextSchedule) =>
               props.onUpdateDoc((prev) => ({

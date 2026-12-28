@@ -3,21 +3,7 @@ import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { revealLocalPath } from "../../lib/desktopFiles";
 import { L, localizeSecretSource } from "../../lib/i18n";
 import { TOKEN_WINDOW_PRESETS } from "../../components/workflow-builder/helpers";
-import {
-  getActiveWorkspaceId,
-  getModels,
-  getSecrets,
-  getWorkspaceConfig,
-  getWorkspaces,
-  pickAndAddWorkspace,
-  registerWorkspacePath,
-  removeSecret,
-  removeWorkspace,
-  renameWorkspace,
-  saveWorkspaceConfig,
-  selectWorkspace,
-  setNewWorkspaceModalOpen,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { WeekStart, WorkflowTokenBudget, WorkspaceRecord } from "../../store/types";
 import {
   Badge,
@@ -65,9 +51,10 @@ const COMMON_TIMEZONES = [
 ];
 
 export function WorkspacesSettingsTab() {
+  const store = useWorkbenchStore();
   const manualPath = signal("");
   const wsCfgKey = computed(() => {
-    const cfg = getWorkspaceConfig();
+    const cfg = store.catalog.workspaceConfig();
     if (!cfg) return "";
     return JSON.stringify({
       tz: cfg.configured_timezone ?? cfg.timezone ?? "UTC",
@@ -78,32 +65,32 @@ export function WorkspacesSettingsTab() {
   const tzDraft = linkedSignal(() => {
     void wsCfgKey();
     return untracked(() => {
-      const cfg = getWorkspaceConfig();
+      const cfg = store.catalog.workspaceConfig();
       return cfg?.configured_timezone ?? cfg?.timezone ?? "UTC";
     });
   });
   const weekStartDraft = linkedSignal<WeekStart>(() => {
     void wsCfgKey();
-    return untracked(() => (getWorkspaceConfig()?.week_start === "sunday" ? "sunday" : "monday"));
+    return untracked(() => (store.catalog.workspaceConfig()?.week_start === "sunday" ? "sunday" : "monday"));
   });
   const budgetEnabled = linkedSignal(() => {
     void wsCfgKey();
     return untracked(() => {
-      const defBudget = getWorkspaceConfig()?.default_token_budget;
+      const defBudget = store.catalog.workspaceConfig()?.default_token_budget;
       return defBudget ? defBudget.enabled !== false : true;
     });
   });
   const budgetWindow = linkedSignal(() => {
     void wsCfgKey();
     return untracked(() => {
-      const defBudget = getWorkspaceConfig()?.default_token_budget;
+      const defBudget = store.catalog.workspaceConfig()?.default_token_budget;
       return defBudget ? (defBudget.window || "1h").trim() || "1h" : "1h";
     });
   });
   const budgetMaxTokens = linkedSignal<number | null>(() => {
     void wsCfgKey();
     return untracked(() => {
-      const defBudget = getWorkspaceConfig()?.default_token_budget;
+      const defBudget = store.catalog.workspaceConfig()?.default_token_budget;
       if (!defBudget) return 2000000;
       return typeof defBudget.max_tokens === "number" && defBudget.max_tokens > 0
         ? defBudget.max_tokens
@@ -113,7 +100,7 @@ export function WorkspacesSettingsTab() {
   const budgetMaxRunTokens = linkedSignal<number | null>(() => {
     void wsCfgKey();
     return untracked(() => {
-      const defBudget = getWorkspaceConfig()?.default_token_budget;
+      const defBudget = store.catalog.workspaceConfig()?.default_token_budget;
       if (!defBudget) return 300000;
       return typeof defBudget.max_run_tokens === "number" && defBudget.max_run_tokens > 0
         ? defBudget.max_run_tokens
@@ -155,8 +142,8 @@ export function WorkspacesSettingsTab() {
     }
     savingTimeConfig.set(true);
     try {
-      const cfg = getWorkspaceConfig();
-      await saveWorkspaceConfig({
+      const cfg = store.catalog.workspaceConfig();
+      await store.catalog.saveWorkspaceConfig({
         timezone: trimmedTz,
         week_start: weekStartDraft(),
         default_token_budget: cfg?.configured_default_token_budget ?? buildDefaultTokenBudgetPayload(),
@@ -184,8 +171,8 @@ export function WorkspacesSettingsTab() {
     }
     savingBudgetConfig.set(true);
     try {
-      const cfg = getWorkspaceConfig();
-      await saveWorkspaceConfig({
+      const cfg = store.catalog.workspaceConfig();
+      await store.catalog.saveWorkspaceConfig({
         timezone: cfg?.configured_timezone ?? cfg?.timezone ?? (tzDraft().trim() || null),
         week_start: (cfg?.configured_week_start as WeekStart | undefined) ?? weekStartDraft(),
         default_token_budget: payload,
@@ -202,7 +189,7 @@ export function WorkspacesSettingsTab() {
     const p = manualPath().trim();
     if (!p) return;
     try {
-      await registerWorkspacePath(p);
+      await store.workspaces.registerPath(p);
       manualPath.set("");
     } catch (err) {
       pushToast({
@@ -223,7 +210,7 @@ export function WorkspacesSettingsTab() {
       confirmLabel: L("Remove", "移除"),
     });
     if (confirmed) {
-      await removeWorkspace(id);
+      await store.workspaces.remove(id);
     }
   };
 
@@ -255,7 +242,7 @@ export function WorkspacesSettingsTab() {
     renaming.set(true);
     renameError.set(null);
     try {
-      await renameWorkspace(target.id, trimmed);
+      await store.workspaces.rename(target.id, trimmed);
       renamingWs.set(null);
     } catch (err) {
       renameError.set(err instanceof Error ? err.message : String(err));
@@ -273,7 +260,7 @@ export function WorkspacesSettingsTab() {
           "每个工作区包含 workflows/*.md、config/tools.yaml、config/models.yaml 与运行日志 logs/。",
         )}
       >
-        <Each of={getWorkspaces()} key={(w) => w.id}>
+        <Each of={store.workspaces.items()} key={(w) => w.id}>
           {(ws, idx) => (
             <SettingsItem first={idx() === 0}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
@@ -282,7 +269,7 @@ export function WorkspacesSettingsTab() {
                     <Text style={{ fontSize: 14.5, fontWeight: "500", color: colors.text }}>
                       {ws().name}
                     </Text>
-                    <If when={ws().id === getActiveWorkspaceId()}>
+                    <If when={ws().id === store.workspaces.activeWorkspaceId()}>
                       <Badge size="sm" label={L("active", "当前使用")} variant="info" />
                     </If>
                   </View>
@@ -291,12 +278,12 @@ export function WorkspacesSettingsTab() {
                   </Text>
                 </View>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <If when={ws().id !== getActiveWorkspaceId()}>
+                  <If when={ws().id !== store.workspaces.activeWorkspaceId()}>
                     <Button
                       size="sm"
                       variant="ghost"
                       label={L("Use", "切换")}
-                      onPress={() => void selectWorkspace(ws().id)}
+                      onPress={() => void store.workspaces.select(ws().id)}
                     />
                   </If>
                   <If when={desktopAvailable}>
@@ -564,7 +551,7 @@ export function WorkspacesSettingsTab() {
               variant="primary"
               icon="plus"
               label={L("New workspace…", "新建工作区…")}
-              onPress={() => setNewWorkspaceModalOpen(true)}
+              onPress={() => store.shell.setNewWorkspaceModalOpen(true)}
             />
           </View>
         </SettingsItem>
@@ -593,7 +580,7 @@ export function WorkspacesSettingsTab() {
                 variant="secondary"
                 icon="folder"
                 label={L("Choose folder…", "选择文件夹…")}
-                onPress={() => void pickAndAddWorkspace()}
+                onPress={() => void store.workspaces.pickAndAdd()}
               />
             </View>
           </View>
@@ -654,8 +641,9 @@ export function WorkspacesSettingsTab() {
 export function SecretsSettingsTab(props: {
   onOpenSecretModal: (key: string, remark?: string, isSet?: boolean) => void;
 }) {
+  const store = useWorkbenchStore();
   const handleRemoveSecret = async (sec: { key: string; referenced_by: string[] }) => {
-    const matchingModels = getModels()
+    const matchingModels = store.catalog.models()
       .filter((m) => Boolean(m.api_key && m.api_key.includes(sec.key)))
       .map((m) => m.name);
     const refs =
@@ -679,7 +667,7 @@ export function SecretsSettingsTab(props: {
       confirmLabel: L("Remove", "移除"),
     });
     if (!confirmed) return;
-    await removeSecret(sec.key);
+    await store.catalog.removeSecret(sec.key);
   };
 
   return (
@@ -691,7 +679,7 @@ export function SecretsSettingsTab(props: {
       )}
     >
       <>
-        <Each of={getSecrets()} key={(s) => s.key}>
+        <Each of={store.catalog.secrets()} key={(s) => s.key}>
           {(sec, idx) => (
             <SettingsItem first={idx() === 0}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
@@ -742,7 +730,7 @@ export function SecretsSettingsTab(props: {
             </SettingsItem>
           )}
         </Each>
-        <SettingsItem first={getSecrets().length === 0}>
+        <SettingsItem first={store.catalog.secrets().length === 0}>
           <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
             <Button
               size="sm"

@@ -2,13 +2,12 @@ import { Clipboard, effect, Image, type PasteEvent, Picker, signal, Text, View }
 import {
   arrayBufferToDataUrl,
   extractAttachmentFilename,
-  fetchAttachmentPreview,
   fileToDataUrl,
   isDataImageUri,
-  uploadDataUrlAttachment,
 } from "../lib/attachments";
 import { L } from "../lib/i18n";
 import type { InferredInputField } from "../store/types";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import { SecretRefInput } from "./SecretRefInput";
 import {
   alpha,
@@ -189,6 +188,7 @@ function ImageInputField(props: {
   onChange: (value: string) => void;
   onSubmit?: () => void;
 }) {
+  const store = useWorkbenchStore();
   const uploading = signal(false);
   const errorMsg = signal<string | null>(null);
   const previewSrc = signal<string | null>(null);
@@ -214,7 +214,8 @@ function ImageInputField(props: {
     }
     if (lastPreviewKey === filename) return;
     lastPreviewKey = filename;
-    void fetchAttachmentPreview(filename)
+    void store.catalog
+      .fetchAttachmentPreview(filename)
       .then((dataUrl) => {
         if (lastPreviewKey === filename) {
           previewSrc.set(dataUrl);
@@ -231,7 +232,7 @@ function ImageInputField(props: {
     uploading.set(true);
     errorMsg.set(null);
     try {
-      const spooled = await uploadDataUrlAttachment(dataUrl);
+      const spooled = await store.catalog.spoolAttachment(dataUrl);
       previewSrc.set(dataUrl);
       props.onChange(spooled.path);
     } catch (err) {

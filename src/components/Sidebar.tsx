@@ -10,35 +10,7 @@ import {
 import { resolveWorkspaceName } from "../lib/statusFormat";
 import { since } from "../lib/time";
 import { WorkspaceBadge } from "./SqlExecutionCard";
-import {
-  activeSection,
-  closeRunDetail,
-  closeWorkflowEditor,
-  getActiveWorkspaceId,
-  getBootError,
-  getDaemonHealth,
-  getPendingApprovals,
-  getPendingHumanInputs,
-  getPendingRunWaitsCount,
-  getSelectedTraceId,
-  getSessions,
-  getSidebarProblemWorkflowCount,
-  getStatsOverview,
-  getWorkflows,
-  getWorkspaces,
-  isRunDetailOpen,
-  isWorkflowEditorOpen,
-  openRunDetail,
-  pickAndAddWorkspace,
-  selectSection,
-  selectWorkspace,
-  setCommandPaletteOpen,
-  setNewRunModalOpen,
-  setNewWorkspaceModalOpen,
-  setSettingsTab,
-  setSidebarOpen,
-  startWorkflowRun,
-} from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import {
   ActionSurface,
   actionShortcutLabel,
@@ -164,6 +136,7 @@ function SideHeading(props: {
 }
 
 export function Sidebar() {
+  const store = useWorkbenchStore();
   const quickRunsOpen = signal(false);
   const presetDialogOpen = signal(false);
   const editingPreset = signal<QuickRunPreset | null>(null);
@@ -172,10 +145,10 @@ export function Sidebar() {
   const sidebarScrolled = computed(() => sidebarScrollY() > 2);
 
   const primaryNavIndex = computed<number>(() => {
-    const sec = activeSection();
+    const sec = store.shell.activeSection();
     if (sec === "overview") return 0;
-    if (sec === "sessions" && !isRunDetailOpen()) return 1;
-    if (sec === "workflows" && !isWorkflowEditorOpen()) return 2;
+    if (sec === "sessions" && !store.shell.isRunDetailOpen()) return 1;
+    if (sec === "workflows" && !store.workflows.isEditorOpen()) return 2;
     if (sec === "tools") return 3;
     return -1;
   });
@@ -233,19 +206,21 @@ export function Sidebar() {
     }) as const;
 
   const activeWs = () =>
-    getWorkspaces().find((w) => w.id === getActiveWorkspaceId()) ?? getWorkspaces()[0] ?? null;
+    store.workspaces.items().find((w) => w.id === store.workspaces.activeWorkspaceId()) ??
+    store.workspaces.items()[0] ??
+    null;
 
   const pinnedPresets = () => getQuickRunPresets().filter((p) => p.pinned);
 
   const mcpSummary = () => {
-    const h = getDaemonHealth();
+    const h = store.catalog.health();
     if (!h || h.mcp_total === 0) return "";
     return `${h.mcp_connected}/${h.mcp_total}`;
   };
 
   const engineHealthy = () => {
-    const h = getDaemonHealth();
-    return Boolean(h && (!h.status || h.status === "ok") && !getBootError());
+    const h = store.catalog.health();
+    return Boolean(h && (!h.status || h.status === "ok") && !store.bootError());
   };
 
   const openNewPreset = () => {
@@ -262,8 +237,8 @@ export function Sidebar() {
     if (launchingPresetId()) return;
     launchingPresetId.set(preset.id);
     try {
-      await startWorkflowRun({
-        workspaceId: getActiveWorkspaceId(),
+      await store.runs.startRun({
+        workspaceId: store.workspaces.activeWorkspaceId(),
         workflowName: preset.workflow,
         input: preset.input,
         source: "studio",
@@ -282,9 +257,9 @@ export function Sidebar() {
   };
 
   const liveActiveRuns = () => {
-    const fromStats = getStatsOverview()?.active_runs ?? [];
+    const fromStats = store.catalog.statsOverview()?.active_runs ?? [];
     if (fromStats.length > 0) return fromStats;
-    return getSessions()
+    return store.runs.sessions()
       .filter(
         (s) =>
           s.status === "running" ||
@@ -297,7 +272,7 @@ export function Sidebar() {
 
   const liveRunningCount = () =>
     Math.max(
-      getDaemonHealth()?.active_runs ?? 0,
+      store.catalog.health()?.active_runs ?? 0,
       liveActiveRuns().length,
     );
 
@@ -356,12 +331,12 @@ export function Sidebar() {
               }
             >
               <>
-                <Each of={getWorkspaces()} key={(w) => w.id}>
+                <Each of={store.workspaces.items()} key={(w) => w.id}>
                   {(w) => (
                     <MenuRow
                       label={w().name}
-                      icon={w().id === getActiveWorkspaceId() ? "check" : "folder"}
-                      onSelect={() => void selectWorkspace(w().id)}
+                      icon={w().id === store.workspaces.activeWorkspaceId() ? "check" : "folder"}
+                      onSelect={() => void store.workspaces.select(w().id)}
                     />
                   )}
                 </Each>
@@ -370,27 +345,27 @@ export function Sidebar() {
                   testID="sidebar-new-workspace"
                   icon="plus"
                   label={L("New workspace…", "新建工作区…")}
-                  onSelect={() => setNewWorkspaceModalOpen(true)}
+                  onSelect={() => store.shell.setNewWorkspaceModalOpen(true)}
                 />
                 <MenuRow
                   icon="folder"
                   label={L("Open existing folder…", "打开已有文件夹…")}
-                  onSelect={() => void pickAndAddWorkspace()}
+                  onSelect={() => void store.workspaces.pickAndAdd()}
                 />
                 <MenuRow
                   icon="settings"
                   label={L("Manage workspaces", "管理工作区")}
                   onSelect={() => {
                     setCustomizeTabActive(false);
-                    setSettingsTab("workspaces");
-                    selectSection("settings");
+                    store.shell.setSettingsTab("workspaces");
+                    store.shell.selectSection("settings");
                   }}
                 />
               </>
             </DropdownMenu>
 
             <SidebarRow
-              onPress={() => setNewRunModalOpen(true)}
+              onPress={() => store.shell.setNewRunModalOpen(true)}
               testID="sidebar-new-run-btn"
               title={L("New run", "新建运行")}
             >
@@ -402,7 +377,7 @@ export function Sidebar() {
             </SidebarRow>
 
             <SidebarRow
-              onPress={() => setCommandPaletteOpen(true)}
+              onPress={() => store.shell.setCommandPaletteOpen(true)}
               testID="sidebar-search-btn"
               title={L("Search commands and workflows", "搜索命令与工作流")}
             >
@@ -439,8 +414,8 @@ export function Sidebar() {
             />
 
             <SidebarRow
-              onPress={() => selectSection("overview")}
-              selected={activeSection() === "overview"}
+              onPress={() => store.shell.selectSection("overview")}
+              selected={store.shell.activeSection() === "overview"}
               hideSelectedFill
               onLayout={({ bounds }) => recordNavRowLayout(0, bounds)}
               testID="nav-overview"
@@ -450,15 +425,15 @@ export function Sidebar() {
                 <Icon
                   name="overview"
                   size={17}
-                  tint={activeSection() === "overview" ? colors.text : colors.muted}
+                  tint={store.shell.activeSection() === "overview" ? colors.text : colors.muted}
                 />
-                <Text style={{ ...rowText(), fontWeight: activeSection() === "overview" ? "600" : "400" }}>
+                <Text style={{ ...rowText(), fontWeight: store.shell.activeSection() === "overview" ? "600" : "400" }}>
                   {L("Overview", "概览")}
                 </Text>
-                <If when={getSidebarProblemWorkflowCount() > 0}>
+                <If when={store.catalog.sidebarProblemWorkflowCount() > 0}>
                   <Count
                     variant="danger"
-                    value={getSidebarProblemWorkflowCount()}
+                    value={store.catalog.sidebarProblemWorkflowCount()}
                     testID="nav-overview-problems-badge"
                   />
                 </If>
@@ -467,10 +442,10 @@ export function Sidebar() {
 
             <SidebarRow
               onPress={() => {
-                selectSection("sessions");
-                closeRunDetail();
+                store.shell.selectSection("sessions");
+                store.shell.closeRunDetail();
               }}
-              selected={activeSection() === "sessions" && !isRunDetailOpen()}
+              selected={store.shell.activeSection() === "sessions" && !store.shell.isRunDetailOpen()}
               hideSelectedFill
               onLayout={({ bounds }) => recordNavRowLayout(1, bounds)}
               testID="nav-sessions"
@@ -480,9 +455,9 @@ export function Sidebar() {
                 <Icon
                   name="activity"
                   size={17}
-                  tint={activeSection() === "sessions" && !isRunDetailOpen() ? colors.text : colors.muted}
+                  tint={store.shell.activeSection() === "sessions" && !store.shell.isRunDetailOpen() ? colors.text : colors.muted}
                 />
-                <Text style={{ ...rowText(), fontWeight: activeSection() === "sessions" && !isRunDetailOpen() ? "600" : "400" }}>
+                <Text style={{ ...rowText(), fontWeight: store.shell.activeSection() === "sessions" && !store.shell.isRunDetailOpen() ? "600" : "400" }}>
                   {L("Runs", "运行记录")}
                 </Text>
                 <If when={liveRunningCount() > 0}>
@@ -499,10 +474,10 @@ export function Sidebar() {
 
             <SidebarRow
               onPress={() => {
-                selectSection("workflows");
-                closeWorkflowEditor();
+                store.shell.selectSection("workflows");
+                store.workflows.closeEditor();
               }}
-              selected={activeSection() === "workflows" && !isWorkflowEditorOpen()}
+              selected={store.shell.activeSection() === "workflows" && !store.workflows.isEditorOpen()}
               hideSelectedFill
               onLayout={({ bounds }) => recordNavRowLayout(2, bounds)}
               testID="nav-workflows"
@@ -512,22 +487,22 @@ export function Sidebar() {
                 <Icon
                   name="workflow"
                   size={17}
-                  tint={activeSection() === "workflows" && !isWorkflowEditorOpen() ? colors.text : colors.muted}
+                  tint={store.shell.activeSection() === "workflows" && !store.workflows.isEditorOpen() ? colors.text : colors.muted}
                 />
-                <Text style={{ ...rowText(), fontWeight: activeSection() === "workflows" && !isWorkflowEditorOpen() ? "600" : "400" }}>
+                <Text style={{ ...rowText(), fontWeight: store.shell.activeSection() === "workflows" && !store.workflows.isEditorOpen() ? "600" : "400" }}>
                   {L("Workflows", "工作流")}
                 </Text>
-                <If when={getWorkflows().length > 0}>
+                <If when={store.workflows.items().length > 0}>
                   <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                    {String(getWorkflows().length)}
+                    {String(store.workflows.items().length)}
                   </Text>
                 </If>
               </>
             </SidebarRow>
 
             <SidebarRow
-              onPress={() => selectSection("tools")}
-              selected={activeSection() === "tools"}
+              onPress={() => store.shell.selectSection("tools")}
+              selected={store.shell.activeSection() === "tools"}
               hideSelectedFill
               onLayout={({ bounds }) => recordNavRowLayout(3, bounds)}
               testID="nav-tools"
@@ -537,9 +512,9 @@ export function Sidebar() {
                 <Icon
                   name="plug"
                   size={17}
-                  tint={activeSection() === "tools" ? colors.text : colors.muted}
+                  tint={store.shell.activeSection() === "tools" ? colors.text : colors.muted}
                 />
-                <Text style={{ ...rowText(), fontWeight: activeSection() === "tools" ? "600" : "400" }}>
+                <Text style={{ ...rowText(), fontWeight: store.shell.activeSection() === "tools" ? "600" : "400" }}>
                   {L("Tools & Connections", "工具与连接")}
                 </Text>
                 <If when={Boolean(mcpSummary())}>
@@ -552,32 +527,32 @@ export function Sidebar() {
           </View>
 
           {/* Needs attention: pending approvals & pending human inputs directly beneath primary nav */}
-          <If when={getSidebarSections().approvals && getPendingRunWaitsCount() > 0}>
+          <If when={getSidebarSections().approvals && store.needsMe.waitsCount() > 0}>
             <>
               <SideHeading
                 title={L("Needs attention", "待处理")}
-                count={getPendingRunWaitsCount() || undefined}
+                count={store.needsMe.waitsCount() || undefined}
                 accent
                 testID="side-approvals"
               />
-              <Each of={getPendingApprovals()} key={(a) => a.approval_id}>
+              <Each of={store.needsMe.approvals()} key={(a) => a.approval_id}>
                 {(apr) => {
                   const wsName = () =>
                     resolveWorkspaceName(
                       apr().workspace_id,
                       apr().workspace_name,
-                      getWorkspaces(),
+                      store.workspaces.items(),
                     );
                   const showWs = () =>
-                    getWorkspaces().length > 1 ||
-                    (Boolean(apr().workspace_id) && apr().workspace_id !== getActiveWorkspaceId());
+                    store.workspaces.items().length > 1 ||
+                    (Boolean(apr().workspace_id) && apr().workspace_id !== store.workspaces.activeWorkspaceId());
                   return (
                     <SidebarRow
-                      onPress={() => void openRunDetail(apr().trace_id)}
+                      onPress={() => void store.shell.openRunDetail(apr().trace_id)}
                       selected={
-                        activeSection() === "sessions" &&
-                        isRunDetailOpen() &&
-                        getSelectedTraceId() === apr().trace_id
+                        store.shell.activeSection() === "sessions" &&
+                        store.shell.isRunDetailOpen() &&
+                        store.runs.selectedTraceId() === apr().trace_id
                       }
                       testID={`side-approval-${apr().approval_id}`}
                       title={
@@ -609,25 +584,25 @@ export function Sidebar() {
                   );
                 }}
               </Each>
-              <Each of={getPendingHumanInputs()} key={(h) => h.request_id}>
+              <Each of={store.needsMe.humanInputs()} key={(h) => h.request_id}>
                 {(req) => {
                   const wfDisplay = () => req().workflow_title?.trim() || req().workflow_name;
                   const wsName = () =>
                     resolveWorkspaceName(
                       req().workspace_id,
                       req().workspace_name,
-                      getWorkspaces(),
+                      store.workspaces.items(),
                     );
                   const showWs = () =>
-                    getWorkspaces().length > 1 ||
-                    (Boolean(req().workspace_id) && req().workspace_id !== getActiveWorkspaceId());
+                    store.workspaces.items().length > 1 ||
+                    (Boolean(req().workspace_id) && req().workspace_id !== store.workspaces.activeWorkspaceId());
                   return (
                     <SidebarRow
-                      onPress={() => void openRunDetail(req().trace_id)}
+                      onPress={() => void store.shell.openRunDetail(req().trace_id)}
                       selected={
-                        activeSection() === "sessions" &&
-                        isRunDetailOpen() &&
-                        getSelectedTraceId() === req().trace_id
+                        store.shell.activeSection() === "sessions" &&
+                        store.shell.isRunDetailOpen() &&
+                        store.runs.selectedTraceId() === req().trace_id
                       }
                       testID={`side-human-input-${req().request_id}`}
                       title={
@@ -747,7 +722,7 @@ export function Sidebar() {
           icon="sidebar"
           label={L("Hide sidebar", "收起侧栏")}
           shortcut={actionShortcutLabel(APP_ACTIONS.toggleSidebar, "mod+b")}
-          onPress={() => setSidebarOpen(false)}
+          onPress={() => store.shell.setSidebarOpen(false)}
         />
       </WindowTitleBar>
 
@@ -773,8 +748,8 @@ export function Sidebar() {
           }
           onPress={() => {
             setCustomizeTabActive(false);
-            setSettingsTab("engine");
-            selectSection("settings");
+            store.shell.setSettingsTab("engine");
+            store.shell.selectSection("settings");
           }}
           hoverStyle={hovered()}
           activeStyle={reduceMotion() ? undefined : { transform: [{ scale: press.control }] }}
@@ -810,11 +785,11 @@ export function Sidebar() {
         </ActionSurface>
         <Button
           size="sm"
-          variant={activeSection() === "settings" || activeSection() === "gallery" ? "secondary" : "ghost"}
+          variant={store.shell.activeSection() === "settings" || store.shell.activeSection() === "gallery" ? "secondary" : "ghost"}
           icon="settings"
           label={L("Settings", "设置")}
           testID="nav-settings"
-          onPress={() => selectSection("settings")}
+          onPress={() => store.shell.selectSection("settings")}
         />
       </View>
 

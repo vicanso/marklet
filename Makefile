@@ -104,7 +104,7 @@ test-rust:
 test-ui:
 	@TMP_HOME=$$(mktemp -d); \
 	trap 'rm -rf "$$TMP_HOME"' EXIT INT TERM; \
-	MARKLET_HOME="$$TMP_HOME" MARKLET_FORCE_INPROCESS=1 MARKLET_DISABLE_HTTP_BIND=1 MARKLET_KEEP_ENGINE_ALIVE=1 nsh test ./App.test.tsx
+	MARKLET_HOME="$$TMP_HOME" MARKLET_FORCE_INPROCESS=1 MARKLET_DISABLE_HTTP_BIND=1 MARKLET_KEEP_ENGINE_ALIVE=1 nsh test ./App.test.tsx $$(find src -name '*.test.ts' -o -name '*.test.tsx' | sort)
 
 test-native:
 	@TMP_HOME=$$(mktemp -d); \

@@ -8,31 +8,9 @@ import { L } from "../../lib/i18n";
 import { getUiDensity } from "../../lib/preferences";
 import { formatScheduleExpression } from "../../lib/workflowI18n";
 import { applyTemplateIdentity } from "../../lib/workflowTemplates";
-import {
-  closeWorkflowEditor,
-  createWorkflow,
-  deleteWorkflow,
-  getActiveWorkspaceId,
-  getSelectedWorkflowName,
-  getWorkflowDetail,
-  getWorkflowDirectoryFilter,
-  getWorkflows,
-  isSidebarOpen,
-  isWorkflowEditorOpen,
-  openEvolveDialog,
-  openRevisionsDialog,
-  openWorkflow,
-  openWorkflowEditor,
-  openWorkflowRunHistory,
-  resumeWorkflowAutorun,
-  setSidebarOpen,
-  setWorkflowDirectoryFilter,
-  startWorkflowRun,
-  toggleWorkflowSchedule,
-  type WorkflowDirectoryFilter,
-} from "../../store/appStore";
-import { apiJson } from "../../store/state";
-import type { TriggerConfig, WorkflowDetail, WorkflowSummary } from "../../store/types";
+import { useWorkbenchStore } from "../../store/workbenchStore";
+import type { WorkflowSummary } from "../../store/types";
+import type { WorkflowDirectoryFilter } from "../../store/uiTypes";
 import {
   ActionSurface,
   alpha,
@@ -83,70 +61,24 @@ function workflowTitleOf(wf: WorkflowSummary): string {
 }
 
 export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
+  const store = useWorkbenchStore();
   const searchQuery = signal("");
   const togglingScheduleName = signal<string | null>(null);
   const resumingAutorunName = signal<string | null>(null);
-  const fetchedTriggersByKey = signal<Record<string, TriggerConfig[]>>({});
   const scrollY = signal(0);
   const isScrolled = computed(() => scrollY() > 2);
-  const requestedTriggerKeys = new Set<string>();
 
   const isCompact = () => getUiDensity() === "compact";
 
-  // Keep trigger badges accurate when WorkflowSummary omits triggers.
-  effect(() => {
-    const wsId = getActiveWorkspaceId();
-    for (const wf of getWorkflows()) {
-      if ((wf as { triggers?: TriggerConfig[] }).triggers !== undefined) continue;
-      const cacheKey = `${wsId}:${wf.name}:${wf.step_count}:${wf.error_count}`;
-      if (requestedTriggerKeys.has(cacheKey)) continue;
-      requestedTriggerKeys.add(cacheKey);
-      void apiJson<{ workflow: WorkflowDetail }>(
-        "GET",
-        `/api/v1/workspaces/${encodeURIComponent(wsId)}/workflows/${encodeURIComponent(wf.name)}`,
-      )
-        .then((res) => {
-          const triggers = res.workflow?.parsed?.triggers ?? [];
-          fetchedTriggersByKey.update((prev) => ({
-            ...prev,
-            [`${wsId}:${wf.name}`]: triggers,
-          }));
-        })
-        .catch(() => {});
-    }
-  });
-
-  // Reflect live edits to the currently open workflow's triggers immediately.
-  effect(() => {
-    const det = getWorkflowDetail();
-    const wsId = getActiveWorkspaceId();
-    if (!det?.name || !det.parsed) return;
-    const triggers = det.parsed.triggers ?? [];
-    fetchedTriggersByKey.update((prev) => ({
-      ...prev,
-      [`${wsId}:${det.name}`]: triggers,
-    }));
-  });
-
-  const triggersFor = (wf: WorkflowSummary): TriggerConfig[] => {
-    const summaryTriggers = (wf as { triggers?: TriggerConfig[] }).triggers;
-    if (Array.isArray(summaryTriggers)) return summaryTriggers;
-    const det = getWorkflowDetail();
-    if (det && det.name === wf.name && det.parsed?.triggers) {
-      return det.parsed.triggers;
-    }
-    return fetchedTriggersByKey()[`${getActiveWorkspaceId()}:${wf.name}`] ?? [];
-  };
-
   const hasAutorun = (wf: WorkflowSummary): boolean =>
-    Boolean(wf.schedule) || triggersFor(wf).length > 0;
+    Boolean(wf.schedule) || store.workflows.triggersFor(wf).length > 0;
 
-  const autorunCount = computed(() => getWorkflows().filter((w) => hasAutorun(w)).length);
+  const autorunCount = computed(() => store.workflows.items().filter((w) => hasAutorun(w)).length);
 
   const filteredWorkflows = computed(() => {
     const q = searchQuery().trim().toLowerCase();
-    const dirFilter = getWorkflowDirectoryFilter();
-    return getWorkflows().filter((w) => {
+    const dirFilter = store.workflows.directoryFilter();
+    return store.workflows.items().filter((w) => {
       if (dirFilter === "autorun" && !hasAutorun(w)) return false;
       if (!q) return true;
       return (
@@ -162,7 +94,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
     if (togglingScheduleName()) return;
     togglingScheduleName.set(wfName);
     try {
-      await toggleWorkflowSchedule(getActiveWorkspaceId(), wfName, enabled);
+      await store.workflows.toggleSchedule(wfName, enabled, store.workspaces.activeWorkspaceId());
     } catch (err) {
       pushToast({
         title: L("Failed to toggle schedule", "切换定时触发失败"),
@@ -178,7 +110,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
     if (resumingAutorunName()) return;
     resumingAutorunName.set(wfName);
     try {
-      await resumeWorkflowAutorun(wfName, getActiveWorkspaceId());
+      await store.workflows.resumeAutorun(wfName, store.workspaces.activeWorkspaceId());
     } catch (err) {
       pushToast({
         title: L("Failed to resume auto-run", "恢复自动运行失败"),
@@ -195,8 +127,8 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
     try {
       const defaults = initSchemaFormValues(wf.inputs);
       const payload = buildPayloadFromSchemaValues(wf.inputs, defaults);
-      await startWorkflowRun({
-        workspaceId: getActiveWorkspaceId(),
+      await store.runs.startRun({
+        workspaceId: store.workspaces.activeWorkspaceId(),
         workflowName: wf.name,
         input: payload,
         source: "studio",
@@ -214,10 +146,10 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
 
   const handleDuplicateWorkflow = async (wf: WorkflowSummary) => {
     try {
-      await openWorkflow(wf.name);
-      const sourceRaw = getWorkflowDetail()?.raw_markdown;
+      await store.workflows.open(wf.name);
+      const sourceRaw = store.workflows.selectedWorkflow()?.raw_markdown;
       if (!sourceRaw) return;
-      const taken = new Set(getWorkflows().map((w) => w.name));
+      const taken = new Set(store.workflows.items().map((w) => w.name));
       let copyName = `${wf.name}_copy`;
       let i = 2;
       while (taken.has(copyName)) {
@@ -229,7 +161,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
         ? L(`${sourceTitle} (Copy)`, `${sourceTitle} 副本`)
         : undefined;
       const nextMd = applyTemplateIdentity(sourceRaw, copyName, copyTitle);
-      await createWorkflow(copyName, nextMd);
+      await store.workflows.create(copyName, nextMd);
     } catch (err) {
       pushToast({
         title: L("Failed to duplicate workflow", "复制工作流失败"),
@@ -251,9 +183,9 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
     });
     if (!ok) return;
     try {
-      await deleteWorkflow(wf.name);
-      if (getSelectedWorkflowName() === wf.name && isWorkflowEditorOpen()) {
-        closeWorkflowEditor();
+      await store.workflows.remove(wf.name);
+      if (store.workflows.selectedWorkflowName() === wf.name && store.workflows.isEditorOpen()) {
+        store.workflows.closeEditor();
       }
     } catch (err) {
       pushToast({
@@ -274,7 +206,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
         onScroll={(e) => scrollY.set(e.offset.y)}
       >
         <Column gap={14}>
-          <If when={getWorkflows().length > 0}>
+          <If when={store.workflows.items().length > 0}>
             <View
               style={{
                 flexDirection: "row",
@@ -285,13 +217,13 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
             >
               <Segmented
                 size="small"
-                value={getWorkflowDirectoryFilter()}
+                value={store.workflows.directoryFilter()}
                 accessibilityLabel={L("Filter workflows by auto-run", "按自动运行筛选工作流")}
                 options={[
                   {
                     value: "all",
                     label: L("All", "全部"),
-                    count: getWorkflows().length,
+                    count: store.workflows.items().length,
                     testID: "wf-dir-filter-all",
                   },
                   {
@@ -301,7 +233,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                     testID: "wf-dir-filter-autorun",
                   },
                 ]}
-                onChange={(val) => setWorkflowDirectoryFilter(val as WorkflowDirectoryFilter)}
+                onChange={(val) => store.workflows.setDirectoryFilter(val as WorkflowDirectoryFilter)}
               />
               <SearchField
                 testID="wf-search-input"
@@ -320,7 +252,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
           </If>
 
           <If
-            when={getWorkflows().length > 0}
+            when={store.workflows.items().length > 0}
             else={
               <Empty
                 icon="workflow"
@@ -344,14 +276,14 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
               when={filteredWorkflows().length > 0}
               else={
                 <Empty
-                  icon={getWorkflowDirectoryFilter() === "autorun" && !searchQuery().trim() ? "calendar-clock" : "search"}
+                  icon={store.workflows.directoryFilter() === "autorun" && !searchQuery().trim() ? "calendar-clock" : "search"}
                   title={
-                    getWorkflowDirectoryFilter() === "autorun" && !searchQuery().trim()
+                    store.workflows.directoryFilter() === "autorun" && !searchQuery().trim()
                       ? L("No auto-run workflows", "暂无自动运行工作流")
                       : L("No matching workflows", "没有匹配的工作流")
                   }
                   description={
-                    getWorkflowDirectoryFilter() === "autorun" && !searchQuery().trim()
+                    store.workflows.directoryFilter() === "autorun" && !searchQuery().trim()
                       ? L(
                           "Enable a schedule or add a Webhook / File watch trigger in a workflow, or create one via New workflow.",
                           "可在工作流中启用定时运行、添加 Webhook / 文件监听触发器，或在「新建工作流」中选择「定时执行脚本」。",
@@ -366,13 +298,13 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                       size="sm"
                       variant="outline"
                       label={
-                        getWorkflowDirectoryFilter() === "autorun" && !searchQuery().trim()
+                        store.workflows.directoryFilter() === "autorun" && !searchQuery().trim()
                           ? L("Show all workflows", "查看全部工作流")
                           : L("Clear filter", "清空筛选")
                       }
                       onPress={() => {
                         searchQuery.set("");
-                        setWorkflowDirectoryFilter("all");
+                        store.workflows.setDirectoryFilter("all");
                       }}
                     />
                   }
@@ -441,7 +373,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                     const wfTitle = () => workflowTitleOf(wf());
                     const hasDistinctTitle = () => Boolean(wfTitle() && wfTitle() !== wf().name);
                     const primaryLabel = () => wfTitle() || wf().name;
-                    const trigs = () => triggersFor(wf());
+                    const trigs = () => store.workflows.triggersFor(wf());
                     const webhookTrigs = () =>
                       trigs().filter((t) => (t.type ?? "").toLowerCase() === "webhook");
                     const fileWatchTrigs = () =>
@@ -479,7 +411,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                         <ActionSurface
                           testID={`workflow-item-${wf().name}`}
                           accessibilityLabel={primaryLabel()}
-                          onPress={() => void openWorkflowEditor(wf().name)}
+                          onPress={() => void store.shell.openWorkflowEditor(wf().name)}
                           activeStyle={
                             reduceMotion()
                               ? { backgroundColor: alpha(colors.text, fill.ghostPress / 2) }
@@ -717,8 +649,8 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                             label={L("Evolve", "优化")}
                             testID={`wf-evolve-${wf().name}`}
                             onPress={() =>
-                              openEvolveDialog({
-                                workspaceId: getActiveWorkspaceId(),
+                              store.evolution.openEvolveDialog({
+                                workspaceId: store.workspaces.activeWorkspaceId(),
                                 workflowName: wf().name,
                               })
                             }
@@ -728,7 +660,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                             size="sm"
                             label={L("Run history", "运行记录")}
                             testID={`wf-runs-${wf().name}`}
-                            onPress={() => void openWorkflowRunHistory(wf().name)}
+                            onPress={() => void store.shell.openWorkflowRunHistory(wf().name)}
                           />
                           <IconButton
                             icon="trash"
@@ -756,8 +688,8 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                                 label={L("Revisions…", "修订历史…")}
                                 testID={`wf-revisions-${wf().name}`}
                                 onSelect={() =>
-                                  openRevisionsDialog({
-                                    workspaceId: getActiveWorkspaceId(),
+                                  store.evolution.openRevisionsDialog({
+                                    workspaceId: store.workspaces.activeWorkspaceId(),
                                     workflowName: wf().name,
                                   })
                                 }
@@ -797,8 +729,8 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
         floating
         scrolled={isScrolled()}
         title={L("Workflows", "工作流")}
-        sidebarOpen={isSidebarOpen()}
-        onOpenSidebar={() => setSidebarOpen(true)}
+        sidebarOpen={store.shell.sidebarOpen()}
+        onOpenSidebar={() => store.shell.setSidebarOpen(true)}
       >
         <>
           <Button
@@ -807,7 +739,11 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
             icon="history"
             label={L("Revisions", "修订历史")}
             testID="wf-dir-revisions-btn"
-            onPress={() => openRevisionsDialog({ workspaceId: getActiveWorkspaceId() })}
+            onPress={() =>
+              store.evolution.openRevisionsDialog({
+                workspaceId: store.workspaces.activeWorkspaceId(),
+              })
+            }
           />
           <Button
             size="sm"

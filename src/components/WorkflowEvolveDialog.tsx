@@ -2,24 +2,8 @@ import { batch, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { modelReadinessSuffix } from "../lib/workflowI18n";
 import { isChatModel, isModelReady } from "../lib/workflowSerializer";
-import {
-  closeEvolveDialog,
-  evolveWorkflow,
-  getActiveWorkspaceId,
-  getDefaultModel,
-  getEvolveLaunchIntent,
-  getModels,
-  getSecrets,
-  getWorkflows,
-  getWorkspaces,
-  isEvolveDialogOpen,
-  selectSection,
-  selectWorkspace,
-  setSettingsTab,
-} from "../store/appStore";
-import { apiJson } from "../store/state";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type {
-  EvolveWorkflowResponse,
   ModelConfig,
   SecretInfo,
   WorkflowSummary,
@@ -44,22 +28,11 @@ import {
   tints,
 } from "../ui";
 
-export interface WorkflowEvolveDialogProps {
-  /** Optional submit override for standalone harnesses without a live daemon. */
-  onSubmitOverride?: (payload: {
-    workspaceId: string;
-    workflowName: string;
-    requirement: string;
-    seedRunId?: string;
-    feedbackId?: string;
-    gapQuery?: string;
-    sampleInput?: Record<string, unknown>;
-    model?: string;
-  }) => Promise<EvolveWorkflowResponse | void> | void;
-}
+export interface WorkflowEvolveDialogProps {}
 
 /** Modal dialog to launch an isolated `builtin.evolve_workflow` optimization run. */
-export function WorkflowEvolveDialog(props: WorkflowEvolveDialogProps) {
+export function WorkflowEvolveDialog(_props: WorkflowEvolveDialogProps) {
+  const store = useWorkbenchStore();
   const chosenWorkflow = signal<string>("");
   const targetWorkspaceId = signal<string>("");
   const requirement = signal("");
@@ -86,26 +59,25 @@ export function WorkflowEvolveDialog(props: WorkflowEvolveDialogProps) {
   let lastIntentSeq = -1;
 
   effect(() => {
-    if (!isEvolveDialogOpen()) {
+    if (!store.evolution.evolveDialogOpen()) {
       lastIntentSeq = -1;
       errorMsg.set(null);
       userPickedModel.set(null);
       clearRemoteWorkspaceData();
       return;
     }
-    const intent = getEvolveLaunchIntent();
+    const intent = store.evolution.evolveLaunchIntent();
     const seq = intent?.seq ?? 0;
     if (seq === lastIntentSeq) return;
     lastIntentSeq = seq;
 
-    const activeWsId = untracked(getActiveWorkspaceId);
+    const activeWsId = untracked(store.workspaces.activeWorkspaceId);
     const wsId = intent?.workspaceId?.trim() || activeWsId;
     const isKnownRemote =
-      !props.onSubmitOverride &&
       Boolean(wsId) &&
       wsId !== activeWsId &&
-      untracked(getWorkspaces).some((w) => w.id === wsId);
-    const list = isKnownRemote ? [] : untracked(getWorkflows);
+      untracked(store.workspaces.items).some((w) => w.id === wsId);
+    const list = isKnownRemote ? [] : untracked(store.workflows.items);
     const requestedWf = intent?.workflowName?.trim() || list[0]?.name || "";
     targetWorkspaceId.set(wsId);
     chosenWorkflow.set(requestedWf);
@@ -131,36 +103,17 @@ export function WorkflowEvolveDialog(props: WorkflowEvolveDialogProps) {
     }
 
     if (isKnownRemote) {
-      const encWs = encodeURIComponent(wsId);
-      void Promise.all([
-        apiJson<{ default?: string | null; models: ModelConfig[] }>(
-          "GET",
-          `/api/v1/workspaces/${encWs}/models`,
-        ).catch(() => null),
-        apiJson<{ secrets: SecretInfo[] }>(
-          "GET",
-          `/api/v1/workspaces/${encWs}/secrets`,
-        ).catch(() => null),
-        apiJson<{ workflows: WorkflowSummary[] }>(
-          "GET",
-          `/api/v1/workspaces/${encWs}/workflows`,
-        ).catch(() => null),
-      ]).then(([modelsRes, secretsRes, workflowsRes]) => {
-        if (!untracked(isEvolveDialogOpen) || untracked(targetWorkspaceId) !== wsId) return;
+      void store.evolution.fetchRemoteEvolutionContext(wsId).then((ctx) => {
+        if (!untracked(store.evolution.evolveDialogOpen) || untracked(targetWorkspaceId) !== wsId) {
+          return;
+        }
         batch(() => {
-          if (modelsRes) {
-            remoteModels.set(modelsRes.models ?? []);
-            remoteDefaultModel.set(modelsRes.default ?? null);
-          }
-          if (secretsRes) {
-            remoteSecrets.set(secretsRes.secrets ?? []);
-          }
-          if (workflowsRes) {
-            const wfs = workflowsRes.workflows ?? [];
-            remoteWorkflows.set(wfs);
-            if (!untracked(chosenWorkflow).trim() && wfs[0]?.name) {
-              chosenWorkflow.set(wfs[0].name);
-            }
+          remoteModels.set(ctx.models);
+          remoteDefaultModel.set(ctx.defaultModel);
+          remoteSecrets.set(ctx.secrets);
+          remoteWorkflows.set(ctx.workflows);
+          if (!untracked(chosenWorkflow).trim() && ctx.workflows[0]?.name) {
+            chosenWorkflow.set(ctx.workflows[0].name);
           }
         });
       });
@@ -169,22 +122,22 @@ export function WorkflowEvolveDialog(props: WorkflowEvolveDialogProps) {
 
   const useRemoteWorkspace = () => {
     const ws = targetWorkspaceId().trim();
-    return Boolean(ws && ws !== getActiveWorkspaceId());
+    return Boolean(ws && ws !== store.workspaces.activeWorkspaceId());
   };
 
   const effectiveModels = () =>
-    useRemoteWorkspace() && remoteModels() !== null ? remoteModels()! : getModels();
+    useRemoteWorkspace() && remoteModels() !== null ? remoteModels()! : store.catalog.models();
 
   const effectiveDefaultModel = () =>
     useRemoteWorkspace() && remoteDefaultModel() !== undefined
       ? (remoteDefaultModel() ?? null)
-      : getDefaultModel();
+      : store.catalog.defaultModel();
 
   const effectiveSecrets = () =>
-    useRemoteWorkspace() && remoteSecrets() !== null ? remoteSecrets()! : getSecrets();
+    useRemoteWorkspace() && remoteSecrets() !== null ? remoteSecrets()! : store.catalog.secrets();
 
   const effectiveWorkflows = () =>
-    useRemoteWorkspace() && remoteWorkflows() !== null ? remoteWorkflows()! : getWorkflows();
+    useRemoteWorkspace() && remoteWorkflows() !== null ? remoteWorkflows()! : store.workflows.items();
 
   const workflowOptions = () => {
     const items = effectiveWorkflows().map((w) => {
@@ -286,16 +239,16 @@ export function WorkflowEvolveDialog(props: WorkflowEvolveDialogProps) {
 
   const handleOpenModelSettings = () => {
     const wsId = targetWorkspaceId().trim();
-    closeEvolveDialog();
+    store.evolution.closeEvolveDialog();
     if (
       wsId &&
-      wsId !== getActiveWorkspaceId() &&
-      getWorkspaces().some((w) => w.id === wsId)
+      wsId !== store.workspaces.activeWorkspaceId() &&
+      store.workspaces.items().some((w) => w.id === wsId)
     ) {
-      void selectWorkspace(wsId);
+      void store.workspaces.select(wsId);
     }
-    setSettingsTab("models");
-    selectSection("settings");
+    store.shell.setSettingsTab("models");
+    store.shell.selectSection("settings");
   };
 
   const hasSeedContext = () => Boolean(seedRunId() || feedbackId() || gapQuery());
@@ -335,36 +288,22 @@ export function WorkflowEvolveDialog(props: WorkflowEvolveDialogProps) {
 
     errorMsg.set(null);
     submitting.set(true);
-    const wsId = targetWorkspaceId() || getActiveWorkspaceId();
+    const wsId = targetWorkspaceId() || store.workspaces.activeWorkspaceId();
     const pickedModel = selectedModelValue().trim();
     const model = pickedModel && pickedModel !== "__default__" ? pickedModel : undefined;
 
     try {
-      if (props.onSubmitOverride) {
-        await props.onSubmitOverride({
-          workspaceId: wsId,
-          workflowName: wfName,
-          requirement: reqText,
-          seedRunId: seedRunId() ?? undefined,
-          feedbackId: feedbackId() ?? undefined,
-          gapQuery: gapQuery() ?? undefined,
-          sampleInput: parsedSample,
-          model,
-        });
-        closeEvolveDialog();
-      } else {
-        await evolveWorkflow({
-          workspaceId: wsId,
-          workflowName: wfName,
-          requirement: reqText,
-          seedRunId: seedRunId() ?? undefined,
-          feedbackId: feedbackId() ?? undefined,
-          gapQuery: gapQuery() ?? undefined,
-          sampleInput: parsedSample,
-          model,
-          navigateToRun: true,
-        });
-      }
+      await store.evolution.evolveWorkflow({
+        workspaceId: wsId,
+        workflowName: wfName,
+        requirement: reqText,
+        seedRunId: seedRunId() ?? undefined,
+        feedbackId: feedbackId() ?? undefined,
+        gapQuery: gapQuery() ?? undefined,
+        sampleInput: parsedSample,
+        model,
+        navigateToRun: true,
+      });
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       const msg = rawMsg.includes("no_model_resolved")
@@ -386,7 +325,7 @@ export function WorkflowEvolveDialog(props: WorkflowEvolveDialogProps) {
 
   return (
     <ModalDialog
-      open={isEvolveDialogOpen()}
+      open={store.evolution.evolveDialogOpen()}
       testID="workflow-evolve-dialog"
       width={560}
       title={L("Evolve Workflow", "优化工作流")}
@@ -395,7 +334,7 @@ export function WorkflowEvolveDialog(props: WorkflowEvolveDialogProps) {
         "将在隔离候选副本中修改并执行静态校验、测试与沙盒试跑，经您审批后再切换上线。",
       )}
       onOpenChange={(open) => {
-        if (!open) closeEvolveDialog();
+        if (!open) store.evolution.closeEvolveDialog();
       }}
     >
       <Scroll style={{ maxHeight: 540 }}>
@@ -715,7 +654,7 @@ export function WorkflowEvolveDialog(props: WorkflowEvolveDialogProps) {
               label={L("Cancel", "取消")}
               testID="evolve-cancel-btn"
               disabled={submitting()}
-              onPress={() => closeEvolveDialog()}
+              onPress={() => store.evolution.closeEvolveDialog()}
             />
             <Button
               variant="primary"

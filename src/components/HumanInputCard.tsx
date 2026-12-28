@@ -1,7 +1,7 @@
 import { cleanup, effect, type JSX, signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
 import { formatDeadlineCountdown } from "../lib/time";
-import { submitHumanInput } from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type { HumanInputRequestRecord } from "../store/types";
 import {
   alpha,
@@ -33,6 +33,7 @@ export interface HumanInputCardProps {
 }
 
 export function HumanInputCard(props: HumanInputCardProps) {
+  const store = useWorkbenchStore();
   const fields = () => inferFieldsFromJsonSchema(props.request.form_schema);
   const formValues = signal<Record<string, string>>(initSchemaFormValues(fields()));
   const rawJson = signal("{}");
@@ -77,7 +78,7 @@ export function HumanInputCard(props: HumanInputCardProps) {
 
     busy.set(true);
     try {
-      await submitHumanInput(props.request.request_id, payload, props.request.step_id);
+      await store.runs.submitHumanInput(props.request.request_id, payload, props.request.step_id);
       props.onResolved?.({ stepId: props.request.step_id });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

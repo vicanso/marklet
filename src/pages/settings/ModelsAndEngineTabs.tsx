@@ -10,29 +10,7 @@ import {
 import { formatBytes, formatIntComma } from "../../lib/statusFormat";
 import { formatDuration } from "../../lib/time";
 import { extractModelSecretKey } from "../../lib/workflowSerializer";
-import {
-  cleanupStorage,
-  deleteModel,
-  getActiveWorkspaceId,
-  getDaemonHealth,
-  getDaemonMode,
-  getDaemonUrl,
-  getDefaultModel,
-  getModels,
-  getModelsYamlDraft,
-  getNodeIdentity,
-  getSandboxAllowedHosts,
-  getSecrets,
-  getStorageStats,
-  refreshNodeIdentity,
-  refreshStorageStats,
-  refreshTools,
-  saveModelsYaml,
-  saveSandboxAllowedHosts,
-  setDefaultModel,
-  setModelsYamlDraft,
-  testModelConnectivity,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { ModelConfig } from "../../store/types";
 import {
   AdvancedSection,
@@ -59,6 +37,7 @@ export function ModelsSettingsTab(props: {
   onNewModel: () => void;
   onEditModel: (model: ModelConfig) => void;
 }) {
+  const store = useWorkbenchStore();
   const modelsView = signal<"list" | "yaml">("list");
   const savingModels = signal(false);
   const modelTests = signal<Record<string, { ok: boolean; message: string }>>({});
@@ -89,7 +68,7 @@ export function ModelsSettingsTab(props: {
     }
     const varName = resolveSecretVar(keyRef);
     if (varName) {
-      const sec = getSecrets().find((s) => s.key === varName);
+      const sec = store.catalog.secrets().find((s) => s.key === varName);
       if (sec?.is_set) {
         return { ready: true, label: L("Ready", "已就绪") };
       }
@@ -109,7 +88,7 @@ export function ModelsSettingsTab(props: {
     });
     if (!confirmed) return;
     try {
-      await deleteModel(name);
+      await store.catalog.deleteModel(name);
     } catch (err) {
       pushToast({
         title: L(`Failed to delete ${name}`, `删除模型 ${name} 失败`),
@@ -122,7 +101,7 @@ export function ModelsSettingsTab(props: {
   const handleTestModel = async (name: string) => {
     testingModel.set(name);
     try {
-      const res = await testModelConnectivity(name);
+      const res = await store.catalog.testModelConnectivity(name);
       modelTests.update((prev) => ({ ...prev, [name]: res }));
     } catch (err) {
       modelTests.update((prev) => ({
@@ -137,7 +116,7 @@ export function ModelsSettingsTab(props: {
   const handleSaveModels = async () => {
     savingModels.set(true);
     try {
-      await saveModelsYaml(getModelsYamlDraft());
+      await store.catalog.saveModelsYaml(store.catalog.modelsYamlDraft());
     } catch (err) {
       pushToast({
         title: L("Invalid models.yaml", "models.yaml 格式无效"),
@@ -193,11 +172,11 @@ export function ModelsSettingsTab(props: {
               <SettingsItem first style={{ paddingHorizontal: 0, paddingVertical: 0 }}>
                 <CodeEditor
                   testID="models-yaml-editor"
-                  value={getModelsYamlDraft()}
+                  value={store.catalog.modelsYamlDraft()}
                   language="yaml"
                   fontSize={getEditorFontSize()}
                   minHeight={340}
-                  onChange={(val) => setModelsYamlDraft(val)}
+                  onChange={(val) => store.catalog.setModelsYamlDraft(val)}
                 />
               </SettingsItem>
               <SettingsItem>
@@ -224,14 +203,14 @@ export function ModelsSettingsTab(props: {
           )}
         >
           <>
-            <If when={getModels().length === 0}>
+            <If when={store.catalog.models().length === 0}>
               <SettingsItem first>
                 <Text style={{ fontSize: 13.5, color: colors.faint }}>
                   {L("No models configured yet.", "尚未配置任何模型。")}
                 </Text>
               </SettingsItem>
             </If>
-            <Each of={getModels()} key={(m) => m.name}>
+            <Each of={store.catalog.models()} key={(m) => m.name}>
               {(model, idx) => {
                 const probe = () => modelTests()[model().name];
                 const readiness = () => modelKeyReadiness(model());
@@ -266,7 +245,7 @@ export function ModelsSettingsTab(props: {
                             >
                               {model().name}
                             </Text>
-                            <If when={getDefaultModel() === model().name}>
+                            <If when={store.catalog.defaultModel() === model().name}>
                               <View testID={`default-model-badge-${model().name}`}>
                                 <Badge size="sm" variant="info" label={L("Default", "默认")} />
                               </View>
@@ -349,13 +328,13 @@ export function ModelsSettingsTab(props: {
                             flexShrink: 0,
                           }}
                         >
-                          <If when={getDefaultModel() !== model().name && model().kind !== "embedding"}>
+                          <If when={store.catalog.defaultModel() !== model().name && model().kind !== "embedding"}>
                             <Button
                               size="sm"
                               variant="ghost"
                               label={L("Set as default", "设为默认")}
                               testID={`set-default-model-${model().name}`}
-                              onPress={() => void setDefaultModel(model().name)}
+                              onPress={() => void store.catalog.setDefaultModel(model().name)}
                             />
                           </If>
                           <Button
@@ -409,18 +388,19 @@ export function ModelsSettingsTab(props: {
 }
 
 export function EngineSettingsTab() {
+  const store = useWorkbenchStore();
   const savingSandboxHosts = signal(false);
   const cleaningStorage = signal(false);
   const refreshingIdentity = signal(false);
-  void refreshTools().catch(() => {});
-  void refreshStorageStats().catch(() => {});
-  void refreshNodeIdentity().catch(() => {});
+  void store.catalog.refreshTools().catch(() => {});
+  void store.catalog.refreshStorageStats().catch(() => {});
+  void store.catalog.refreshNodeIdentity().catch(() => {});
 
   const handleRefreshIdentity = async () => {
     if (refreshingIdentity()) return;
     refreshingIdentity.set(true);
     try {
-      await refreshNodeIdentity();
+      await store.catalog.refreshNodeIdentity();
     } finally {
       refreshingIdentity.set(false);
     }
@@ -430,7 +410,7 @@ export function EngineSettingsTab() {
     if (cleaningStorage()) return;
     cleaningStorage.set(true);
     try {
-      await cleanupStorage(true);
+      await store.catalog.cleanupStorage(true);
     } catch (err) {
       pushToast({
         title: L("Storage cleanup failed", "存储清理失败"),
@@ -446,7 +426,7 @@ export function EngineSettingsTab() {
     if (savingSandboxHosts()) return;
     savingSandboxHosts.set(true);
     try {
-      await saveSandboxAllowedHosts(hosts);
+      await store.catalog.saveSandboxAllowedHosts(hosts);
     } catch (err) {
       pushToast({
         title: L("Invalid sandbox host pattern", "沙箱域名规则无效"),
@@ -459,12 +439,12 @@ export function EngineSettingsTab() {
   };
 
   const isInProcess = () =>
-    getDaemonMode() === "in_process" || !getDaemonUrl().startsWith("http");
+    store.daemonMode() === "in_process" || !store.daemonUrl().startsWith("http");
 
-  const httpBaseUrl = () => (isInProcess() ? "http://127.0.0.1:41990" : getDaemonUrl());
+  const httpBaseUrl = () => (isInProcess() ? "http://127.0.0.1:41990" : store.daemonUrl());
 
   const formattedUptime = () => {
-    const h = getDaemonHealth();
+    const h = store.catalog.health();
     const ms =
       typeof h?.uptime_ms === "number" && Number.isFinite(h.uptime_ms)
         ? h.uptime_ms
@@ -488,7 +468,7 @@ export function EngineSettingsTab() {
       `marklet run after_sale_qa --input '{"order_id":"ORD-2026001","question":"我想申请退款"}'`,
     );
     lines.push(
-      `curl -N -X POST ${httpBaseUrl()}/api/v1/runs?stream=true -H 'Content-Type: application/json' -d '{"workspace_id":"${getActiveWorkspaceId()}","workflow_name":"after_sale_qa","input":{"order_id":"ORD-2026001","question":"我想申请退款"}}'`,
+      `curl -N -X POST ${httpBaseUrl()}/api/v1/runs?stream=true -H 'Content-Type: application/json' -d '{"workspace_id":"${store.workspaces.activeWorkspaceId()}","workflow_name":"after_sale_qa","input":{"order_id":"ORD-2026001","question":"我想申请退款"}}'`,
     );
     return lines.join("\n\n");
   };
@@ -502,7 +482,7 @@ export function EngineSettingsTab() {
               <Text style={{ fontSize: 14, color: colors.text }}>{L("Mode", "运行模式")}</Text>
               <Badge
                 variant="info"
-                label={getDaemonMode() === "external" ? L("external", "外部守护进程") : L("in-process", "进程内置")}
+                label={store.daemonMode() === "external" ? L("external", "外部守护进程") : L("in-process", "进程内置")}
               />
             </View>
           </SettingsItem>
@@ -512,7 +492,7 @@ export function EngineSettingsTab() {
               <Text style={{ fontFamily: isInProcess() ? undefined : mono, fontSize: 13, color: colors.muted }}>
                 {isInProcess()
                   ? L("In-process (no HTTP port bound)", "进程内置（未监听 HTTP 端口）")
-                  : getDaemonUrl()}
+                  : store.daemonUrl()}
               </Text>
             </View>
           </SettingsItem>
@@ -520,7 +500,7 @@ export function EngineSettingsTab() {
             <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
               <Text style={{ fontSize: 14, color: colors.text }}>{L("PID", "进程 PID")}</Text>
               <Text style={{ fontFamily: mono, fontSize: 13, color: colors.muted, fontVariant: ["tabular-nums"] }}>
-                {String(getDaemonHealth()?.pid ?? 0)}
+                {String(store.catalog.health()?.pid ?? 0)}
               </Text>
             </View>
           </SettingsItem>
@@ -536,7 +516,7 @@ export function EngineSettingsTab() {
             <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
               <Text style={{ fontSize: 14, color: colors.text }}>{L("Active runs", "活跃运行")}</Text>
               <Text style={{ fontSize: 13, color: colors.muted, fontVariant: ["tabular-nums"] }}>
-                {String(getDaemonHealth()?.active_runs ?? 0)}
+                {String(store.catalog.health()?.active_runs ?? 0)}
               </Text>
             </View>
           </SettingsItem>
@@ -544,7 +524,7 @@ export function EngineSettingsTab() {
             <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
               <Text style={{ fontSize: 14, color: colors.text }}>{L("MCP servers", "MCP 服务")}</Text>
               <Text style={{ fontSize: 13, color: colors.muted, fontVariant: ["tabular-nums"] }}>
-                {`${getDaemonHealth()?.mcp_connected ?? 0}/${getDaemonHealth()?.mcp_total ?? 0}`}
+                {`${store.catalog.health()?.mcp_connected ?? 0}/${store.catalog.health()?.mcp_total ?? 0}`}
               </Text>
             </View>
           </SettingsItem>
@@ -576,7 +556,7 @@ export function EngineSettingsTab() {
                   testID="node-identity-agent-id"
                   style={{ fontFamily: mono, fontSize: 13, color: colors.text }}
                 >
-                  {getNodeIdentity()?.agent_id ?? "—"}
+                  {store.catalog.nodeIdentity()?.agent_id ?? "—"}
                 </Text>
                 <IconButton
                   icon="refresh"
@@ -595,9 +575,9 @@ export function EngineSettingsTab() {
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <Indicator
                   status={
-                    !getNodeIdentity()?.hub_enabled
+                    !store.catalog.nodeIdentity()?.hub_enabled
                       ? "idle"
-                      : getNodeIdentity()?.hub_connected
+                      : store.catalog.nodeIdentity()?.hub_connected
                         ? "online"
                         : "waiting"
                   }
@@ -606,18 +586,18 @@ export function EngineSettingsTab() {
                   testID="node-identity-hub-status"
                   style={{ fontSize: 13, color: colors.muted }}
                 >
-                  {!getNodeIdentity()?.hub_enabled
+                  {!store.catalog.nodeIdentity()?.hub_enabled
                     ? L("Disabled", "未启用")
-                    : getNodeIdentity()?.hub_connected
+                    : store.catalog.nodeIdentity()?.hub_connected
                       ? L("Connected", "已连接")
                       : L("Disconnected", "未连接")}
                 </Text>
-                <If when={Boolean(getNodeIdentity()?.hub_url)}>
+                <If when={Boolean(store.catalog.nodeIdentity()?.hub_url)}>
                   <Text
                     testID="node-identity-hub-url"
                     style={{ fontFamily: mono, fontSize: 12, color: colors.faint, numberOfLines: 1 }}
                   >
-                    {getNodeIdentity()!.hub_url!}
+                    {store.catalog.nodeIdentity()!.hub_url!}
                   </Text>
                 </If>
               </View>
@@ -637,16 +617,16 @@ export function EngineSettingsTab() {
                     numberOfLines: 1,
                   }}
                 >
-                  {getNodeIdentity()?.public_key ?? "—"}
+                  {store.catalog.nodeIdentity()?.public_key ?? "—"}
                 </Text>
-                <If when={Boolean(getNodeIdentity()?.public_key)}>
+                <If when={Boolean(store.catalog.nodeIdentity()?.public_key)}>
                   <IconButton
                     icon="copy"
                     size="sm"
                     label={L("Copy public key", "复制公钥")}
                     testID="node-identity-copy-pubkey-btn"
                     onPress={() => {
-                      const pk = getNodeIdentity()?.public_key;
+                      const pk = store.catalog.nodeIdentity()?.public_key;
                       if (!pk) return;
                       void Clipboard.write({ text: pk });
                       pushToast({
@@ -669,30 +649,30 @@ export function EngineSettingsTab() {
                 <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
                   <Text style={{ fontSize: 13, color: colors.muted }}>{L("Fingerprint", "密钥指纹")}</Text>
                   <Text testID="node-identity-fingerprint" style={{ fontFamily: mono, fontSize: 12, color: colors.text }}>
-                    {getNodeIdentity()?.fingerprint ?? "—"}
+                    {store.catalog.nodeIdentity()?.fingerprint ?? "—"}
                   </Text>
                 </View>
                 <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
                   <Text style={{ fontSize: 13, color: colors.muted }}>{L("LAN advertise", "局域网广播")}</Text>
                   <Badge
                     size="sm"
-                    variant={getNodeIdentity()?.lan_advertise ? "info" : "neutral"}
-                    label={getNodeIdentity()?.lan_advertise ? L("Enabled", "已开启") : L("Disabled", "已关闭")}
+                    variant={store.catalog.nodeIdentity()?.lan_advertise ? "info" : "neutral"}
+                    label={store.catalog.nodeIdentity()?.lan_advertise ? L("Enabled", "已开启") : L("Disabled", "已关闭")}
                   />
                 </View>
                 <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
                   <Text style={{ fontSize: 13, color: colors.muted }}>{L("PKI directory cache", "本地 PKI 缓存")}</Text>
                   <Text style={{ fontSize: 12.5, color: colors.text, fontVariant: ["tabular-nums"] }}>
                     {L(
-                      `${getNodeIdentity()?.pki_active_count ?? 0} active / ${getNodeIdentity()?.pki_agents_count ?? 0} total`,
-                      `${getNodeIdentity()?.pki_active_count ?? 0} 个有效 / 共 ${getNodeIdentity()?.pki_agents_count ?? 0} 个节点`,
+                      `${store.catalog.nodeIdentity()?.pki_active_count ?? 0} active / ${store.catalog.nodeIdentity()?.pki_agents_count ?? 0} total`,
+                      `${store.catalog.nodeIdentity()?.pki_active_count ?? 0} 个有效 / 共 ${store.catalog.nodeIdentity()?.pki_agents_count ?? 0} 个节点`,
                     )}
                   </Text>
                 </View>
                 <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
                   <Text style={{ fontSize: 13, color: colors.muted }}>{L("Offline inbox TTL", "离线任务保留")}</Text>
                   <Text style={{ fontSize: 12.5, color: colors.text, fontVariant: ["tabular-nums"] }}>
-                    {formatDuration((getNodeIdentity()?.offline_task_ttl_secs ?? 86400) * 1000)}
+                    {formatDuration((store.catalog.nodeIdentity()?.offline_task_ttl_secs ?? 86400) * 1000)}
                   </Text>
                 </View>
               </View>
@@ -703,7 +683,7 @@ export function EngineSettingsTab() {
 
       <SandboxNetworkCard
         testID="settings-engine-network-card"
-        allowedHosts={getSandboxAllowedHosts()}
+        allowedHosts={store.catalog.sandboxAllowedHosts()}
         saving={savingSandboxHosts()}
         onSave={(hosts) => void handleSaveSandboxHosts(hosts)}
       />
@@ -727,7 +707,7 @@ export function EngineSettingsTab() {
                 </Text>
                 <Text testID="storage-footprint-summary" style={{ fontSize: 12.5, color: colors.muted }}>
                   {(() => {
-                    const st = getStorageStats();
+                    const st = store.catalog.storageStats();
                     if (!st) return L("Calculating database and trace log size…", "正在统计数据库与日志占用…");
                     const dbTotal = st.db_bytes + st.wal_bytes;
                     return L(

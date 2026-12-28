@@ -1,6 +1,6 @@
 import { View } from "nsh";
 import { L } from "../lib/i18n";
-import { getSecrets } from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import { Input, SelectField } from "../ui";
 
 const SINGLE_SECRET_REF_RE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
@@ -16,8 +16,9 @@ export function SecretRefInput(props: {
   testID?: string;
   onChange: (value: string) => void;
 }) {
+  const store = useWorkbenchStore();
   const secretItems = () => {
-    const list = [...getSecrets()];
+    const list = [...store.catalog.secrets()];
     list.sort((a, b) => Number(b.is_set) - Number(a.is_set) || a.key.localeCompare(b.key));
     return list.map((s) => ({
       value: s.key,

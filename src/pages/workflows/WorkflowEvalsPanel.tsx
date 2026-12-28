@@ -1,17 +1,7 @@
 import { effect, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { formatLocalClock } from "../../lib/time";
-import {
-  getActiveWorkspaceId,
-  getEvalRunsForWorkflow,
-  getModels,
-  getWorkspaceEvalDiagnostics,
-  getWorkspaceEvalSuites,
-  isEvalsRunning,
-  openEvolveDialog,
-  refreshEvalResults,
-  runWorkflowEvals,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type {
   EvalFileDiagnostic,
   EvalRunSummary,
@@ -48,14 +38,11 @@ export { buildEvalCaseRows, evalAssertionLabel, evalDiffBadgeSpec };
 export interface WorkflowEvalsPanelProps {
   workflowName: string;
   fileStem?: string;
-  suiteOverride?: EvalSuiteSummary | null;
-  runsOverride?: EvalRunSummary[];
-  diagnosticsOverride?: EvalFileDiagnostic[];
-  onRunEvalCaseOverride?: (caseId?: string, model?: string) => Promise<void> | void;
 }
 
 /** Evals workbench tab: suite cases, Run Evals button, pass rate, diff badges, and breakdowns. */
 export function WorkflowEvalsPanel(props: WorkflowEvalsPanelProps) {
+  const store = useWorkbenchStore();
   const selectedRunId = signal<string>("");
   const modelOverride = signal<string>("__default__");
   const expandedCases = signal<string[]>([]);
@@ -63,20 +50,18 @@ export function WorkflowEvalsPanel(props: WorkflowEvalsPanelProps) {
   let lastFetchedKey = "";
 
   const activeSuite = (): EvalSuiteSummary | null => {
-    if (props.suiteOverride !== undefined) return props.suiteOverride;
     const wf = props.workflowName;
     const stem = props.fileStem ?? wf;
     return (
-      getWorkspaceEvalSuites().find(
-        (s) => s.workflow === wf || (stem && s.file_name === `${stem}.eval.yaml`),
-      ) ?? null
+      store.quality
+        .evalSuites()
+        .find((s) => s.workflow === wf || (stem && s.file_name === `${stem}.eval.yaml`)) ?? null
     );
   };
 
   const runs = (): EvalRunSummary[] => {
-    if (props.runsOverride !== undefined) return props.runsOverride;
     const suiteWf = activeSuite()?.workflow ?? props.workflowName;
-    const hist = getEvalRunsForWorkflow(suiteWf);
+    const hist = store.quality.getEvalRunsForWorkflow(suiteWf);
     if (hist.length > 0) return hist;
     const latest = activeSuite()?.latest_run;
     return latest ? [latest] : [];
@@ -90,42 +75,35 @@ export function WorkflowEvalsPanel(props: WorkflowEvalsPanelProps) {
   };
 
   const suiteDiagnostics = (): EvalFileDiagnostic[] => {
-    if (props.diagnosticsOverride !== undefined) return props.diagnosticsOverride;
     const wf = props.workflowName;
     const stem = props.fileStem ?? wf;
     const targetFile = activeSuite()?.file_name ?? (stem ? `${stem}.eval.yaml` : `${wf}.eval.yaml`);
-    return getWorkspaceEvalDiagnostics().filter((d) => d.file_name === targetFile);
+    return store.quality.evalDiagnostics().filter((d) => d.file_name === targetFile);
   };
 
   effect(() => {
-    if (props.runsOverride !== undefined) return;
     const suiteWf = activeSuite()?.workflow ?? props.workflowName;
-    const wsId = getActiveWorkspaceId();
+    const wsId = store.workspaces.activeWorkspaceId();
     if (!suiteWf || !wsId) return;
     const key = `${wsId}:${suiteWf}`;
     if (key === lastFetchedKey) return;
     lastFetchedKey = key;
     selectedRunId.set("");
-    void refreshEvalResults(suiteWf, 20, wsId);
+    void store.quality.refreshEvalResults(suiteWf, 20, wsId);
   });
 
   const handleRun = async (caseId?: string) => {
     const wf = activeSuite()?.workflow ?? props.workflowName;
-    if (!wf || isEvalsRunning()) return;
+    if (!wf || store.quality.isEvalsRunning()) return;
     runningCaseId.set(caseId ?? null);
     try {
       const modelVal = modelOverride();
       const effectiveModel = modelVal && modelVal !== "__default__" ? modelVal : undefined;
-      if (props.onRunEvalCaseOverride) {
-        await props.onRunEvalCaseOverride(caseId, effectiveModel);
-        return;
-      }
-      const summary = await runWorkflowEvals({
-        workspaceId: getActiveWorkspaceId(),
-        workflow: wf,
-        caseId,
-        model: effectiveModel,
-      });
+      const summary = await store.quality.runWorkflowEvals(
+        wf,
+        { caseId, model: effectiveModel },
+        store.workspaces.activeWorkspaceId(),
+      );
       if (summary.runs.length > 0) {
         selectedRunId.set(summary.runs[0].id);
         const failIds = summary.runs[0].cases
@@ -146,7 +124,8 @@ export function WorkflowEvalsPanel(props: WorkflowEvalsPanelProps) {
 
   const modelOptions = () => [
     { value: "__default__", title: L("Suite default model", "评测集默认模型") },
-    ...getModels()
+    ...store.catalog
+      .models()
       .filter((m) => (m.kind ?? "chat") === "chat")
       .map((m) => ({ value: m.name, title: m.name })),
   ];
@@ -180,8 +159,8 @@ export function WorkflowEvalsPanel(props: WorkflowEvalsPanelProps) {
     const failureText = failedCase?.failures?.join("; ") || "";
     const judgeReason = failedCase?.judge?.reason || "";
     const detailText = [failureText, judgeReason].filter(Boolean).join(" — ");
-    openEvolveDialog({
-      workspaceId: getActiveWorkspaceId(),
+    store.evolution.openEvolveDialog({
+      workspaceId: store.workspaces.activeWorkspaceId(),
       workflowName: wf,
       seedRunId: failedCase?.trace_id ?? undefined,
       requirement: failedCase
@@ -232,18 +211,18 @@ export function WorkflowEvalsPanel(props: WorkflowEvalsPanelProps) {
             testID="wf-run-evals-btn"
             accessibilityLabel={L("Run Evals", "运行评测")}
             label={
-              isEvalsRunning() && !runningCaseId()
+              store.quality.isEvalsRunning() && !runningCaseId()
                 ? L("Running…", "运行中…")
                 : L("Run Evals", "运行评测")
             }
-            loading={isEvalsRunning() && !runningCaseId()}
-            disabled={!activeSuite() || isEvalsRunning()}
+            loading={store.quality.isEvalsRunning() && !runningCaseId()}
+            disabled={!activeSuite() || store.quality.isEvalsRunning()}
             onPress={() => void handleRun()}
           />
         </View>
       </View>
 
-      <If when={Boolean(activeSuite()) && getModels().length > 0}>
+      <If when={Boolean(activeSuite()) && store.catalog.models().length > 0}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Text style={{ fontSize: 11.5, color: colors.muted }}>{L("Model", "模型")}</Text>
           <View style={{ flex: 1, minWidth: 0 }}>
@@ -442,7 +421,7 @@ export function WorkflowEvalsPanel(props: WorkflowEvalsPanelProps) {
                       spec={row().spec}
                       result={res()}
                       runningThisCase={runningCaseId() === row().caseId}
-                      evalsBusy={isEvalsRunning()}
+                      evalsBusy={store.quality.isEvalsRunning()}
                       onRunCase={(cid) => void handleRun(cid)}
                     />
                   </AccordionPanel>

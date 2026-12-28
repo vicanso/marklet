@@ -1,33 +1,7 @@
 import { batch, effect, signal, Text, View } from "nsh";
 import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { L } from "../../lib/i18n";
-import {
-  closePanelSourceEditor,
-  createStarterPanel,
-  deleteWorkspacePanel,
-  detachPanel,
-  dispatchPanelUiEvent,
-  dockAllDetachedPanels,
-  getActivePanelName,
-  getActiveWorkspaceId,
-  getDockedPanels,
-  getPanels,
-  getPanelSnapshot,
-  getPanelSourceDiagnostics,
-  getPanelSourceDraft,
-  isPanelKeyLoading,
-  isPanelSourceDrawerOpen,
-  isPanelSourceSaving,
-  mountPanel,
-  openPanelSourceEditor,
-  reloadPanel,
-  reportPanelViewport,
-  savePanelSource,
-  selectPanelTab,
-  setPanelSourceDraft,
-  setVisibleDockedPanelNames,
-  togglePanelColumn,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { PanelEntry } from "../../store/types";
 import {
   actionShortcutLabel,
@@ -220,26 +194,27 @@ function findFirstTabsGroupId(node: DockNode): number | null {
 }
 
 export function WorkspacePanelColumn() {
-  const allPanels = getPanels;
-  const dockedPanels = () => getDockedPanels();
+  const store = useWorkbenchStore();
+  const allPanels = store.panels.panels;
+  const dockedPanels = () => store.panels.dockedPanels();
   const dockLayoutsByWs = signal<Record<string, DockAreaLayout>>({});
 
   const activeName = () => {
     const docked = dockedPanels();
-    const cur = getActivePanelName();
+    const cur = store.panels.activePanelName();
     if (cur && docked.some((p) => p.name === cur)) return cur;
     return docked[0]?.name ?? null;
   };
 
   const currentDockLayout = (): DockAreaLayout => {
-    const wsId = getActiveWorkspaceId();
+    const wsId = store.workspaces.activeWorkspaceId();
     const names = dockedPanels().map((p) => p.name);
     const saved = dockLayoutsByWs()[wsId] ?? null;
     return reconcilePanelDockLayout(saved, names, activeName());
   };
 
   const panelErrorFor = (panelName: string, meta?: PanelEntry | null): string | null => {
-    const snap = getPanelSnapshot(panelName, getActiveWorkspaceId());
+    const snap = store.panels.panelSnapshot(panelName, store.workspaces.activeWorkspaceId());
     if (snap?.error) return snap.error;
     const entry = meta ?? dockedPanels().find((p) => p.name === panelName) ?? null;
     if (entry?.has_errors) {
@@ -252,19 +227,19 @@ export function WorkspacePanelColumn() {
   };
 
   effect(() => {
-    const wsId = getActiveWorkspaceId();
+    const wsId = store.workspaces.activeWorkspaceId();
     const docked = dockedPanels();
     if (docked.length === 0) {
-      setVisibleDockedPanelNames([]);
+      store.panels.setVisibleDockedNames([]);
       return;
     }
     const visibleNames = collectActiveDockPanels(currentDockLayout());
-    setVisibleDockedPanelNames(visibleNames);
+    store.panels.setVisibleDockedNames(visibleNames);
     for (const name of visibleNames) {
-      if (!getPanelSnapshot(name, wsId)) {
+      if (!store.panels.panelSnapshot(name, wsId)) {
         queueMicrotask(() => {
-          if (!getPanelSnapshot(name, wsId)) {
-            void mountPanel(name, wsId);
+          if (!store.panels.panelSnapshot(name, wsId)) {
+            void store.panels.mount(name, wsId);
           }
         });
       }
@@ -312,7 +287,7 @@ export function WorkspacePanelColumn() {
                   icon="plus"
                   size="sm"
                   label={L("New Workspace Panel", "新建工作区面板")}
-                  onPress={() => void createStarterPanel()}
+                  onPress={() => void store.panels.createStarter()}
                 />
                 <IconButton
                   testID="panel-collapse-btn"
@@ -320,7 +295,7 @@ export function WorkspacePanelColumn() {
                   size="sm"
                   label={L("Collapse panel column", "收起右侧面板栏")}
                   shortcut={actionShortcutLabel(APP_ACTIONS.togglePanels, "mod+\\")}
-                  onPress={togglePanelColumn}
+                  onPress={store.panels.toggleColumn}
                 />
               </Toolbar>
             </View>
@@ -342,7 +317,7 @@ export function WorkspacePanelColumn() {
                         variant="primary"
                         icon="plus"
                         label={L("Create Starter Panel", "创建示例面板")}
-                        onPress={() => void createStarterPanel()}
+                        onPress={() => void store.panels.createStarter()}
                       />
                     }
                   />
@@ -361,7 +336,7 @@ export function WorkspacePanelColumn() {
                       variant="secondary"
                       icon="dock-panel"
                       label={L("Dock all panels", "全部收回主窗口")}
-                      onPress={() => void dockAllDetachedPanels({ focusMain: true })}
+                      onPress={() => void store.panels.dockAll({ focusMain: true })}
                     />
                   }
                 />
@@ -375,7 +350,7 @@ export function WorkspacePanelColumn() {
           layout={currentDockLayout()}
           panels={dockedPanels().map((p) => ({ id: p.name, closable: false, zoomable: false }))}
           onLayoutChange={({ layout }) => {
-            const wsId = getActiveWorkspaceId();
+            const wsId = store.workspaces.activeWorkspaceId();
             const prevActives = collectActiveDockPanels(currentDockLayout());
             const nextActives = collectActiveDockPanels(layout);
             const curActive = activeName();
@@ -385,16 +360,16 @@ export function WorkspacePanelColumn() {
             batch(() => {
               dockLayoutsByWs.update((prev) => ({ ...prev, [wsId]: layout }));
               if (newlyActive && newlyActive !== curActive) {
-                selectPanelTab(newlyActive);
+                store.panels.selectTab(newlyActive);
               }
             });
           }}
           onPanelActiveChange={({ panel, active }) => {
-            if (active) selectPanelTab(panel);
+            if (active) store.panels.selectTab(panel);
           }}
           onPanelDropOutside={({ panel, screenPoint }) => {
             if (desktopAvailable) {
-              void detachPanel(panel, getActiveWorkspaceId(), { screenPoint });
+              void store.panels.detach(panel, store.workspaces.activeWorkspaceId(), { screenPoint });
             }
           }}
           renderTab={(tab) => {
@@ -474,7 +449,7 @@ export function WorkspacePanelColumn() {
             const isPrimaryGroup = primaryGroupId === null || tab.group === primaryGroupId;
             const suffix = isPrimaryGroup ? "" : `-${tab.panel}`;
             const isSourceOpenHere = () =>
-              tab.panel === activeName() && isPanelSourceDrawerOpen();
+              tab.panel === activeName() && store.panels.isSourceDrawerOpen();
             return (
               <Toolbar
                 accessibilityLabel={L("Panel column actions", "面板栏操作")}
@@ -491,7 +466,7 @@ export function WorkspacePanelColumn() {
                     icon="plus"
                     size="sm"
                     label={L("New Workspace Panel", "新建工作区面板")}
-                    onPress={() => void createStarterPanel()}
+                    onPress={() => void store.panels.createStarter()}
                   />
                 </If>
                 <If when={desktopAvailable}>
@@ -500,7 +475,7 @@ export function WorkspacePanelColumn() {
                     icon="popout"
                     size="sm"
                     label={L("Open in standalone window", "脱离到独立窗口")}
-                    onPress={() => void detachPanel(tab.panel)}
+                    onPress={() => void store.panels.detach(tab.panel)}
                   />
                 </If>
                 <IconButton
@@ -511,10 +486,10 @@ export function WorkspacePanelColumn() {
                   label={L("Edit panel source", "编辑面板源码")}
                   onPress={() => {
                     if (isSourceOpenHere()) {
-                      closePanelSourceEditor();
+                      store.panels.closeSourceEditor();
                     } else {
-                      selectPanelTab(tab.panel);
-                      void openPanelSourceEditor(tab.panel);
+                      store.panels.selectTab(tab.panel);
+                      void store.panels.openSourceEditor(tab.panel);
                     }
                   }}
                 />
@@ -523,7 +498,7 @@ export function WorkspacePanelColumn() {
                   icon="refresh"
                   size="sm"
                   label={L("Reload panel", "重新加载面板")}
-                  onPress={() => void reloadPanel(tab.panel)}
+                  onPress={() => void store.panels.reload(tab.panel)}
                 />
                 <If when={isPrimaryGroup}>
                   <IconButton
@@ -532,7 +507,7 @@ export function WorkspacePanelColumn() {
                     size="sm"
                     label={L("Collapse panel column", "收起右侧面板栏")}
                     shortcut={actionShortcutLabel(APP_ACTIONS.togglePanels, "mod+\\")}
-                    onPress={togglePanelColumn}
+                    onPress={store.panels.toggleColumn}
                   />
                 </If>
               </Toolbar>
@@ -545,31 +520,31 @@ export function WorkspacePanelColumn() {
             return (
               <PanelBodyView
                 panelName={name}
-                snapshot={getPanelSnapshot(name, getActiveWorkspaceId())}
+                snapshot={store.panels.panelSnapshot(name, store.workspaces.activeWorkspaceId())}
                 errorText={panelErrorFor(name, meta())}
-                loading={isPanelKeyLoading(name, getActiveWorkspaceId())}
-                sourceOpen={isPrimaryActive() && isPanelSourceDrawerOpen()}
-                sourceDraft={getPanelSourceDraft()}
-                sourceDiagnostics={getPanelSourceDiagnostics()}
-                sourceSaving={isPanelSourceSaving()}
+                loading={store.panels.isKeyLoading(name, store.workspaces.activeWorkspaceId())}
+                sourceOpen={isPrimaryActive() && store.panels.isSourceDrawerOpen()}
+                sourceDraft={store.panels.sourceDraft()}
+                sourceDiagnostics={store.panels.sourceDiagnostics()}
+                sourceSaving={store.panels.isSourceSaving()}
                 testIdPrefix={isPrimaryActive() ? "panel" : `panel-${name}`}
                 scrollTestID={
                   isPrimaryActive()
                     ? "workspace-panel-scroll"
                     : `workspace-panel-scroll-${name}`
                 }
-                onDraftChange={setPanelSourceDraft}
+                onDraftChange={store.panels.setSourceDraft}
                 onOpenSource={() => {
-                  selectPanelTab(name);
-                  void openPanelSourceEditor(name);
+                  store.panels.selectTab(name);
+                  void store.panels.openSourceEditor(name);
                 }}
-                onCloseSource={closePanelSourceEditor}
-                onSaveSource={() => void savePanelSource(name, getPanelSourceDraft())}
-                onDelete={() => void deleteWorkspacePanel(name)}
-                onReload={() => void reloadPanel(name)}
-                onInvoke={(handlerId, val) => dispatchPanelUiEvent(name, handlerId, val)}
+                onCloseSource={store.panels.closeSourceEditor}
+                onSaveSource={() => void store.panels.saveSource(name, store.panels.sourceDraft())}
+                onDelete={() => void store.panels.remove(name)}
+                onReload={() => void store.panels.reload(name)}
+                onInvoke={(handlerId, val) => store.panels.dispatchUiEvent(name, handlerId, val)}
                 onViewportChange={(w, h) =>
-                  reportPanelViewport(name, getActiveWorkspaceId(), {
+                  store.panels.reportViewport(name, store.workspaces.activeWorkspaceId(), {
                     detached: false,
                     width: w,
                     height: h,

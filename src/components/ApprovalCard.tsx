@@ -2,7 +2,7 @@ import { cleanup, effect, type JSX, signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
 import { formatJsonPretty, hasEditedArgsDiff } from "../lib/statusFormat";
 import { formatDeadlineCountdown } from "../lib/time";
-import { decideApproval, getTools } from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type { ApprovalRequestRecord } from "../store/types";
 import {
   alpha,
@@ -43,6 +43,7 @@ export interface ApprovalCardProps {
 }
 
 export function ApprovalCard(props: ApprovalCardProps) {
+  const store = useWorkbenchStore();
   const reason = signal("");
   const busy = signal(false);
   const editingArgs = signal(false);
@@ -61,7 +62,7 @@ export function ApprovalCard(props: ApprovalCardProps) {
   cleanup(() => clearInterval(tick));
 
   const schemaFields = () => {
-    const tool = getTools().find((t) => t.name === props.approval.tool_name);
+    const tool = store.catalog.tools().find((t) => t.name === props.approval.tool_name);
     return inferFieldsFromJsonSchema(tool?.parameters);
   };
 
@@ -121,7 +122,7 @@ export function ApprovalCard(props: ApprovalCardProps) {
 
     busy.set(true);
     try {
-      await decideApproval(
+      await store.runs.decideApproval(
         props.approval.approval_id,
         approved,
         reason().trim() || undefined,

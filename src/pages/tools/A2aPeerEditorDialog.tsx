@@ -1,10 +1,6 @@
 import { effect, Scroll, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import {
-  getSelectedToolsFile,
-  getToolConfigFiles,
-  upsertA2aPeer,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { A2aPeerConfig } from "../../store/types";
 import {
   AdvancedSection,
@@ -29,6 +25,7 @@ export function A2aPeerEditorDialog(props: {
   onOpenChange: (open: boolean) => void;
   onSaved?: (peerName: string, isNew: boolean) => void;
 }) {
+  const store = useWorkbenchStore();
   const name = signal("");
   const agentId = signal("");
   const url = signal("");
@@ -46,9 +43,9 @@ export function A2aPeerEditorDialog(props: {
   effect(() => {
     if (!props.open) return;
     const init = props.initial;
-    const preferredFile = getSelectedToolsFile().startsWith("global:")
+    const preferredFile = store.catalog.selectedToolsFile().startsWith("global:")
       ? "config/tools.yaml"
-      : getSelectedToolsFile();
+      : store.catalog.selectedToolsFile();
     name.set(init?.name ?? "");
     agentId.set(init?.agent_id ?? "");
     url.set(init?.url ?? "");
@@ -160,7 +157,7 @@ export function A2aPeerEditorDialog(props: {
     saving.set(true);
     errorText.set(null);
     try {
-      await upsertA2aPeer(payload, props.initial?.name);
+      await store.catalog.upsertA2aPeer(payload, props.initial?.name);
       props.onSaved?.(trimmedName, !props.initial);
       props.onOpenChange(false);
     } catch (err) {
@@ -237,12 +234,13 @@ export function A2aPeerEditorDialog(props: {
           testID="a2a-peer-advanced-section"
         >
           <View style={{ gap: 12 }}>
-            <If when={getToolConfigFiles().length > 1}>
+            <If when={store.catalog.toolConfigFiles().length > 1}>
               <Field label={L("Config file", "所在配置文件")}>
                 <SelectField
                   size="sm"
                   value={sourceFile()}
-                  items={getToolConfigFiles()
+                  items={store.catalog
+                    .toolConfigFiles()
                     .filter((f) => !f.startsWith("global:"))
                     .map((f) => ({ value: f, title: f }))}
                   onChange={(v) => {

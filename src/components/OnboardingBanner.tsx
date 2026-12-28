@@ -1,14 +1,7 @@
 import { signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
 import { setCustomizeTabActive, setOnboardingDismissed } from "../lib/preferences";
-import {
-  closeWorkflowEditor,
-  getActiveWorkspaceId,
-  getWorkflows,
-  selectSection,
-  setSettingsTab,
-  startWorkflowRun,
-} from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import {
   alpha,
   Appear,
@@ -23,10 +16,11 @@ import {
 } from "../ui";
 
 export function OnboardingBanner() {
+  const store = useWorkbenchStore();
   const launchingDemo = signal(false);
 
   const starterWorkflow = () => {
-    const list = getWorkflows();
+    const list = store.workflows.items();
     return list.find((w) => w.name === "after_sale_qa") ?? list[0] ?? null;
   };
 
@@ -50,8 +44,8 @@ export function OnboardingBanner() {
           );
         }
       }
-      await startWorkflowRun({
-        workspaceId: getActiveWorkspaceId(),
+      await store.runs.startRun({
+        workspaceId: store.workspaces.activeWorkspaceId(),
         workflowName: wf.name,
         input,
         source: "studio",
@@ -70,13 +64,13 @@ export function OnboardingBanner() {
 
   const handleOpenModels = () => {
     setCustomizeTabActive(false);
-    setSettingsTab("models");
-    selectSection("settings");
+    store.shell.setSettingsTab("models");
+    store.shell.selectSection("settings");
   };
 
   const handleOpenWorkflows = () => {
-    selectSection("workflows");
-    closeWorkflowEditor();
+    store.shell.selectSection("workflows");
+    store.workflows.closeEditor();
   };
 
   return (

@@ -6,7 +6,7 @@ import {
   splitCommandLine,
   suggestToolNameFromCommand,
 } from "../lib/shellSplit";
-import { upsertMcpServer } from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type { McpServerConfig } from "../store/types";
 import {
   Button,
@@ -24,6 +24,7 @@ export function McpEditorDialog(props: {
   onOpenChange: (open: boolean) => void;
   onSaved?: (serverName: string, isNew: boolean) => void;
 }) {
+  const store = useWorkbenchStore();
   const sectionTab = signal<"connection" | "options">("connection");
   const name = signal("");
   const transport = signal<"stdio" | "streamable_http">("stdio");
@@ -156,7 +157,7 @@ export function McpEditorDialog(props: {
 
     saving.set(true);
     try {
-      await upsertMcpServer(payload, props.initial?.name);
+      await store.catalog.upsertMcpServer(payload, props.initial?.name);
       props.onSaved?.(serverName, !props.initial);
       props.onOpenChange(false);
     } catch (err) {

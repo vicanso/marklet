@@ -1,9 +1,11 @@
 import { L } from "../../lib/i18n";
-import { introspectWorkspaceConnection, upsertConnection } from "../../store/appStore";
 import type { ConnectionAccess, SqlAdhocConfig, SqlDriver } from "../../store/types";
+import type { WorkbenchStore } from "../../store/workbenchStore";
 import { validateConnectionDraft } from "./connectionHelpers";
 
-export async function runSqlSchemaIntrospection(opts: {
+export async function runSqlSchemaIntrospection(
+  store: WorkbenchStore,
+  opts: {
   name: string;
   description: string;
   access: ConnectionAccess;
@@ -72,8 +74,8 @@ export async function runSqlSchemaIntrospection(opts: {
         error ?? L("Fix SQL connection fields before introspecting.", "请先修正 SQL 连接字段。"),
       );
     }
-    await upsertConnection(payload, opts.savedOriginalName);
+    await store.catalog.upsertConnection(payload, opts.savedOriginalName);
     opts.onSavedName(payload.name);
   }
-  return introspectWorkspaceConnection(trimmedName);
+  return store.catalog.introspectWorkspaceConnection(trimmedName);
 }

@@ -1,50 +1,11 @@
 import { computed, effect, reduceMotion, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { OnboardingBanner } from "../components/OnboardingBanner";
 import { L } from "../lib/i18n";
-import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
+import { getLastOverviewVisitAt, getOnboardingDismissed, getUiDensity } from "../lib/preferences";
 import { formatCompactTokens, formatMoney } from "../lib/statusFormat";
 import { formatDuration } from "../lib/time";
-import {
-  closeWorkflowEditor,
-  getActiveWorkspaceId,
-  getOverviewFocusTarget,
-  getOverviewHealthyAutoruns,
-  getOverviewProblems,
-  getOverviewSince,
-  getOverviewVisitBaseline,
-  getPendingApprovals,
-  getPendingHumanInputs,
-  getRuns,
-  getServiceStatuses,
-  getStatsOverview,
-  getStatsRange,
-  getStatsScope,
-  getWorkflows,
-  isBooted,
-  isSidebarOpen,
-  isStatsLoading,
-  openEvolveDialog,
-  openRevisionsDialog,
-  refreshApprovals,
-  refreshHumanInputs,
-  refreshKnowledgeGaps,
-  refreshOverviewProblems,
-  refreshOverviewSince,
-  refreshSchedules,
-  refreshServices,
-  refreshStats,
-  restartManagedService,
-  selectSection,
-  setNewRunModalOpen,
-  setOverviewFocusTarget,
-  setSidebarOpen,
-  setStatsRange,
-  setStatsScope,
-  setToolsTab,
-  setWorkflowDirectoryFilter,
-} from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type {
-  ApprovalRequestRecord,
   ManagedServiceStatus,
   StatsRange,
   StatsScope,
@@ -90,6 +51,7 @@ import { OverviewProblemWorkflowsSection } from "./overview/OverviewProblemWorkf
 import { OverviewSinceLastVisitSection } from "./overview/OverviewSinceLastVisitSection";
 
 export function OverviewPage() {
+  const store = useWorkbenchStore();
   const serviceActionId = signal<string | null>(null);
   const usageCostOpen = signal(false);
   const scrollY = signal(0);
@@ -97,49 +59,36 @@ export function OverviewPage() {
   let problemsSectionRef: ViewRef | null = null;
 
   effect(() => {
-    void getActiveWorkspaceId();
-    void getStatsScope();
-    void refreshOverviewProblems();
-    void refreshOverviewSince();
+    void store.workspaces.activeWorkspaceId();
+    void store.catalog.statsScope();
+    void store.catalog.refreshOverviewProblems();
+    void store.catalog.refreshOverviewSince();
   });
 
   effect(() => {
-    if (getOverviewFocusTarget() === "problems") {
-      setOverviewFocusTarget(null);
+    if (store.catalog.overviewFocusTarget() === "problems") {
+      store.catalog.setOverviewFocusTarget(null);
       queueMicrotask(() => {
         problemsSectionRef?.reveal({ vertical: "start", animated: !reduceMotion() });
       });
     }
   });
 
-  const stats = () => getStatsOverview();
+  const stats = () => store.catalog.statsOverview();
   const compact = () => getUiDensity() === "compact";
-  const scopeMatches = (workspaceId: string) =>
-    getStatsScope() !== "workspace" || workspaceId === getActiveWorkspaceId();
-
-  const pendingApprovals = (): ApprovalRequestRecord[] => {
-    const live = getPendingApprovals();
-    if (isBooted() || live.length > 0) {
-      return live.filter((apr) => scopeMatches(apr.workspace_id));
-    }
-    return (stats()?.pending_approvals ?? []).filter((apr) => scopeMatches(apr.workspace_id));
-  };
-
-  const pendingHumanInputs = () =>
-    getPendingHumanInputs().filter((req) => scopeMatches(req.workspace_id));
 
   const dailyPoints = () => (stats()?.daily ?? []).slice(-14);
   const modelRows = () => stats()?.by_model ?? [];
   const workflowRows = () => stats()?.by_workflow ?? [];
 
-  const services = () => getServiceStatuses();
+  const services = () => store.catalog.serviceStatuses();
   const crashedServices = () => services().filter((s) => s.state === "crashed");
   const suspendedProblems = () =>
-    getOverviewProblems().filter((p) => p.kind === "autorun_suspended");
+    (store.catalog.overviewProblems()?.problems ?? []).filter((p) => p.kind === "autorun_suspended");
 
   const budgetByWorkflowName = () => {
     const map: Record<string, TokenBudgetStatus> = {};
-    for (const wf of getWorkflows()) {
+    for (const wf of store.workflows.items()) {
       if (wf.token_budget_status?.enabled) {
         map[wf.name] = wf.token_budget_status;
       }
@@ -238,13 +187,13 @@ export function OverviewPage() {
     !getOnboardingDismissed() &&
     stats() !== null &&
     stats()!.total_runs === 0 &&
-    getRuns().length === 0;
+    store.runs.runs().length === 0;
 
   const handleRestartService = async (svc: ManagedServiceStatus) => {
     if (serviceActionId()) return;
     serviceActionId.set(svc.id);
     try {
-      await restartManagedService(svc.id, svc.workspace_id);
+      await store.catalog.restartManagedService(svc.id, svc.workspace_id);
       pushToast({
         title: L(`Restarted service ${svc.name || svc.id}`, `已重启服务 ${svc.name || svc.id}`),
         tone: "success",
@@ -262,26 +211,26 @@ export function OverviewPage() {
   };
 
   const handleManageServices = () => {
-    setToolsTab("services");
-    selectSection("tools");
+    store.catalog.setToolsTab("services");
+    store.shell.selectSection("tools");
   };
 
   const handleManageAutorun = () => {
-    setWorkflowDirectoryFilter("autorun");
-    selectSection("workflows");
-    closeWorkflowEditor();
+    store.workflows.setDirectoryFilter("autorun");
+    store.shell.selectSection("workflows");
+    store.workflows.closeEditor();
   };
 
   const handleRefreshOverview = () => {
     void Promise.all([
-      refreshStats(),
-      refreshSchedules(),
-      refreshServices(),
-      refreshKnowledgeGaps(),
-      refreshApprovals(),
-      refreshHumanInputs(),
-      refreshOverviewProblems(),
-      refreshOverviewSince(),
+      store.catalog.refreshStats(),
+      store.catalog.refreshSchedules(),
+      store.catalog.refreshServices(),
+      store.quality.refreshKnowledgeGaps(),
+      store.runs.refreshApprovals(),
+      store.runs.refreshHumanInputs(),
+      store.catalog.refreshOverviewProblems(),
+      store.catalog.refreshOverviewSince(),
     ]);
   };
 
@@ -309,7 +258,7 @@ export function OverviewPage() {
                 >
                   {L("Workspace Workbench", "工作台概览")}
                 </Text>
-                <If when={isStatsLoading()}>
+                <If when={store.catalog.statsLoading()}>
                   <Text style={{ fontSize: 12, color: colors.faint }}>
                     {L("Updating…", "更新中…")}
                   </Text>
@@ -338,14 +287,11 @@ export function OverviewPage() {
           </If>
 
           {/* 1. Needs me (Accordion items collapsed by default, sorted soonest deadline first) */}
-          <OverviewNeedsMeSection
-            pendingApprovals={pendingApprovals()}
-            pendingHumanInputs={pendingHumanInputs()}
-          />
+          <OverviewNeedsMeSection />
 
           {/* 2. Problem workflows (state-derived, 1 row per Workflow, no dismiss) */}
           <OverviewProblemWorkflowsSection
-            problems={getOverviewProblems()}
+            problems={store.catalog.overviewProblems()?.problems ?? []}
             sectionRef={(r) => {
               problemsSectionRef = r;
             }}
@@ -405,7 +351,7 @@ export function OverviewPage() {
                       testID="overview-suspended-evolve-btn"
                       onPress={() => {
                         const target = primary();
-                        openEvolveDialog({
+                        store.evolution.openEvolveDialog({
                           workspaceId: target.workspace_id,
                           workflowName: target.workflow_name,
                           seedRunId: target.latest_trace_id ?? undefined,
@@ -429,7 +375,7 @@ export function OverviewPage() {
                       testID="overview-suspended-revisions-btn"
                       onPress={() => {
                         const target = primary();
-                        openRevisionsDialog({
+                        store.evolution.openRevisionsDialog({
                           workspaceId: target.workspace_id,
                           workflowName: target.workflow_name,
                         });
@@ -443,8 +389,8 @@ export function OverviewPage() {
 
           {/* 3. Since last visit (Button counts + notable event rows) */}
           <OverviewSinceLastVisitSection
-            summary={getOverviewSince()}
-            visitBaseline={getOverviewVisitBaseline()}
+            summary={store.catalog.overviewSince()}
+            visitBaseline={getLastOverviewVisitAt()}
           />
 
           {/* 4. Quality (30-day Feedback & Knowledge Gaps) */}
@@ -452,7 +398,7 @@ export function OverviewPage() {
 
           {/* 5. Healthy auto-runs (collapsed by default with count) */}
           <OverviewHealthyAutorunsSection
-            items={getOverviewHealthyAutoruns()}
+            items={store.catalog.overviewProblems()?.healthy_autoruns ?? []}
             onManageAutorun={handleManageAutorun}
           />
 
@@ -577,29 +523,29 @@ export function OverviewPage() {
         floating
         scrolled={isScrolled()}
         title={L("Overview", "概览")}
-        sidebarOpen={isSidebarOpen()}
-        onOpenSidebar={() => setSidebarOpen(true)}
+        sidebarOpen={store.shell.sidebarOpen()}
+        onOpenSidebar={() => store.shell.setSidebarOpen(true)}
       >
         <>
           <Segmented
             size="small"
-            value={getStatsRange()}
+            value={store.catalog.statsRange()}
             options={[
               { value: "today", label: L("Today", "今天"), testID: "overview-range-today" },
               { value: "7d", label: L("7d", "7天"), testID: "overview-range-7d" },
               { value: "30d", label: L("30d", "30天"), testID: "overview-range-30d" },
               { value: "all", label: L("All", "全部"), testID: "overview-range-all" },
             ]}
-            onChange={(v) => void setStatsRange(v as StatsRange)}
+            onChange={(v) => void store.catalog.setStatsRange(v as StatsRange)}
           />
           <Segmented
             size="small"
-            value={getStatsScope()}
+            value={store.catalog.statsScope()}
             options={[
               { value: "workspace", label: L("Workspace", "当前工作区"), testID: "overview-scope-workspace" },
               { value: "all", label: L("All", "全部工作区"), testID: "overview-scope-all" },
             ]}
-            onChange={(v) => void setStatsScope(v as StatsScope)}
+            onChange={(v) => void store.catalog.setStatsScope(v as StatsScope)}
           />
           <IconButton
             icon="refresh"
@@ -613,7 +559,7 @@ export function OverviewPage() {
             icon="plus"
             label={L("New run", "新建运行")}
             testID="overview-new-run-btn"
-            onPress={() => setNewRunModalOpen(true)}
+            onPress={() => store.shell.setNewRunModalOpen(true)}
           />
         </>
       </PageBar>

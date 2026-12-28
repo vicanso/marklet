@@ -8,17 +8,7 @@ import { TokenBudgetMeter } from "../../components/TokenBudgetView";
 import { StepDebugInspector } from "../../components/workflow-builder/inspector/StepDebugInspector";
 import { L } from "../../lib/i18n";
 import { isTerminalRunStatus } from "../../lib/statusFormat";
-import {
-  cancelRun,
-  getActiveWorkspaceId,
-  getSelectedWorkflowName,
-  getStreamingText,
-  getWorkflowDetail,
-  openRunDetail,
-  refreshWorkspaceTests,
-  saveRunAsEvalCase,
-  saveRunAsTestCase,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { RunDetail, StepDefinition } from "../../store/types";
 import {
   alpha,
@@ -58,14 +48,15 @@ export interface WorkflowRunAndTestsPaneProps {
 }
 
 export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
+  const store = useWorkbenchStore();
   const cancelling = signal(false);
   const savingTest = signal(false);
   const savingEval = signal(false);
 
-  const hasConversation = () => Boolean(getWorkflowDetail()?.parsed?.conversation);
+  const hasConversation = () => Boolean(store.workflows.selectedWorkflow()?.parsed?.conversation);
 
   const currentWfCanonicalName = () =>
-    getWorkflowDetail()?.parsed?.name || getSelectedWorkflowName() || "";
+    store.workflows.selectedWorkflow()?.parsed?.name || store.workflows.selectedWorkflowName() || "";
 
   const runBlockedReason = (): string | undefined => {
     if (props.errorCount > 0) {
@@ -74,7 +65,7 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
         `无法运行：请先修复 ${props.errorCount} 个校验错误。`,
       );
     }
-    if (!getSelectedWorkflowName()) {
+    if (!store.workflows.selectedWorkflowName()) {
       return L("Select or save a workflow first.", "请先选择或保存工作流。");
     }
     return undefined;
@@ -85,7 +76,7 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
     if (!traceId || cancelling()) return;
     cancelling.set(true);
     try {
-      await cancelRun(traceId);
+      await store.runs.cancelRun(traceId);
     } catch (err) {
       pushToast({
         title: L("Failed to cancel run", "中止运行失败"),
@@ -102,8 +93,8 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
     if (!traceId || savingTest()) return;
     savingTest.set(true);
     try {
-      const saved = await saveRunAsTestCase(traceId);
-      void refreshWorkspaceTests(getActiveWorkspaceId());
+      const saved = await store.quality.saveRunAsTestCase(traceId);
+      void store.quality.refreshWorkspaceTests(store.workspaces.activeWorkspaceId());
       pushToast({
         title: L("Saved as test case", "已保存为测试用例"),
         description: saved.case_name,
@@ -127,7 +118,7 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
     if (!detail || !wf || savingEval()) return;
     savingEval.set(true);
     try {
-      const saved = await saveRunAsEvalCase(wf, detail.run.trace_id);
+      const saved = await store.quality.saveRunAsEvalCase(wf, detail.run.trace_id);
       pushToast({
         title: L("Added to eval suite", "已加入评测集"),
         description: saved.case_id,
@@ -156,6 +147,8 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
   return (
     <DebugPaneBody
       props={props}
+      selectedWorkflowName={store.workflows.selectedWorkflowName()}
+      workflowDetail={store.workflows.selectedWorkflow()}
       hasConversation={hasConversation}
       currentWfCanonicalName={currentWfCanonicalName}
       runBlockedReason={runBlockedReason}
@@ -164,6 +157,7 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
       savingEval={savingEval}
       canSaveLiveRun={liveRunToShow}
       onCancel={() => void handleCancelLiveRun()}
+      onOpenRunDetail={(tid) => void store.shell.openRunDetail(tid)}
       onSaveAsTest={() => void handleSaveAsTest()}
       onAddToEval={() => void handleAddToEval()}
     />
@@ -172,6 +166,8 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
 
 function DebugPaneBody(p: {
   props: WorkflowRunAndTestsPaneProps;
+  selectedWorkflowName: string | null;
+  workflowDetail: ReturnType<ReturnType<typeof useWorkbenchStore>["workflows"]["selectedWorkflow"]>;
   hasConversation: () => boolean;
   currentWfCanonicalName: () => string;
   runBlockedReason: () => string | undefined;
@@ -180,6 +176,7 @@ function DebugPaneBody(p: {
   savingEval: () => boolean;
   canSaveLiveRun: () => RunDetail | null;
   onCancel: () => void;
+  onOpenRunDetail: (traceId: string) => void;
   onSaveAsTest: () => void;
   onAddToEval: () => void;
 }) {
@@ -252,8 +249,8 @@ function DebugPaneBody(p: {
                 }
               >
                 <WorkflowChatPanel
-                  workflowName={getSelectedWorkflowName()}
-                  detail={getWorkflowDetail()}
+                  workflowName={p.selectedWorkflowName}
+                  detail={p.workflowDetail}
                 />
               </If>
             </If>
@@ -282,7 +279,7 @@ function DebugPaneBody(p: {
                       onChange={(v) => {
                         if (v === "json") {
                           const payload = buildPayloadFromSchemaValues(
-                            getWorkflowDetail()?.inputs ?? [],
+                            p.workflowDetail?.inputs ?? [],
                             p.props.formFields,
                           );
                           p.props.onChangeRawJson(JSON.stringify(payload, null, 2));
@@ -293,7 +290,7 @@ function DebugPaneBody(p: {
                   </View>
 
                   <TokenBudgetMeter
-                    status={getWorkflowDetail()?.token_budget_status}
+                    status={p.workflowDetail?.token_budget_status}
                     compact
                     testID="wf-runner-budget-strip"
                   />
@@ -310,11 +307,11 @@ function DebugPaneBody(p: {
                     }
                   >
                     <SchemaInputForm
-                      fields={getWorkflowDetail()?.inputs ?? []}
+                      fields={p.workflowDetail?.inputs ?? []}
                       values={p.props.formFields}
                       onChange={p.props.onChangeFormFields}
                       defaultsToggleTestID="wf-runner-defaults-toggle"
-                      resetKey={getWorkflowDetail()?.name ?? null}
+                      resetKey={p.workflowDetail?.name ?? null}
                       compact
                       emptyText={L(
                         "No input fields inferred; switch to JSON if passing custom arguments.",
@@ -385,7 +382,7 @@ function DebugPaneBody(p: {
                         grow
                         label={L("Save as Quick-Run Preset", "存为快捷运行预设")}
                         testID="wf-save-preset-btn"
-                        disabled={!getSelectedWorkflowName()}
+                        disabled={!p.selectedWorkflowName}
                         onPress={p.props.onOpenSavePreset}
                       />
                     </View>
@@ -396,14 +393,13 @@ function DebugPaneBody(p: {
                       <>
                         <Separator />
                         <RunExecutionView
-                          detail={detail()}
-                          streamingText={getStreamingText(detail().run.trace_id)}
+                          traceId={detail().run.trace_id}
                           compact
                           showHeader
                           onCancel={p.onCancel}
                           cancelling={p.cancelling()}
                           cancelTestID="wf-live-cancel-btn"
-                          onOpenDetail={() => void openRunDetail(detail().run.trace_id)}
+                          onOpenDetail={() => p.onOpenRunDetail(detail().run.trace_id)}
                           openDetailTestID="wf-live-open-detail-btn"
                           outputSectionTestID="wf-live-output-section"
                         />

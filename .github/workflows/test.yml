@@ -198,4 +198,4 @@ jobs:
           cargo run -p marklet-cli --features sql-remote -- check --workspace examples/data-qa-workspace
           tmp_home="$(mktemp -d)"
           trap 'rm -rf "$tmp_home"' EXIT
-          MARKLET_HOME="$tmp_home" MARKLET_FORCE_INPROCESS=1 MARKLET_DISABLE_HTTP_BIND=1 MARKLET_KEEP_ENGINE_ALIVE=1 nsh test ./App.test.tsx
+          MARKLET_HOME="$tmp_home" MARKLET_FORCE_INPROCESS=1 MARKLET_DISABLE_HTTP_BIND=1 MARKLET_KEEP_ENGINE_ALIVE=1 nsh test ./App.test.tsx $(find src -name '*.test.ts' -o -name '*.test.tsx' | sort)

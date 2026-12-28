@@ -1,18 +1,7 @@
 import { Clipboard, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { getQuickRunPresets, upsertQuickRunPreset } from "../lib/preferences";
-import {
-  getActiveWorkspaceId,
-  getLastQuickRunWorkflow,
-  getQuickRunLaunchIntent,
-  getWorkflowDetail,
-  getWorkflows,
-  isNewRunModalOpen,
-  openWorkflow,
-  setLastQuickRunWorkflow,
-  setNewRunModalOpen,
-  startWorkflowRun,
-} from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type { InferredInputField } from "../store/types";
 import {
   alpha,
@@ -36,6 +25,7 @@ import {
 } from "./SchemaInputForm";
 
 export function NewRunDialog() {
+  const store = useWorkbenchStore();
   const chosenWorkflow = signal<string | null>(null);
   const selectedPresetId = signal<string | null>(null);
   const mode = signal<"form" | "json">("form");
@@ -52,9 +42,9 @@ export function NewRunDialog() {
   let lastAppliedIntentSeq = -1;
 
   const inputs = (): InferredInputField[] => {
-    const det = getWorkflowDetail();
+    const det = store.workflows.selectedWorkflow();
     if (det && det.name === chosenWorkflow()) return det.inputs;
-    return getWorkflows().find((w) => w.name === chosenWorkflow())?.inputs ?? [];
+    return store.workflows.items().find((w) => w.name === chosenWorkflow())?.inputs ?? [];
   };
 
   const applyValueMapToForm = (fields: InferredInputField[], patch: Record<string, unknown>) => {
@@ -219,7 +209,7 @@ export function NewRunDialog() {
   };
 
   effect(() => {
-    if (!isNewRunModalOpen()) {
+    if (!store.shell.isNewRunModalOpen()) {
       savingPresetOpen.set(false);
       selectedPresetId.set(null);
       pendingPresetInput.set(null);
@@ -227,8 +217,8 @@ export function NewRunDialog() {
       lastAppliedIntentSeq = -1;
       return;
     }
-    const list = getWorkflows();
-    const intent = getQuickRunLaunchIntent();
+    const list = store.workflows.items();
+    const intent = store.shell.quickRunLaunchIntent();
     if (intent && (intent.seq ?? 0) !== lastAppliedIntentSeq) {
       lastAppliedIntentSeq = intent.seq ?? 0;
       if (intent.input) {
@@ -238,7 +228,7 @@ export function NewRunDialog() {
         pendingClipboardFill.set(true);
       }
       const requested = intent.workflow?.trim() || null;
-      const remembered = getLastQuickRunWorkflow();
+      const remembered = store.shell.lastQuickRunWorkflow();
       const validRemembered =
         remembered && list.some((w) => w.name === remembered) ? remembered : null;
       const target =
@@ -249,29 +239,29 @@ export function NewRunDialog() {
         null;
       if (target && target !== untracked(chosenWorkflow)) {
         chosenWorkflow.set(target);
-        void openWorkflow(target);
-      } else if (target && untracked(getWorkflowDetail)?.name !== target) {
-        void openWorkflow(target);
+        void store.workflows.open(target);
+      } else if (target && untracked(store.workflows.selectedWorkflow)?.name !== target) {
+        void store.workflows.open(target);
       }
       return;
     }
 
-    const remembered = getLastQuickRunWorkflow();
+    const remembered = store.shell.lastQuickRunWorkflow();
     const validRemembered =
       remembered && list.some((w) => w.name === remembered) ? remembered : null;
     const current = untracked(chosenWorkflow) ?? validRemembered ?? list[0]?.name ?? null;
     if (current && current !== untracked(chosenWorkflow)) {
       chosenWorkflow.set(current);
-      void openWorkflow(current);
-    } else if (current && getWorkflowDetail()?.name !== current) {
-      void openWorkflow(current);
+      void store.workflows.open(current);
+    } else if (current && store.workflows.selectedWorkflow()?.name !== current) {
+      void store.workflows.open(current);
     }
   });
 
   effect(() => {
-    if (!isNewRunModalOpen()) return;
-    const _intentSeq = getQuickRunLaunchIntent()?.seq ?? 0;
-    const det = getWorkflowDetail();
+    if (!store.shell.isNewRunModalOpen()) return;
+    const _intentSeq = store.shell.quickRunLaunchIntent()?.seq ?? 0;
+    const det = store.workflows.selectedWorkflow();
     if (!det || det.name !== chosenWorkflow()) return;
     const override = untracked(pendingPresetInput);
     const defaults = initSchemaFormValues(det.inputs, override ?? undefined);
@@ -291,7 +281,7 @@ export function NewRunDialog() {
     pendingPresetInput.set(null);
     chosenWorkflow.set(wfName);
     if (wfName) {
-      void openWorkflow(wfName);
+      void store.workflows.open(wfName);
     }
   };
 
@@ -303,13 +293,13 @@ export function NewRunDialog() {
     pendingPresetInput.set(preset.input);
     chosenWorkflow.set(preset.workflow);
     const wfInputs =
-      getWorkflowDetail()?.name === preset.workflow
-        ? getWorkflowDetail()!.inputs
-        : getWorkflows().find((w) => w.name === preset.workflow)?.inputs ?? [];
+      store.workflows.selectedWorkflow()?.name === preset.workflow
+        ? store.workflows.selectedWorkflow()!.inputs
+        : store.workflows.items().find((w) => w.name === preset.workflow)?.inputs ?? [];
     const filled = initSchemaFormValues(wfInputs, preset.input);
     fieldValues.set(filled);
     rawJson.set(JSON.stringify(preset.input ?? {}, null, 2));
-    void openWorkflow(preset.workflow);
+    void store.workflows.open(preset.workflow);
   };
 
   const readCurrentPayload = (): Record<string, unknown> | null => {
@@ -382,16 +372,16 @@ export function NewRunDialog() {
 
     running.set(true);
     try {
-      await startWorkflowRun({
-        workspaceId: getActiveWorkspaceId(),
+      await store.runs.startRun({
+        workspaceId: store.workspaces.activeWorkspaceId(),
         workflowName: wfName,
         input: payload,
         source: "studio",
         origin: "manual",
         switchToSessions: true,
       });
-      setLastQuickRunWorkflow(wfName);
-      setNewRunModalOpen(false);
+      store.shell.setLastQuickRunWorkflow(wfName);
+      store.shell.setNewRunModalOpen(false);
     } catch (err) {
       pushToast({
         title: L("Failed to start workflow", "启动工作流失败"),
@@ -404,7 +394,7 @@ export function NewRunDialog() {
   };
 
   const workflowOptions = () =>
-    getWorkflows().map((w) => {
+    store.workflows.items().map((w) => {
       const displayTitle = ((w as { title?: string | null }).title ?? "").trim() || w.name;
       return {
         value: w.name,
@@ -420,7 +410,7 @@ export function NewRunDialog() {
 
   return (
     <ModalDialog
-      open={isNewRunModalOpen()}
+      open={store.shell.isNewRunModalOpen()}
       testID="new-run-dialog"
       width={540}
       title={L("Start Workflow Run", "启动工作流运行")}
@@ -428,7 +418,7 @@ export function NewRunDialog() {
         "Pick a workflow and fill in its inputs to start an isolated run.",
         "选择工作流并填写输入参数，发起一次独立上下文运行。",
       )}
-      onOpenChange={(open) => setNewRunModalOpen(open)}
+      onOpenChange={(open) => store.shell.setNewRunModalOpen(open)}
     >
       <View style={{ gap: 14 }}>
         <If when={getQuickRunPresets().length > 0}>
@@ -514,7 +504,7 @@ export function NewRunDialog() {
               onSubmit={() => void handleRun()}
               testIdPrefix="new-run-field"
               defaultsToggleTestID="new-run-defaults-toggle"
-              resetKey={isNewRunModalOpen() ? chosenWorkflow() : null}
+              resetKey={store.shell.isNewRunModalOpen() ? chosenWorkflow() : null}
             />
           </Scroll>
         </If>
@@ -569,7 +559,7 @@ export function NewRunDialog() {
             onPress={handleOpenSavePreset}
           />
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Button variant="ghost" label={L("Cancel", "取消")} onPress={() => setNewRunModalOpen(false)} />
+            <Button variant="ghost" label={L("Cancel", "取消")} onPress={() => store.shell.setNewRunModalOpen(false)} />
             <Button
               variant="primary"
               icon="play"

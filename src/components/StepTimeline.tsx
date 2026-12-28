@@ -9,7 +9,7 @@ import {
 } from "../lib/statusFormat";
 import { formatDuration } from "../lib/time";
 import { stepTypeLabel } from "../lib/workflowI18n";
-import { fetchRunDetail } from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type {
   RunDetail,
   RunOrigin,
@@ -196,6 +196,7 @@ const MAX_CALL_TREE_DEPTH = 6;
 
 /** Expandable nested call tree of child workflow runs attached to a step or parent run. */
 export function ChildRunsCallTree(props: ChildRunsCallTreeProps): JSX.Element {
+  const store = useWorkbenchStore();
   const expandedIds = signal<Record<string, boolean>>({});
   const loadedDetails = signal<Record<string, RunDetail>>({});
   const loadingIds = signal<Record<string, boolean>>({});
@@ -230,7 +231,7 @@ export function ChildRunsCallTree(props: ChildRunsCallTreeProps): JSX.Element {
     if (!next || loadedDetails()[traceId] || loadingIds()[traceId]) return;
     loadingIds.update((prev) => ({ ...prev, [traceId]: true }));
     try {
-      const fetcher = props.fetchChildDetail ?? fetchRunDetail;
+      const fetcher = props.fetchChildDetail ?? ((id: string) => store.runs.fetchDetail(id));
       const detail = await fetcher(traceId);
       loadedDetails.update((prev) => ({ ...prev, [traceId]: detail }));
     } catch {

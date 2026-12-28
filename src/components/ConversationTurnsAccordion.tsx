@@ -1,11 +1,7 @@
 import { effect, reduceMotion, signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
 import { formatLocalClock } from "../lib/time";
-import {
-  fetchWorkflowConversation,
-  getConversationRevision,
-  openRunDetail,
-} from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type { ConversationTurnView } from "../store/types";
 import {
   Accordion,
@@ -70,6 +66,7 @@ export function formatConversationValuePreview(value: unknown, maxChars = 220): 
 }
 
 export function ConversationTurnsAccordion(props: ConversationTurnsAccordionProps) {
+  const store = useWorkbenchStore();
   const fetchedTurns = signal<ConversationTurnView[] | null>(null);
   const loading = signal(false);
   const loadError = signal<string | null>(null);
@@ -87,7 +84,7 @@ export function ConversationTurnsAccordion(props: ConversationTurnsAccordionProp
     const convKey = props.conversationKey.trim();
     // Subscribe to run/conversation lifecycle updates and active trace changes.
     void props.currentTraceId;
-    void getConversationRevision();
+    void store.workflows.conversationRevision();
     if (!wsId || !owner || !convKey) {
       fetchedTurns.set([]);
       loading.set(false);
@@ -96,7 +93,8 @@ export function ConversationTurnsAccordion(props: ConversationTurnsAccordionProp
     const seq = ++requestSeq;
     loading.set(true);
     loadError.set(null);
-    void fetchWorkflowConversation(owner, convKey, wsId)
+    void store.conversations
+      .fetch(owner, convKey, wsId)
       .then((res) => {
         if (seq !== requestSeq) return;
         fetchedTurns.set(Array.isArray(res.turns) ? res.turns : []);
@@ -258,7 +256,7 @@ export function ConversationTurnsAccordion(props: ConversationTurnsAccordionProp
                         onPress={() =>
                           props.onOpenTurnRun
                             ? props.onOpenTurnRun(turn().run_id)
-                            : void openRunDetail(turn().run_id)
+                            : void store.shell.openRunDetail(turn().run_id)
                         }
                       />
                     </View>

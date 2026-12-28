@@ -1,13 +1,7 @@
 import { effect, signal, Text, View } from "nsh";
 import { pickWorkspaceDirectory } from "../lib/desktopFiles";
 import { L } from "../lib/i18n";
-import {
-  createWorkspace,
-  getDefaultWorkspacesDir,
-  isNewWorkspaceModalOpen,
-  refreshWorkspacesList,
-  setNewWorkspaceModalOpen,
-} from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import {
   Button,
   colors,
@@ -30,6 +24,7 @@ function previewWorkspaceSlug(rawName: string): string {
 }
 
 export function NewWorkspaceDialog() {
+  const store = useWorkbenchStore();
   const name = signal("");
   const template = signal<"blank" | "starter">("blank");
   const customPathOpen = signal(false);
@@ -39,7 +34,7 @@ export function NewWorkspaceDialog() {
 
   let wasOpen = false;
   effect(() => {
-    const open = isNewWorkspaceModalOpen();
+    const open = store.shell.isNewWorkspaceModalOpen();
     if (open && !wasOpen) {
       wasOpen = true;
       name.set("");
@@ -47,15 +42,15 @@ export function NewWorkspaceDialog() {
       customPathOpen.set(false);
       customPath.set("");
       errorMsg.set(null);
-      if (!getDefaultWorkspacesDir()) {
-        void refreshWorkspacesList().catch(() => {});
+      if (!store.workspaces.defaultWorkspacesDir()) {
+        void store.workspaces.refreshList().catch(() => {});
       }
     } else if (!open) {
       wasOpen = false;
     }
   });
 
-  const defaultRoot = () => getDefaultWorkspacesDir().trim() || "~/.marklet/workspaces";
+  const defaultRoot = () => store.workspaces.defaultWorkspacesDir().trim() || "~/.marklet/workspaces";
   const resolvedPreviewPath = () => {
     const custom = customPath().trim();
     if (custom) return custom;
@@ -77,7 +72,7 @@ export function NewWorkspaceDialog() {
 
   const handleClose = () => {
     if (creating()) return;
-    setNewWorkspaceModalOpen(false);
+    store.shell.setNewWorkspaceModalOpen(false);
   };
 
   const handleSubmit = async () => {
@@ -90,12 +85,12 @@ export function NewWorkspaceDialog() {
     creating.set(true);
     errorMsg.set(null);
     try {
-      await createWorkspace({
+      await store.workspaces.create({
         name: trimmed,
         path: customPathOpen() ? customPath() : undefined,
-        template: template(),
+        seed_if_empty: template() === "starter",
       });
-      setNewWorkspaceModalOpen(false);
+      store.shell.setNewWorkspaceModalOpen(false);
     } catch (err) {
       errorMsg.set(err instanceof Error ? err.message : String(err));
     } finally {
@@ -105,7 +100,7 @@ export function NewWorkspaceDialog() {
 
   return (
     <ModalDialog
-      open={isNewWorkspaceModalOpen()}
+      open={store.shell.isNewWorkspaceModalOpen()}
       testID="new-workspace-dialog"
       width={480}
       title={L("New Workspace", "新建工作区")}

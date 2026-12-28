@@ -1,6 +1,6 @@
 import { effect, Scroll, signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
-import { testWorkspaceConnection, upsertConnection } from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type {
   ConnectionAccess,
   ConnectionConfig,
@@ -47,6 +47,7 @@ export function ConnectionEditorDialog(props: {
   initial: ConnectionConfig | null;
   onOpenChange: (open: boolean) => void;
 }) {
+  const store = useWorkbenchStore();
   const kind = signal<ConnectionKind>("http");
   const name = signal("");
   const description = signal("");
@@ -187,7 +188,7 @@ export function ConnectionEditorDialog(props: {
     }
     saving.set(true);
     try {
-      await upsertConnection(payload, savedOriginalName());
+      await store.catalog.upsertConnection(payload, savedOriginalName());
       savedOriginalName.set(payload.name);
       props.onOpenChange(false);
     } catch (err) {
@@ -208,9 +209,9 @@ export function ConnectionEditorDialog(props: {
     }
     testing.set(true);
     try {
-      await upsertConnection(payload, savedOriginalName());
+      await store.catalog.upsertConnection(payload, savedOriginalName());
       savedOriginalName.set(payload.name);
-      const res = await testWorkspaceConnection(payload.name);
+      const res = await store.catalog.testWorkspaceConnection(payload.name);
       testResult.set(res);
     } catch (err) {
       testResult.set({
@@ -230,7 +231,7 @@ export function ConnectionEditorDialog(props: {
     introspecting.set(true);
     try {
       const init = props.initial;
-      const res = await runSqlSchemaIntrospection({
+      const res = await runSqlSchemaIntrospection(store, {
         name: name(),
         description: description(),
         access: access(),

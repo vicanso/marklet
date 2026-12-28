@@ -1,23 +1,7 @@
 import { effect, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import { L, localizeRevertMode, localizeRevisionKind } from "../lib/i18n";
 import { formatLocalClock, since } from "../lib/time";
-import {
-  closeRevisionsDialog,
-  createRevisionSnapshot,
-  discardCandidate,
-  fetchRevisionDetail,
-  getActiveWorkspaceId,
-  getRevisions,
-  getRevisionsLaunchIntent,
-  getSelectedRevisionDetail,
-  getStagedRevertCandidate,
-  isRevisionsDialogOpen,
-  isRevisionsLoading,
-  openRunDetail,
-  promoteCandidate,
-  refreshRevisions,
-  stageRevisionRevert,
-} from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type {
   CandidateDetail,
   RevertMode,
@@ -65,30 +49,11 @@ function revisionKindBadgeVariant(kind: RevisionKind): BadgeVariant {
   }
 }
 
-export interface WorkflowRevisionsDialogProps {
-  /** Optional API overrides for deterministic unit tests without a running daemon. */
-  actionsOverride?: {
-    listRevisions?: (opts: {
-      workspaceId: string;
-      workflow?: string;
-    }) => Promise<RevisionSummary[]>;
-    getRevision?: (revisionId: string, workspaceId: string) => Promise<RevisionDetail>;
-    createSnapshot?: (opts: {
-      workspaceId: string;
-      workflow?: string;
-      summary?: string;
-    }) => Promise<RevisionDetail>;
-    stageRevert?: (
-      revisionId: string,
-      opts: { workspaceId: string; mode: RevertMode },
-    ) => Promise<CandidateDetail>;
-    promoteCandidate?: (candidateId: string, workspaceId: string) => Promise<RevisionDetail>;
-    discardCandidate?: (candidateId: string, workspaceId: string) => Promise<boolean>;
-  };
-}
+export interface WorkflowRevisionsDialogProps {}
 
 /** Workspace Revisions browser with snapshot creation, diff inspection, and validated Candidate rollback. */
-export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
+export function WorkflowRevisionsDialog(_props: WorkflowRevisionsDialogProps) {
+  const store = useWorkbenchStore();
   const scopeMode = signal<"workflow" | "workspace">("workspace");
   const targetWorkflow = signal<string | null>(null);
   const targetWorkspaceId = signal<string>("");
@@ -114,56 +79,35 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
   const loadListAndSelectFirst = async (wsId: string, wfFilter?: string) => {
     actionError.set(null);
     try {
-      const list = props.actionsOverride?.listRevisions
-        ? await props.actionsOverride.listRevisions({ workspaceId: wsId, workflow: wfFilter })
-        : await refreshRevisions({ workspaceId: wsId, workflow: wfFilter, limit: 50 });
-      if (props.actionsOverride?.listRevisions) {
-        // Keep test override lists visible even without daemon store mutations.
-        localOverrideRevisions.set(list);
-      } else {
-        localOverrideRevisions.set(null);
-      }
+      const list = await store.evolution.refreshRevisions({
+        workspaceId: wsId,
+        workflow: wfFilter,
+        limit: 50,
+      });
       const firstId = list[0]?.revision_id ?? null;
       if (firstId) {
         await selectRevision(firstId, wsId);
       } else {
         selectedRevisionId.set(null);
-        localOverrideDetail.set(null);
       }
     } catch (err) {
       actionError.set(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const localOverrideRevisions = signal<RevisionSummary[] | null>(null);
-  const localOverrideDetail = signal<RevisionDetail | null>(null);
-  const localOverrideCandidate = signal<CandidateDetail | null>(null);
-
-  const revisionsList = (): RevisionSummary[] =>
-    localOverrideRevisions() ?? getRevisions();
-
-  const currentDetail = (): RevisionDetail | null =>
-    localOverrideDetail() ?? getSelectedRevisionDetail();
-
+  const revisionsList = (): RevisionSummary[] => store.evolution.revisions();
+  const currentDetail = (): RevisionDetail | null => store.evolution.selectedRevisionDetail();
   const currentStagedCandidate = (): CandidateDetail | null =>
-    localOverrideCandidate() ?? getStagedRevertCandidate();
+    store.evolution.stagedRevertCandidate();
 
   const selectRevision = async (revisionId: string, wsIdOverride?: string) => {
-    const wsId = wsIdOverride || targetWorkspaceId() || getActiveWorkspaceId();
+    const wsId = wsIdOverride || targetWorkspaceId() || store.workspaces.activeWorkspaceId();
     selectedRevisionId.set(revisionId);
     actionError.set(null);
     expandedSnapshotFile.set(null);
-    localOverrideCandidate.set(null);
     detailLoading.set(true);
     try {
-      const det = props.actionsOverride?.getRevision
-        ? await props.actionsOverride.getRevision(revisionId, wsId)
-        : await fetchRevisionDetail(revisionId, wsId);
-      if (props.actionsOverride?.getRevision) {
-        localOverrideDetail.set(det);
-      } else {
-        localOverrideDetail.set(null);
-      }
+      const det = await store.evolution.fetchRevisionDetail(revisionId, wsId);
       const kind = det.revision.kind;
       revertMode.set(
         kind === "baseline" || kind === "manual" ? "restore_snapshot" : "undo_revision",
@@ -176,22 +120,19 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
   };
 
   effect(() => {
-    if (!isRevisionsDialogOpen()) {
+    if (!store.evolution.revisionsDialogOpen()) {
       lastIntentSeq = -1;
       snapshotComposerOpen.set(false);
       snapshotSummary.set("");
       actionError.set(null);
-      localOverrideRevisions.set(null);
-      localOverrideDetail.set(null);
-      localOverrideCandidate.set(null);
       return;
     }
-    const intent = getRevisionsLaunchIntent();
+    const intent = store.evolution.revisionsLaunchIntent();
     const seq = intent?.seq ?? 0;
     if (seq === lastIntentSeq) return;
     lastIntentSeq = seq;
 
-    const wsId = intent?.workspaceId?.trim() || untracked(getActiveWorkspaceId);
+    const wsId = intent?.workspaceId?.trim() || untracked(store.workspaces.activeWorkspaceId);
     const wfName = intent?.workflowName?.trim() || null;
     targetWorkspaceId.set(wsId);
     targetWorkflow.set(wfName);
@@ -205,7 +146,7 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
 
   const handleChangeScope = (nextScope: "workflow" | "workspace") => {
     scopeMode.set(nextScope);
-    const wsId = targetWorkspaceId() || getActiveWorkspaceId();
+    const wsId = targetWorkspaceId() || store.workspaces.activeWorkspaceId();
     const wfFilter = nextScope === "workflow" ? targetWorkflow() ?? undefined : undefined;
     void loadListAndSelectFirst(wsId, wfFilter);
   };
@@ -214,21 +155,17 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
     if (creatingSnapshot()) return;
     creatingSnapshot.set(true);
     actionError.set(null);
-    const wsId = targetWorkspaceId() || getActiveWorkspaceId();
+    const wsId = targetWorkspaceId() || store.workspaces.activeWorkspaceId();
     const wf = effectiveFilterWorkflow();
     const summary = snapshotSummary().trim() || undefined;
     try {
-      const created = props.actionsOverride?.createSnapshot
-        ? await props.actionsOverride.createSnapshot({ workspaceId: wsId, workflow: wf, summary })
-        : await createRevisionSnapshot({ workspaceId: wsId, workflow: wf, summary });
+      const created = await store.evolution.createRevisionSnapshot({
+        workspaceId: wsId,
+        workflow: wf,
+        summary,
+      });
       snapshotComposerOpen.set(false);
       snapshotSummary.set("");
-      if (props.actionsOverride?.createSnapshot) {
-        localOverrideRevisions.update((prev) =>
-          prev ? [created.revision, ...prev] : [created.revision],
-        );
-        localOverrideDetail.set(created);
-      }
       selectedRevisionId.set(created.revision.revision_id);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -248,23 +185,15 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
     if (!det || stagingRevert()) return;
     stagingRevert.set(true);
     actionError.set(null);
-    const wsId = targetWorkspaceId() || getActiveWorkspaceId();
+    const wsId = targetWorkspaceId() || store.workspaces.activeWorkspaceId();
     const rev = det.revision;
     const effectiveMode: RevertMode =
       rev.kind === "baseline" || rev.kind === "manual" ? "restore_snapshot" : revertMode();
     try {
-      const cand = props.actionsOverride?.stageRevert
-        ? await props.actionsOverride.stageRevert(rev.revision_id, {
-            workspaceId: wsId,
-            mode: effectiveMode,
-          })
-        : await stageRevisionRevert(rev.revision_id, {
-            workspaceId: wsId,
-            mode: effectiveMode,
-          });
-      if (props.actionsOverride?.stageRevert) {
-        localOverrideCandidate.set(cand);
-      }
+      await store.evolution.stageRevisionRevert(rev.revision_id, {
+        workspaceId: wsId,
+        mode: effectiveMode,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       actionError.set(msg);
@@ -283,18 +212,11 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
     if (!cand || promotingRevert()) return;
     promotingRevert.set(true);
     actionError.set(null);
-    const wsId = targetWorkspaceId() || getActiveWorkspaceId();
+    const wsId = targetWorkspaceId() || store.workspaces.activeWorkspaceId();
     try {
-      const rev = props.actionsOverride?.promoteCandidate
-        ? await props.actionsOverride.promoteCandidate(cand.candidate_id, wsId)
-        : await promoteCandidate(cand.candidate_id, { workspaceId: wsId });
-      if (props.actionsOverride?.promoteCandidate) {
-        localOverrideCandidate.set(null);
-        localOverrideRevisions.update((prev) =>
-          prev ? [rev.revision, ...prev] : [rev.revision],
-        );
-        localOverrideDetail.set(rev);
-      }
+      const rev = await store.evolution.promoteCandidate(cand.candidate_id, {
+        workspaceId: wsId,
+      });
       selectedRevisionId.set(rev.revision.revision_id);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -314,14 +236,9 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
     if (!cand || discardingRevert()) return;
     discardingRevert.set(true);
     actionError.set(null);
-    const wsId = targetWorkspaceId() || getActiveWorkspaceId();
+    const wsId = targetWorkspaceId() || store.workspaces.activeWorkspaceId();
     try {
-      if (props.actionsOverride?.discardCandidate) {
-        await props.actionsOverride.discardCandidate(cand.candidate_id, wsId);
-        localOverrideCandidate.set(null);
-      } else {
-        await discardCandidate(cand.candidate_id, wsId);
-      }
+      await store.evolution.discardCandidate(cand.candidate_id, wsId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       actionError.set(msg);
@@ -338,7 +255,7 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
 
   return (
     <ModalDialog
-      open={isRevisionsDialogOpen()}
+      open={store.evolution.revisionsDialogOpen()}
       testID="workflow-revisions-dialog"
       width={920}
       title={L("Workspace Revisions", "修订历史与版本回退")}
@@ -347,7 +264,7 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
         "查看不可变工作区修订快照，并在切换上线前于隔离候选副本中完成校验与回退。",
       )}
       onOpenChange={(open) => {
-        if (!open) closeRevisionsDialog();
+        if (!open) store.evolution.closeRevisionsDialog();
       }}
     >
       <View style={{ gap: 12 }}>
@@ -489,7 +406,7 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
               style={{ backgroundColor: colors.inset }}
             >
             <If
-              when={!isRevisionsLoading() || revisionsList().length > 0}
+              when={!store.evolution.isRevisionsLoading() || revisionsList().length > 0}
               else={
                 <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 8 }}>
                   <Spinner size={16} tint={colors.muted} />
@@ -729,8 +646,8 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
                                     testID="revision-open-run-btn"
                                     onPress={() => {
                                       const tid = rev().source_trace_id!;
-                                      closeRevisionsDialog();
-                                      void openRunDetail(tid);
+                                      store.evolution.closeRevisionsDialog();
+                                      void store.shell.openRunDetail(tid);
                                     }}
                                   />
                                 </If>

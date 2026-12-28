@@ -25,43 +25,7 @@ import {
   type WorkflowGoalId,
   type WorkflowTemplateId,
 } from "../lib/workflowTemplates";
-import {
-  createWorkflow,
-  getActiveWorkspaceId,
-  getActorGroups,
-  getConnections,
-  getDefaultModel,
-  getModels,
-  getSecrets,
-  getSelectedWorkflowName,
-  getTools,
-  getWorkflowDetail,
-  getWorkflowDraft,
-  getWorkflowLiveDetail,
-  getWorkflowPaneTab,
-  getWorkflows,
-  getWorkspaceEvalSuites,
-  getWorkspaceTestSuites,
-  isWorkflowChooserOpen,
-  isWorkflowEditorOpen,
-  openWorkflow,
-  openWorkflowEditor,
-  refreshEvalResults,
-  refreshSchedules,
-  refreshWorkspaceEvals,
-  refreshWorkspaceTests,
-  runWorkflowTests,
-  saveWorkflow,
-  selectSection,
-  setSettingsTab,
-  setWorkflowChooserOpen,
-  setWorkflowDraft,
-  setWorkflowPaneTab,
-  startWorkflowRun,
-  upsertTool,
-  validateWorkflowDraft,
-} from "../store/appStore";
-import { storeSignals } from "../store/state";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type { WorkflowDetail } from "../store/types";
 import { APP_ACTIONS, pushToast } from "../ui";
 import {
@@ -85,15 +49,17 @@ function toEditorViewMode(mode: ReturnType<typeof getDefaultEditorMode>): Editor
 }
 
 export function WorkflowsPage() {
-  const topTab = storeSignals.workflowEditorTopTab;
+  const store = useWorkbenchStore();
+  const editorLocal = store.workflows.editorLocal;
+  const topTab = editorLocal.topTab;
   const viewMode = (): EditorViewMode =>
-    storeSignals.workflowEditorViewMode() ?? toEditorViewMode(getDefaultEditorMode());
+    editorLocal.viewMode() ?? toEditorViewMode(getDefaultEditorMode());
   const setViewMode = (mode: EditorViewMode) => {
-    storeSignals.workflowEditorViewMode.set(mode);
+    editorLocal.viewMode.set(mode);
   };
-  const panelMode = storeSignals.workflowEditorPanelMode;
-  const debugSubMode = storeSignals.workflowEditorDebugSubMode;
-  const selectedTarget = storeSignals.workflowEditorSelectedTarget;
+  const panelMode = editorLocal.panelMode;
+  const debugSubMode = editorLocal.debugSubMode;
+  const selectedTarget = editorLocal.selectedTarget;
   const debugStepInspectActive = signal(
     untracked(() => panelMode() === "debug" && selectedTarget().kind === "step"),
   );
@@ -101,21 +67,21 @@ export function WorkflowsPage() {
   const highlightedTestCase = signal<string | null>(null);
   const highlightedEvalCase = signal<string | null>(null);
 
-  const inputMode = storeSignals.workflowEditorInputMode;
-  const formFields = storeSignals.workflowEditorFormFields;
-  const rawJson = storeSignals.workflowEditorRawJson;
+  const inputMode = editorLocal.inputMode;
+  const formFields = editorLocal.formFields;
+  const rawJson = editorLocal.rawJson;
   const saving = signal(false);
   const running = signal(false);
 
   // Track persisted disk Markdown independently so debounced validation never wipes `unsaved` state
-  const savedMarkdown = storeSignals.workflowEditorSavedMarkdown;
+  const savedMarkdown = editorLocal.savedMarkdown;
   let lastSchemaDefaults: Record<string, string> = {};
   let lastSchemaRawJson = "";
   let initialSchemaBoot = false;
   let trackedSuiteWorkflowKey = "";
   let knownTestNames = new Set<string>();
   let knownEvalIds = new Set<string>();
-  let wasEditorOpen = untracked(() => isWorkflowEditorOpen());
+  let wasEditorOpen = untracked(() => store.workflows.isEditorOpen());
 
   // Goal-Based New Workflow Chooser state
   const chooserGoal = signal<WorkflowGoalId>("answer");
@@ -156,20 +122,20 @@ export function WorkflowsPage() {
     const nextDefault = getDefaultEditorMode();
     if (nextDefault !== lastDefaultEditorMode) {
       lastDefaultEditorMode = nextDefault;
-      storeSignals.workflowEditorViewMode.set(null);
+      editorLocal.viewMode.set(null);
     }
   });
 
   // Reset transient tab state when closing editor, and close chooser when opening any editor
   effect(() => {
-    const open = isWorkflowEditorOpen();
+    const open = store.workflows.isEditorOpen();
     if (open) {
-      setWorkflowChooserOpen(false);
+      store.workflows.setChooserOpen(false);
     }
     if (wasEditorOpen && !open) {
       topTab.set("flow");
       panelMode.set("configure");
-      setWorkflowPaneTab("run");
+      store.workflows.setPaneTab("run");
       debugStepInspectActive.set(false);
     }
     wasEditorOpen = open;
@@ -177,17 +143,17 @@ export function WorkflowsPage() {
 
   // React to external jumps via setWorkflowPaneTab (e.g. Sessions -> Tests, Chat "Open Evals" -> Evals)
   effect(() => {
-    const paneTab = getWorkflowPaneTab();
+    const paneTab = store.workflows.paneTab();
     if (paneTab === "tests") {
       topTab.set("tests");
-      void refreshWorkspaceTests(getActiveWorkspaceId());
+      void store.quality.refreshWorkspaceTests(store.workspaces.activeWorkspaceId());
     } else if (paneTab === "evals") {
       topTab.set("evals");
-      const wsId = getActiveWorkspaceId();
+      const wsId = store.workspaces.activeWorkspaceId();
       const wfName =
-        untracked(() => getWorkflowDetail()?.parsed?.name || getSelectedWorkflowName() || "");
-      void refreshWorkspaceEvals(wsId);
-      if (wfName) void refreshEvalResults(wfName, 20, wsId);
+        untracked(() => store.workflows.selectedWorkflow()?.parsed?.name || store.workflows.selectedWorkflowName() || "");
+      void store.quality.refreshWorkspaceEvals(wsId);
+      if (wfName) void store.quality.refreshEvalResults(wfName, 20, wsId);
     } else if (paneTab === "chat") {
       topTab.set("flow");
       panelMode.set("debug");
@@ -198,19 +164,19 @@ export function WorkflowsPage() {
 
   // Capture saved baseline when opening or switching workflows (never overwritten by validation)
   effect(() => {
-    const open = isWorkflowEditorOpen();
-    const wsId = getActiveWorkspaceId();
-    const selName = getSelectedWorkflowName();
-    const det = getWorkflowDetail();
+    const open = store.workflows.isEditorOpen();
+    const wsId = store.workspaces.activeWorkspaceId();
+    const selName = store.workflows.selectedWorkflowName();
+    const det = store.workflows.selectedWorkflow();
     if (!open || !selName) {
-      storeSignals.workflowEditorCapturedKey.set("");
+      editorLocal.capturedKey.set("");
       return;
     }
     const key = `${wsId}:${selName}`;
-    const prevKey = untracked(() => storeSignals.workflowEditorCapturedKey());
+    const prevKey = untracked(() => editorLocal.capturedKey());
     if (det && det.name === selName) {
       if (prevKey !== key) {
-        storeSignals.workflowEditorCapturedKey.set(key);
+        editorLocal.capturedKey.set(key);
         savedMarkdown.set(det.raw_markdown);
         selectedTarget.set({ kind: "workflow" });
         debugStepInspectActive.set(false);
@@ -224,20 +190,20 @@ export function WorkflowsPage() {
 
   // Track newly added test/eval cases (e.g., from Debug Chat save actions) to highlight & navigate
   effect(() => {
-    const open = isWorkflowEditorOpen();
-    const wsId = getActiveWorkspaceId();
-    const selName = getSelectedWorkflowName();
-    const det = getWorkflowDetail();
+    const open = store.workflows.isEditorOpen();
+    const wsId = store.workspaces.activeWorkspaceId();
+    const selName = store.workflows.selectedWorkflowName();
+    const det = store.workflows.selectedWorkflow();
     const canonical = det?.parsed?.name || selName || "";
     const stem = det?.file_name?.replace(/\.md$/, "");
 
-    const testSuite = getWorkspaceTestSuites().find(
+    const testSuite = store.quality.testSuites().find(
       (s) =>
         (canonical && s.workflow === canonical) ||
         (selName && s.workflow === selName) ||
         (stem && s.file_name === `${stem}.test.yaml`),
     );
-    const evalSuite = getWorkspaceEvalSuites().find(
+    const evalSuite = store.quality.evalSuites().find(
       (s) =>
         (canonical && s.workflow === canonical) ||
         (selName && s.workflow === selName) ||
@@ -273,11 +239,11 @@ export function WorkflowsPage() {
     if (inDebugChat && addedTest) {
       highlightedTestCase.set(addedTest);
       topTab.set("tests");
-      setWorkflowPaneTab("tests");
+      store.workflows.setPaneTab("tests");
     } else if (inDebugChat && addedEval) {
       highlightedEvalCase.set(addedEval);
       topTab.set("evals");
-      setWorkflowPaneTab("evals");
+      store.workflows.setPaneTab("evals");
     } else if (addedEval && untracked(() => topTab() === "evals")) {
       highlightedEvalCase.set(addedEval);
     }
@@ -312,13 +278,13 @@ export function WorkflowsPage() {
   };
 
   effect(() => {
-    const open = isWorkflowEditorOpen();
-    const wsId = getActiveWorkspaceId();
-    const det = getWorkflowDetail();
-    const selName = getSelectedWorkflowName();
+    const open = store.workflows.isEditorOpen();
+    const wsId = store.workspaces.activeWorkspaceId();
+    const det = store.workflows.selectedWorkflow();
+    const selName = store.workflows.selectedWorkflowName();
     if (!open || !det || !selName || det.name !== selName) {
       if (!open) {
-        storeSignals.workflowEditorHydratedInputKey.set("");
+        editorLocal.hydratedInputKey.set("");
         lastSchemaDefaults = {};
         lastSchemaRawJson = "";
         initialSchemaBoot = false;
@@ -326,9 +292,9 @@ export function WorkflowsPage() {
       return;
     }
     const key = `${wsId}:${det.name}`;
-    const prevHydrated = untracked(() => storeSignals.workflowEditorHydratedInputKey());
+    const prevHydrated = untracked(() => editorLocal.hydratedInputKey());
     if (prevHydrated !== key) {
-      storeSignals.workflowEditorHydratedInputKey.set(key);
+      editorLocal.hydratedInputKey.set(key);
       initialSchemaBoot = true;
       const defaults = initSchemaFormValues(det.inputs ?? []);
       lastSchemaDefaults = defaults;
@@ -356,17 +322,17 @@ export function WorkflowsPage() {
   });
 
   const isDirty = () => {
-    const det = getWorkflowDetail();
+    const det = store.workflows.selectedWorkflow();
     if (!det) return false;
-    return getWorkflowDraft() !== savedMarkdown();
+    return store.workflows.draft() !== savedMarkdown();
   };
 
   const handleDraftChange = (nextText: string) => {
-    setWorkflowDraft(nextText);
+    store.workflows.setDraft(nextText);
     if (validateTimer) clearTimeout(validateTimer);
     validateTimer = setTimeout(() => {
       validateTimer = null;
-      void validateWorkflowDraft(nextText, getSelectedWorkflowName() ?? undefined);
+      void store.workflows.validateDraft(nextText, store.workflows.selectedWorkflowName() ?? undefined);
     }, 350);
   };
 
@@ -374,10 +340,10 @@ export function WorkflowsPage() {
     if (validateTimer) {
       clearTimeout(validateTimer);
       validateTimer = null;
-      const draft = untracked(getWorkflowDraft);
-      const wfName = untracked(getSelectedWorkflowName) ?? undefined;
+      const draft = untracked(store.workflows.draft);
+      const wfName = untracked(store.workflows.selectedWorkflowName) ?? undefined;
       if (draft) {
-        void validateWorkflowDraft(draft, wfName);
+        void store.workflows.validateDraft(draft, wfName);
       }
     }
     if (saveTestTimer) clearTimeout(saveTestTimer);
@@ -385,11 +351,10 @@ export function WorkflowsPage() {
 
   const runDirectAndCallerTests = async (wfName: string, wsId: string) => {
     try {
-      const summary = await runWorkflowTests({
-        workspaceId: wsId,
-        workflow: wfName,
-        includeCallers: true,
-      });
+      const summary = await store.quality.runWorkflowTests(
+        { workflow: wfName, includeCallers: true },
+        wsId,
+      );
       if (summary.failed > 0) {
         pushToast({
           title: L(
@@ -409,7 +374,7 @@ export function WorkflowsPage() {
   };
 
   const handleSave = async () => {
-    const name = getSelectedWorkflowName();
+    const name = store.workflows.selectedWorkflowName();
     if (!name || saving()) return;
     if (saveTestTimer) {
       clearTimeout(saveTestTimer);
@@ -417,11 +382,11 @@ export function WorkflowsPage() {
     }
     saving.set(true);
     try {
-      const wsId = getActiveWorkspaceId();
-      const saved = await saveWorkflow(name, getWorkflowDraft());
+      const wsId = store.workspaces.activeWorkspaceId();
+      const saved = await store.workflows.save(name, store.workflows.draft(), wsId);
       savedMarkdown.set(saved.raw_markdown);
       syncRunnerInputsFromDetail(saved);
-      void refreshWorkspaceTests(wsId);
+      void store.quality.refreshWorkspaceTests(wsId);
       const targetWf = saved.parsed?.name || saved.name || name;
       saveTestTimer = setTimeout(() => {
         saveTestTimer = null;
@@ -439,7 +404,7 @@ export function WorkflowsPage() {
   };
 
   const buildCurrentTestPayload = (): Record<string, unknown> | null => {
-    const det = getWorkflowDetail();
+    const det = store.workflows.selectedWorkflow();
     if (inputMode() === "json") {
       try {
         const parsed = JSON.parse(rawJson());
@@ -460,15 +425,17 @@ export function WorkflowsPage() {
   };
 
   const handleRun = async () => {
-    const name = getSelectedWorkflowName();
-    const hasErrors = (getWorkflowDetail()?.diagnostics ?? []).some((d) => d.severity === "error");
+    const name = store.workflows.selectedWorkflowName();
+    const hasErrors = (store.workflows.selectedWorkflow()?.diagnostics ?? []).some(
+      (d) => d.severity === "error",
+    );
     if (!name || running() || hasErrors) return;
 
     topTab.set("flow");
     panelMode.set("debug");
     debugSubMode.set("single");
     debugStepInspectActive.set(false);
-    setWorkflowPaneTab("run");
+    store.workflows.setPaneTab("run");
 
     if (isDirty()) {
       await handleSave();
@@ -478,8 +445,8 @@ export function WorkflowsPage() {
 
     running.set(true);
     try {
-      await startWorkflowRun({
-        workspaceId: getActiveWorkspaceId(),
+      await store.runs.startRun({
+        workspaceId: store.workspaces.activeWorkspaceId(),
         workflowName: name,
         input: payload,
         source: "studio",
@@ -498,7 +465,7 @@ export function WorkflowsPage() {
   };
 
   const resetDataQaWizardDefaults = () => {
-    const conns = getConnections();
+    const conns = store.catalog.connections();
     const sqlConns = conns.filter((c) => c.kind === "sql");
     const kbConns = conns.filter((c) => c.kind === "knowledge");
     const nextTables: Record<string, string[]> = {};
@@ -524,7 +491,7 @@ export function WorkflowsPage() {
         : prev.filter((c) => c !== connName),
     );
     if (checked && !wizardTablesByConn()[connName]) {
-      const conn = getConnections().find((c) => c.name === connName);
+      const conn = store.catalog.connections().find((c) => c.name === connName);
       const tableNames = Object.keys(conn?.adhoc?.tables ?? {}).sort();
       wizardTablesByConn.update((prev) => ({ ...prev, [connName]: tableNames }));
     }
@@ -551,19 +518,19 @@ export function WorkflowsPage() {
   };
 
   const resolveWorkspaceDefaultChatModel = (): string | null => {
-    const dm = getDefaultModel()?.trim();
+    const dm = store.catalog.defaultModel()?.trim();
     if (!dm) return null;
-    const models = getModels();
+    const models = store.catalog.models();
     if (models.length === 0) return dm;
     const found = models.find((m) => m.name === dm);
     return found && isChatModel(found) ? dm : null;
   };
 
   const openNewWorkflowChooser = (initialGoal: WorkflowGoalId = "answer") => {
-    const chatModels = getModels().filter(isChatModel);
+    const chatModels = store.catalog.models().filter(isChatModel);
     const preferredFallback =
-      pickDefaultReadyModel(chatModels, getSecrets()) || chatModels[0]?.name || "";
-    const tools = getTools();
+      pickDefaultReadyModel(chatModels, store.catalog.secrets()) || chatModels[0]?.name || "";
+    const tools = store.catalog.tools();
     chooserGoal.set(initialGoal);
     chooserTitle.set("");
     chooserDataMode.set("data_qa_assistant");
@@ -579,7 +546,7 @@ export function WorkflowsPage() {
     chooserTriggerPaths.set("inbox/*.md");
     selectedCustomTemplateId.set(null);
     resetDataQaWizardDefaults();
-    setWorkflowChooserOpen(true);
+    store.workflows.setChooserOpen(true);
   };
 
   const handleCreateFromChooser = async () => {
@@ -589,7 +556,7 @@ export function WorkflowsPage() {
 
     creatingWorkflow.set(true);
     try {
-      const existingNames = getWorkflows().map((w) => w.name);
+      const existingNames = store.workflows.items().map((w) => w.name);
       const slug = deriveWorkflowSlug(title, existingNames);
       const wsDefault = resolveWorkspaceDefaultChatModel();
       const selectedModel = chooserModel().trim();
@@ -617,7 +584,7 @@ export function WorkflowsPage() {
       } else if (goal === "schedule") {
         const schedExpr = chooserScheduleExpr().trim() || "every 5m";
         const target = chooserScheduleTarget();
-        const existingToolNames = new Set(getTools().map((t) => t.name));
+        const existingToolNames = new Set(store.catalog.tools().map((t) => t.name));
         let scriptToolName = slug;
         if (existingToolNames.has(scriptToolName)) {
           let i = 2;
@@ -629,7 +596,7 @@ export function WorkflowsPage() {
         if (target === "bash") {
           const cmd = chooserScheduleBashCmd().trim();
           if (!cmd) return;
-          await upsertTool({
+          await store.catalog.upsertTool({
             name: scriptToolName,
             display_name: title,
             type: "bash",
@@ -644,7 +611,7 @@ export function WorkflowsPage() {
         } else if (target === "ts") {
           const code = chooserScheduleTsCode().trim();
           if (!code) return;
-          await upsertTool({
+          await store.catalog.upsertTool({
             name: scriptToolName,
             display_name: title,
             type: "ts",
@@ -692,7 +659,7 @@ export function WorkflowsPage() {
           connection: connName,
           tables: wizardTablesByConn()[connName] ?? [],
         }));
-        const actorGroups = Object.keys(getActorGroups() ?? {});
+        const actorGroups = Object.keys(store.catalog.actorGroups() ?? {});
         const rawPaths = chooserTriggerPaths()
           .split(/[\n,]/)
           .map((p) => p.trim())
@@ -703,7 +670,7 @@ export function WorkflowsPage() {
           title,
           template,
           defaultModel: effectiveModel,
-          firstTool: pickPreferredStarterTool(getTools()),
+          firstTool: pickPreferredStarterTool(store.catalog.tools()),
           dataQa: {
             sqlSelections,
             knowledgeConnections: wizardKnowledgeConnections(),
@@ -716,24 +683,28 @@ export function WorkflowsPage() {
         });
       }
 
-      await createWorkflow(slug, content);
+      await store.workflows.create(slug, content);
       if (goal === "schedule") {
-        await refreshSchedules();
+        await store.catalog.refreshSchedules();
       }
       chooserTitle.set("");
       chooserGoal.set("answer");
       selectedCustomTemplateId.set(null);
       resetDataQaWizardDefaults();
-      setWorkflowChooserOpen(false);
-      storeSignals.workflowEditorCapturedKey.set("");
+      store.workflows.setChooserOpen(false);
+      editorLocal.capturedKey.set("");
       topTab.set("flow");
       setViewMode("visual");
       panelMode.set("debug");
       debugSubMode.set("single");
       selectedTarget.set({ kind: "workflow" });
       debugStepInspectActive.set(false);
-      setWorkflowPaneTab("run");
-      await openWorkflowEditor(slug);
+      store.workflows.setPaneTab("run");
+      if (store.workflows.selectedWorkflow()?.name !== slug) {
+        await store.shell.openWorkflowEditor(slug);
+      } else {
+        store.shell.selectSection("workflows");
+      }
     } catch (err) {
       pushToast({
         title: L("Failed to create workflow", "创建工作流失败"),
@@ -752,8 +723,8 @@ export function WorkflowsPage() {
   }) => {
     let md = source.markdown;
     if (!md) {
-      await openWorkflow(source.name);
-      md = getWorkflowDetail()?.raw_markdown ?? "";
+      await store.workflows.open(source.name);
+      md = store.workflows.selectedWorkflow()?.raw_markdown ?? "";
     }
     templateName.set(source.name);
     templateDesc.set(source.description ?? "");
@@ -778,7 +749,7 @@ export function WorkflowsPage() {
   };
 
   const openSavePresetDialog = () => {
-    const wfName = getSelectedWorkflowName();
+    const wfName = store.workflows.selectedWorkflowName();
     if (!wfName) return;
     const payload = buildCurrentTestPayload();
     if (!payload) return;
@@ -788,7 +759,7 @@ export function WorkflowsPage() {
   };
 
   const handleSavePreset = () => {
-    const wfName = getSelectedWorkflowName();
+    const wfName = store.workflows.selectedWorkflowName();
     const title = presetTitle().trim();
     if (!wfName || !title) return;
     const payload = buildCurrentTestPayload();
@@ -810,20 +781,23 @@ export function WorkflowsPage() {
   };
 
   const applySnippetToDraft = (nextMarkdown: string) => {
-    setWorkflowDraft(nextMarkdown);
-    void validateWorkflowDraft(nextMarkdown, getSelectedWorkflowName() ?? undefined);
+    store.workflows.setDraft(nextMarkdown);
+    void store.workflows.validateDraft(
+      nextMarkdown,
+      store.workflows.selectedWorkflowName() ?? undefined,
+    );
   };
 
   keymap.onAction(APP_ACTIONS.saveWorkflow, () => {
-    if (isWorkflowEditorOpen()) void handleSave();
+    if (store.workflows.isEditorOpen()) void handleSave();
   });
   keymap.onAction(APP_ACTIONS.runWorkflow, () => {
-    if (isWorkflowEditorOpen()) void handleRun();
+    if (store.workflows.isEditorOpen()) void handleRun();
   });
 
   const liveDetail = () => {
-    const d = getWorkflowLiveDetail();
-    const det = getWorkflowDetail();
+    const d = store.runs.workflowLiveDetail();
+    const det = store.workflows.selectedWorkflow();
     if (!d || !det) return null;
     const wfName = det.name;
     const parsedName = det.parsed?.name?.trim();
@@ -836,16 +810,19 @@ export function WorkflowsPage() {
   const handleChangeTopTab = (next: EditorTopTab) => {
     topTab.set(next);
     if (next === "tests") {
-      setWorkflowPaneTab("tests");
-      void refreshWorkspaceTests(getActiveWorkspaceId());
+      store.workflows.setPaneTab("tests");
+      void store.quality.refreshWorkspaceTests(store.workspaces.activeWorkspaceId());
     } else if (next === "evals") {
-      setWorkflowPaneTab("evals");
-      const wsId = getActiveWorkspaceId();
-      const wfName = getWorkflowDetail()?.parsed?.name || getSelectedWorkflowName() || "";
-      void refreshWorkspaceEvals(wsId);
-      if (wfName) void refreshEvalResults(wfName, 20, wsId);
+      store.workflows.setPaneTab("evals");
+      const wsId = store.workspaces.activeWorkspaceId();
+      const wfName =
+        store.workflows.selectedWorkflow()?.parsed?.name ||
+        store.workflows.selectedWorkflowName() ||
+        "";
+      void store.quality.refreshWorkspaceEvals(wsId);
+      if (wfName) void store.quality.refreshEvalResults(wfName, 20, wsId);
     } else {
-      setWorkflowPaneTab(
+      store.workflows.setPaneTab(
         panelMode() === "debug" && debugSubMode() === "chat" ? "chat" : "run",
       );
     }
@@ -857,11 +834,14 @@ export function WorkflowsPage() {
         clearTimeout(validateTimer);
         validateTimer = null;
       }
-      const draft = getWorkflowDraft();
-      const parsedRaw = getWorkflowDetail()?.parsed?.raw_markdown ?? null;
+      const draft = store.workflows.draft();
+      const parsedRaw = store.workflows.selectedWorkflow()?.parsed?.raw_markdown ?? null;
       const norm = (s: string) => s.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
       if (draft && (parsedRaw === null || norm(parsedRaw) !== norm(draft))) {
-        await validateWorkflowDraft(draft, getSelectedWorkflowName() ?? undefined);
+        await store.workflows.validateDraft(
+          draft,
+          store.workflows.selectedWorkflowName() ?? undefined,
+        );
       }
     }
     setViewMode(mode);
@@ -871,15 +851,15 @@ export function WorkflowsPage() {
     panelMode.set(mode);
     if (mode === "configure") {
       debugStepInspectActive.set(false);
-      setWorkflowPaneTab("run");
+      store.workflows.setPaneTab("run");
     } else {
-      setWorkflowPaneTab(debugSubMode() === "chat" ? "chat" : "run");
+      store.workflows.setPaneTab(debugSubMode() === "chat" ? "chat" : "run");
     }
   };
 
   const handleChangeDebugSubMode = (sub: DebugSubMode) => {
     debugSubMode.set(sub);
-    setWorkflowPaneTab(sub === "chat" ? "chat" : "run");
+    store.workflows.setPaneTab(sub === "chat" ? "chat" : "run");
   };
 
   const handleSelectTarget = (target: ConfigureTarget) => {
@@ -900,28 +880,31 @@ export function WorkflowsPage() {
     knownTestNames.add(caseName);
     highlightedTestCase.set(caseName);
     topTab.set("tests");
-    setWorkflowPaneTab("tests");
-    void refreshWorkspaceTests(getActiveWorkspaceId());
+    store.workflows.setPaneTab("tests");
+    void store.quality.refreshWorkspaceTests(store.workspaces.activeWorkspaceId());
   };
 
   const handleSavedEval = (caseId: string) => {
     knownEvalIds.add(caseId);
     highlightedEvalCase.set(caseId);
     topTab.set("evals");
-    setWorkflowPaneTab("evals");
-    const wsId = getActiveWorkspaceId();
-    const wfName = getWorkflowDetail()?.parsed?.name || getSelectedWorkflowName() || "";
-    void refreshWorkspaceEvals(wsId);
-    if (wfName) void refreshEvalResults(wfName, 20, wsId);
+    store.workflows.setPaneTab("evals");
+    const wsId = store.workspaces.activeWorkspaceId();
+    const wfName =
+      store.workflows.selectedWorkflow()?.parsed?.name ||
+      store.workflows.selectedWorkflowName() ||
+      "";
+    void store.quality.refreshWorkspaceEvals(wsId);
+    if (wfName) void store.quality.refreshEvalResults(wfName, 20, wsId);
   };
 
   return (
     <View style={{ flex: 1 }}>
       <If
-        when={isWorkflowEditorOpen()}
+        when={store.workflows.isEditorOpen()}
         else={
           <If
-            when={isWorkflowChooserOpen()}
+            when={store.workflows.chooserOpen()}
             else={
               <WorkflowDirectoryView
                 onOpenNewWorkflow={() => openNewWorkflowChooser("answer")}
@@ -961,11 +944,11 @@ export function WorkflowsPage() {
               selectedModel={chooserModel()}
               onChangeSelectedModel={(val) => chooserModel.set(val)}
               onOpenModelSettings={() => {
-                setSettingsTab("models");
-                selectSection("settings");
+                store.shell.setSettingsTab("models");
+                store.shell.selectSection("settings");
               }}
               creating={creatingWorkflow()}
-              onCancel={() => setWorkflowChooserOpen(false)}
+              onCancel={() => store.workflows.setChooserOpen(false)}
               onCreate={() => void handleCreateFromChooser()}
             />
           </If>

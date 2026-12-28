@@ -1,6 +1,6 @@
 import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import { openRunDetail } from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { EvalCase, EvalCaseResultRecord } from "../../store/types";
 import {
   alpha,
@@ -32,6 +32,7 @@ export interface WorkflowEvalCaseDetailProps {
 
 /** Expandable assertion, LLM Judge, failure, and intercepted side-effect breakdown for an eval case. */
 export function WorkflowEvalCaseDetail(props: WorkflowEvalCaseDetailProps) {
+  const store = useWorkbenchStore();
   return (
     <View style={{ gap: 10 }}>
       <View
@@ -66,7 +67,7 @@ export function WorkflowEvalCaseDetail(props: WorkflowEvalCaseDetailProps) {
               icon="activity"
               testID={`wf-eval-trace-${props.caseId}`}
               label={L("Trace", "详情")}
-              onPress={() => void openRunDetail(props.result!.trace_id!)}
+              onPress={() => void store.shell.openRunDetail(props.result!.trace_id!)}
             />
           </If>
         </View>

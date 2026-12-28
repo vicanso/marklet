@@ -1,6 +1,6 @@
 import { effect, Scroll, signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
-import { testNetworkProfile, upsertNetworkProfile } from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type {
   NetworkProfileEntry,
   NetworkProfileOverviewItem,
@@ -57,6 +57,7 @@ export function NetworkEditorDialog(props: {
   initial: NetworkProfileOverviewItem | null;
   onOpenChange: (open: boolean) => void;
 }) {
+  const store = useWorkbenchStore();
   const name = signal("");
   const label = signal("");
   const cidrsText = signal("");
@@ -98,7 +99,7 @@ export function NetworkEditorDialog(props: {
     errorMsg.set(null);
     testing.set(true);
     try {
-      const res = await testNetworkProfile({
+      const res = await store.catalog.testNetworkProfile({
         name: name().trim() || undefined,
         profile: buildEntry(),
       });
@@ -120,7 +121,7 @@ export function NetworkEditorDialog(props: {
     saving.set(true);
     try {
       const entry = buildEntry();
-      await upsertNetworkProfile({
+      await store.catalog.upsertNetworkProfile({
         previousName: props.initial?.name ?? null,
         name: trimmedName,
         label: entry.label,

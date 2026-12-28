@@ -1,7 +1,8 @@
 import { signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
-import { getActorGroups, getConnections } from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
+import type { ConnectionConfig } from "../../store/types";
 import {
   alpha,
   Button,
@@ -15,9 +16,12 @@ import {
   ToggleChipGroup,
 } from "../../ui";
 
-export function workflowUsesAdhocSqlQuery(doc: EditableWorkflowDoc): boolean {
+export function workflowUsesAdhocSqlQuery(
+  doc: EditableWorkflowDoc,
+  connections: readonly ConnectionConfig[] = [],
+): boolean {
   const adhocSqlConns = new Set(
-    getConnections()
+    connections
       .filter((c) => c.kind === "sql" && c.adhoc?.enabled)
       .map((c) => c.name),
   );
@@ -61,13 +65,14 @@ export function WorkflowAllowedActorsField(props: {
   doc: EditableWorkflowDoc;
   onUpdateDoc: (updater: (prev: EditableWorkflowDoc) => EditableWorkflowDoc) => void;
 }) {
+  const store = useWorkbenchStore();
   const draftActor = signal("");
 
   const activeEntries = () => normalizeEntries(props.doc.allowed_actors);
   const activeSet = () => new Set(activeEntries());
 
   const quickPickValues = () => {
-    const groupEntries = Object.keys(getActorGroups())
+    const groupEntries = Object.keys(store.catalog.actorGroups())
       .sort()
       .map((name) => `group:${name}`);
     const builtIns = ["*", "system:*", "system:schedule"];
@@ -111,7 +116,8 @@ export function WorkflowAllowedActorsField(props: {
     draftActor.set("");
   };
 
-  const missingAdhocActors = () => workflowUsesAdhocSqlQuery(props.doc) && activeEntries().length === 0;
+  const missingAdhocActors = () =>
+    workflowUsesAdhocSqlQuery(props.doc, store.catalog.connections()) && activeEntries().length === 0;
 
   return (
     <Field

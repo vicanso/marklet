@@ -1,6 +1,6 @@
 import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import { getModels } from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import {
   alpha,
   Button,
@@ -23,6 +23,7 @@ export function KnowledgeBasicFields(props: {
   onIngestDirChange: (v: string) => void;
   onEmbeddingModelChange: (v: string | null) => void;
 }) {
+  const store = useWorkbenchStore();
   const embeddingModelItems = (): SelectOption[] => {
     const items: SelectOption[] = [
       {
@@ -30,7 +31,7 @@ export function KnowledgeBasicFields(props: {
         title: L("None (BM25 CJK + ASCII full-text only)", "不使用向量模型（仅 BM25 中英文全文检索）"),
       },
     ];
-    const embedModels = getModels().filter((m) => m.kind === "embedding");
+    const embedModels = store.catalog.models().filter((m) => m.kind === "embedding");
     for (const m of embedModels) {
       items.push({
         value: m.name,

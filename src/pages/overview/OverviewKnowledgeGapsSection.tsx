@@ -1,16 +1,7 @@
 import { cleanup, computed, reduceMotion, signal, Text, View } from "nsh";
 import { L, localizeActor } from "../../lib/i18n";
 import { since } from "../../lib/time";
-import {
-  dismissKnowledgeGap,
-  getActiveWorkspaceId,
-  getKnowledgeGaps,
-  isKnowledgeGapsLoading,
-  openEvolveDialog,
-  openRunDetail,
-  refreshKnowledgeGaps,
-  saveRunAsEvalCase,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { KnowledgeGapGroup, KnowledgeGapsResponse } from "../../store/types";
 import {
   alpha,
@@ -31,19 +22,18 @@ import {
 import { OverviewKnowledgeGapWriteModal } from "./OverviewKnowledgeGapWriteModal";
 
 export interface OverviewKnowledgeGapsSectionProps {
-  gapsOverride?: KnowledgeGapsResponse | null;
   onEvolveGap?: (gap: KnowledgeGapGroup) => void;
 }
 
 /** 30-day Knowledge Gaps aggregation panel with Add-to-Eval, Write-to-KB approval modal, and Dismiss actions. */
 export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSectionProps) {
+  const store = useWorkbenchStore();
   const modalGap = signal<KnowledgeGapGroup | null>(null);
   const addingEvalKey = signal<string | null>(null);
   const addedEvalKeys = signal<Record<string, boolean>>({});
   const dismissingKey = signal<string | null>(null);
 
-  const gapsData = (): KnowledgeGapsResponse | null =>
-    props.gapsOverride !== undefined ? props.gapsOverride : getKnowledgeGaps();
+  const gapsData = (): KnowledgeGapsResponse | null => store.quality.knowledgeGaps();
 
   const gaps = () => gapsData()?.gaps ?? [];
   const unresolvedDown = () => gapsData()?.total_unresolved_down ?? 0;
@@ -54,7 +44,7 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
     { gap: KnowledgeGapGroup; orderIndex: number; timer: ReturnType<typeof setTimeout> }
   >();
   let prevLiveByKey = new Map<string, { gap: KnowledgeGapGroup; orderIndex: number }>();
-  let lastWorkspaceId = props.gapsOverride !== undefined ? "__override__" : getActiveWorkspaceId();
+  let lastWorkspaceId = store.workspaces.activeWorkspaceId();
 
   const clearExitTimers = () => {
     for (const active of activeExits.values()) clearTimeout(active.timer);
@@ -67,7 +57,7 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
     Array<{ gap: KnowledgeGapGroup; exiting: boolean; liveIndex: number }>
   >(() => {
     void exitRevision();
-    const wsKey = props.gapsOverride !== undefined ? "__override__" : getActiveWorkspaceId();
+    const wsKey = store.workspaces.activeWorkspaceId();
     const live = gaps();
     const liveKeys = new Set(live.map((g) => g.group_key));
 
@@ -131,11 +121,11 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
     if (!latestRun || addingEvalKey() === gap.group_key) return;
     addingEvalKey.set(gap.group_key);
     try {
-      await saveRunAsEvalCase(
+      await store.quality.saveRunAsEvalCase(
         latestRun.workflow_name,
         latestRun.trace_id,
         undefined,
-        getActiveWorkspaceId(),
+        store.workspaces.activeWorkspaceId(),
       );
       addedEvalKeys.update((prev) => ({ ...prev, [gap.group_key]: true }));
     } finally {
@@ -147,7 +137,10 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
     if (dismissingKey() === gap.group_key) return;
     dismissingKey.set(gap.group_key);
     try {
-      await dismissKnowledgeGap(gap.group_key, getActiveWorkspaceId());
+      await store.quality.dismissKnowledgeGap(
+        gap.group_key,
+        store.workspaces.activeWorkspaceId(),
+      );
       pushToast({
         title: L("Dismissed knowledge gap", "已忽略该知识缺口"),
         tone: "info",
@@ -195,8 +188,8 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
           size="sm"
           label={L("Refresh knowledge gaps", "刷新知识缺口")}
           testID="overview-gaps-refresh-btn"
-          disabled={isKnowledgeGapsLoading()}
-          onPress={() => void refreshKnowledgeGaps(getActiveWorkspaceId())}
+          disabled={store.quality.isKnowledgeGapsLoading()}
+          onPress={() => void store.quality.refreshKnowledgeGaps(store.workspaces.activeWorkspaceId())}
         />
       </View>
 
@@ -377,8 +370,8 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
                           }
                           const runRef = currentGap.latest_runs[0];
                           const correction = currentGap.latest_correction?.trim();
-                          openEvolveDialog({
-                            workspaceId: getActiveWorkspaceId(),
+                          store.evolution.openEvolveDialog({
+                            workspaceId: store.workspaces.activeWorkspaceId(),
                             workflowName: runRef?.workflow_name,
                             feedbackId: currentGap.feedback_ids[0],
                             gapQuery: currentGap.sample_question,
@@ -410,7 +403,7 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
                           icon="activity"
                           label={L("Trace", "查看详情")}
                           testID={exiting() ? undefined : `overview-gap-trace-${liveIdx()}`}
-                          onPress={() => void openRunDetail(latestRun()!.trace_id)}
+                          onPress={() => void store.shell.openRunDetail(latestRun()!.trace_id)}
                         />
                       </If>
                     </View>

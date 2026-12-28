@@ -1,24 +1,8 @@
 import { effect, signal, Text, View } from "nsh";
 import { currentWindow, isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { L } from "../../lib/i18n";
-import {
-  deleteWorkspacePanel,
-  detachedPanelWindowId,
-  dispatchPanelUiEvent,
-  dockPanel,
-  getActiveWorkspaceId,
-  getDetachedPanelSpawnPoint,
-  getPanelEntry,
-  getPanelSnapshot,
-  getWorkspaces,
-  isPanelKeyLoading,
-  reloadPanel,
-  reportPanelViewport,
-  savePanelSource,
-  toggleDetachedPanelAlwaysOnTop,
-} from "../../store/appStore";
-import { apiJson } from "../../store/state";
-import type { PanelDiagnostic, PanelSourceResponse } from "../../store/types";
+import { useWorkbenchStore, WorkbenchContext, type WorkbenchStore } from "../../store/workbenchStore";
+import type { PanelDiagnostic } from "../../store/types";
 import { Badge, colors, Icon, IconButton, pushToast, size, Toolbar, WindowTitleBar } from "../../ui";
 import { PanelBodyView } from "./PanelBodyView";
 import { safePanelIcon } from "./panelHelpers";
@@ -28,6 +12,7 @@ function DetachedPanelContent(props: {
   panelName: string;
   alwaysOnTop: boolean;
 }) {
+  const store = useWorkbenchStore();
   const win = desktopAvailable ? currentWindow() : null;
   effect(() => {
     const bounds = win?.state()?.contentBounds;
@@ -35,7 +20,7 @@ function DetachedPanelContent(props: {
     const w = Math.round(bounds.size.width);
     const h = Math.round(bounds.size.height);
     if (w > 0 && h > 0) {
-      reportPanelViewport(props.panelName, props.workspaceId, {
+      store.panels.reportViewport(props.panelName, props.workspaceId, {
         detached: true,
         width: w,
         height: h,
@@ -47,13 +32,13 @@ function DetachedPanelContent(props: {
   const sourceDiagnostics = signal<PanelDiagnostic[]>([]);
   const sourceSaving = signal(false);
 
-  const meta = () => getPanelEntry(props.panelName, props.workspaceId);
-  const snap = () => getPanelSnapshot(props.panelName, props.workspaceId);
+  const meta = () => store.panels.panelEntry(props.panelName, props.workspaceId);
+  const snap = () => store.panels.panelSnapshot(props.panelName, props.workspaceId);
   const workspaceName = () => {
-    const ws = getWorkspaces().find((w) => w.id === props.workspaceId);
+    const ws = store.workspaces.items().find((w) => w.id === props.workspaceId);
     return ws?.name?.trim() || props.workspaceId;
   };
-  const showWorkspaceBadge = () => props.workspaceId !== getActiveWorkspaceId();
+  const showWorkspaceBadge = () => props.workspaceId !== store.workspaces.activeWorkspaceId();
   const activeError = () => {
     const s = snap();
     if (s?.error) return s.error;
@@ -69,12 +54,9 @@ function DetachedPanelContent(props: {
 
   const openLocalSourceEditor = async () => {
     try {
-      const res = await apiJson<{ panel: PanelSourceResponse }>(
-        "GET",
-        `/api/v1/workspaces/${encodeURIComponent(props.workspaceId)}/panels/${encodeURIComponent(props.panelName)}/source`,
-      );
-      sourceDraft.set(res.panel.content);
-      sourceDiagnostics.set(res.panel.diagnostics ?? []);
+      const panel = await store.panels.fetchSource(props.panelName, props.workspaceId);
+      sourceDraft.set(panel.content);
+      sourceDiagnostics.set(panel.diagnostics ?? []);
       sourceOpen.set(true);
     } catch (err) {
       pushToast({
@@ -89,11 +71,10 @@ function DetachedPanelContent(props: {
     if (sourceSaving()) return;
     sourceSaving.set(true);
     try {
-      const saved = await savePanelSource(
+      const saved = await store.panels.saveSource(
         props.panelName,
         sourceDraft(),
         props.workspaceId,
-        { updateMainDrawer: false },
       );
       if (saved) {
         sourceDraft.set(saved.content);
@@ -169,7 +150,7 @@ function DetachedPanelContent(props: {
                 ? L("Unpin window", "取消置顶")
                 : L("Always on top", "窗口置顶")
             }
-            onPress={() => toggleDetachedPanelAlwaysOnTop(props.panelName, props.workspaceId)}
+            onPress={() => store.panels.toggleDetachedAlwaysOnTop(props.panelName, props.workspaceId)}
           />
           <IconButton
             testID={`detached-panel-edit-${props.panelName}`}
@@ -190,14 +171,14 @@ function DetachedPanelContent(props: {
             icon="refresh"
             size="sm"
             label={L("Reload panel", "重新加载面板")}
-            onPress={() => void reloadPanel(props.panelName, props.workspaceId)}
+            onPress={() => void store.panels.reload(props.panelName, props.workspaceId)}
           />
           <IconButton
             testID={`detached-panel-dock-${props.panelName}`}
             icon="dock-panel"
             size="sm"
             label={L("Return to main window", "收回主窗口")}
-            onPress={() => void dockPanel(props.panelName, props.workspaceId, { focusMain: true })}
+            onPress={() => void store.panels.dock(props.panelName, props.workspaceId, { focusMain: true })}
           />
         </Toolbar>
       </WindowTitleBar>
@@ -206,7 +187,7 @@ function DetachedPanelContent(props: {
         panelName={props.panelName}
         snapshot={snap()}
         errorText={activeError()}
-        loading={isPanelKeyLoading(props.panelName, props.workspaceId)}
+        loading={store.panels.isKeyLoading(props.panelName, props.workspaceId)}
         sourceOpen={sourceOpen()}
         sourceDraft={sourceDraft()}
         sourceDiagnostics={sourceDiagnostics()}
@@ -217,13 +198,13 @@ function DetachedPanelContent(props: {
         onOpenSource={() => void openLocalSourceEditor()}
         onCloseSource={() => sourceOpen.set(false)}
         onSaveSource={() => void saveLocalSource()}
-        onDelete={() => void deleteWorkspacePanel(props.panelName, props.workspaceId)}
-        onReload={() => void reloadPanel(props.panelName, props.workspaceId)}
+        onDelete={() => void store.panels.remove(props.panelName, props.workspaceId)}
+        onReload={() => void store.panels.reload(props.panelName, props.workspaceId)}
         onInvoke={(handlerId, val) =>
-          dispatchPanelUiEvent(props.panelName, handlerId, val, props.workspaceId)
+          store.panels.dispatchUiEvent(props.panelName, handlerId, val, props.workspaceId)
         }
         onViewportChange={(w, h) =>
-          reportPanelViewport(props.panelName, props.workspaceId, {
+          store.panels.reportViewport(props.panelName, props.workspaceId, {
             detached: true,
             width: w,
             height: h,
@@ -239,24 +220,26 @@ export function DetachedPanelWindow(props: {
   workspaceId: string;
   panelName: string;
   alwaysOnTop: boolean;
+  store?: WorkbenchStore;
 }) {
-  const meta = () => getPanelEntry(props.panelName, props.workspaceId);
+  const store = props.store ?? useWorkbenchStore();
+  const meta = () => store.panels.panelEntry(props.panelName, props.workspaceId);
   const workspaceName = () => {
-    const ws = getWorkspaces().find((w) => w.id === props.workspaceId);
+    const ws = store.workspaces.items().find((w) => w.id === props.workspaceId);
     return ws?.name?.trim() || props.workspaceId;
   };
   const windowTitle = () => {
     const title = meta()?.title || props.panelName;
-    return props.workspaceId !== getActiveWorkspaceId()
+    return props.workspaceId !== store.workspaces.activeWorkspaceId()
       ? `${title} · ${workspaceName()}`
       : title;
   };
   const initialWidth = Math.max(340, Math.min(720, meta()?.default_width ?? 420));
-  const spawnPoint = () => getDetachedPanelSpawnPoint(props.workspaceId, props.panelName);
+  const spawnPoint = () => store.panels.getDetachedSpawnPoint(props.workspaceId, props.panelName);
 
   return (
     <Window
-      id={detachedPanelWindowId(props.workspaceId, props.panelName)}
+      id={store.panels.detachedWindowId(props.workspaceId, props.panelName)}
       title={windowTitle()}
       titleBar={{ style: "hidden", height: size.bar }}
       defaultSize={{ width: initialWidth, height: 640 }}
@@ -266,18 +249,20 @@ export function DetachedPanelWindow(props: {
       level={props.alwaysOnTop ? "floating" : "normal"}
       workspaces="current"
       closeOnPress={false}
-      onClosePress={() => void dockPanel(props.panelName, props.workspaceId, { focusMain: false })}
+      onClosePress={() => void store.panels.dock(props.panelName, props.workspaceId, { focusMain: false })}
       onOpenChange={(ev) => {
         if (!ev.open) {
-          void dockPanel(props.panelName, props.workspaceId, { focusMain: false });
+          void store.panels.dock(props.panelName, props.workspaceId, { focusMain: false });
         }
       }}
     >
-      <DetachedPanelContent
-        workspaceId={props.workspaceId}
-        panelName={props.panelName}
-        alwaysOnTop={props.alwaysOnTop}
-      />
+      <WorkbenchContext.Provider value={store}>
+        <DetachedPanelContent
+          workspaceId={props.workspaceId}
+          panelName={props.panelName}
+          alwaysOnTop={props.alwaysOnTop}
+        />
+      </WorkbenchContext.Provider>
     </Window>
   );
 }

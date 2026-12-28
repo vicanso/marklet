@@ -1,45 +1,7 @@
 import { cleanup, computed, effect, linkedSignal, Scroll, signal, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { getEditorFontSize } from "../lib/preferences";
-import {
-  fetchKnowledgeIndexStatus,
-  generateWorkspaceTypes,
-  getA2aPeerConfigs,
-  getA2aPeers,
-  getA2aUsedBy,
-  getConnectionDiagnostics,
-  getConnections,
-  getConnectionsYamlDraft,
-  getKnowledgeIndexStatusFor,
-  getManagedServices,
-  getMcpServerConfigs,
-  getMcpServers,
-  getMcpUsedBy,
-  getSchedulesYamlDraft,
-  getSelectedToolsFile,
-  getServiceStatuses,
-  getToolConfigs,
-  getTools,
-  getToolsTab,
-  getToolUsedBy,
-  getToolsYamlDraft,
-  loadToolsRawFile,
-  reconnectMcpServer,
-  refreshA2aPeer,
-  refreshServices,
-  restartManagedService,
-  saveConnectionsYaml,
-  saveSchedulesYaml,
-  saveToolsYaml,
-  setConnectionsYamlDraft,
-  setSchedulesYamlDraft,
-  setToolsTab,
-  setToolsYamlDraft,
-  startManagedService,
-  stopManagedService,
-  testWorkspaceConnection,
-  toggleManagedService,
-} from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type {
   A2aPeerConfig,
   ConnectionConfig,
@@ -74,7 +36,8 @@ import {
 import { ToolsRegistryView } from "./tools/ToolsRegistryView";
 
 export function ToolsMcpPage() {
-  const tab = (): ToolsPageTab => getToolsTab();
+  const store = useWorkbenchStore();
+  const tab = (): ToolsPageTab => store.catalog.toolsTab();
   const toolSourceFilter = signal<ToolsRegistryFilter>("all");
   const showToolsYaml = signal(false);
   const showConnectionsYaml = signal(false);
@@ -126,35 +89,35 @@ export function ToolsMcpPage() {
   const editingService = signal<ManagedServiceConfig | null>(null);
 
   const toolViews = () =>
-    filterWorkspaceTools(getTools(), toolSourceFilter(), toolSearch());
+    filterWorkspaceTools(store.catalog.tools(), toolSourceFilter(), toolSearch());
 
   const requestedKbStatus = new Set<string>();
   effect(() => {
     if (tab() !== "connections") return;
-    for (const conn of getConnections()) {
+    for (const conn of store.catalog.connections()) {
       if (conn.kind !== "knowledge") continue;
-      if (getKnowledgeIndexStatusFor(conn.name) || requestedKbStatus.has(conn.name)) continue;
+      if (store.catalog.getKnowledgeIndexStatusFor(conn.name) || requestedKbStatus.has(conn.name)) continue;
       requestedKbStatus.add(conn.name);
-      void fetchKnowledgeIndexStatus(conn.name);
+      void store.catalog.fetchKnowledgeIndexStatus(conn.name);
     }
   });
 
   effect(() => {
     if (tab() === "services") {
-      void refreshServices();
+      void store.catalog.refreshServices();
     }
   });
 
   effect(() => {
     if (tab() === "tools" && showToolsYaml()) {
-      void loadToolsRawFile(untracked(getSelectedToolsFile));
+      void store.catalog.loadToolsRawFile(untracked(store.catalog.selectedToolsFile));
     } else {
-      setToolsYamlDraft("");
+      store.catalog.setToolsYamlDraft("");
     }
   });
 
   cleanup(() => {
-    setToolsYamlDraft("");
+    store.catalog.setToolsYamlDraft("");
   });
 
   const openNewConn = () => {
@@ -168,14 +131,14 @@ export function ToolsMcpPage() {
   };
 
   const handleDeleteConn = async (name: string) => {
-    await confirmAndDeleteConnection(name);
+    await confirmAndDeleteConnection(store, name);
   };
 
   const handleTestConnRow = async (name: string) => {
     if (testingConnName()) return;
     testingConnName.set(name);
     try {
-      const res = await testWorkspaceConnection(name);
+      const res = await store.catalog.testWorkspaceConnection(name);
       connTestResults.update((prev) => ({ ...prev, [name]: res }));
     } catch (err) {
       connTestResults.update((prev) => ({
@@ -193,14 +156,14 @@ export function ToolsMcpPage() {
   };
 
   const openEditTool = (toolName: string) => {
-    const cfg = getToolConfigs().find((t) => t.name === toolName) ?? null;
+    const cfg = store.catalog.toolConfigs().find((t) => t.name === toolName) ?? null;
     if (!cfg) return;
     editingTool.set(cfg);
     toolDialogOpen.set(true);
   };
 
   const handleDeleteTool = async (toolName: string) => {
-    if ((await confirmAndDeleteTool(toolName)) && selectedToolName() === toolName) {
+    if ((await confirmAndDeleteTool(store, toolName)) && selectedToolName() === toolName) {
       selectedToolName.set(null);
     }
   };
@@ -211,14 +174,14 @@ export function ToolsMcpPage() {
   };
 
   const openEditMcp = (serverName: string) => {
-    const cfg = getMcpServerConfigs().find((s) => s.name === serverName) ?? null;
+    const cfg = store.catalog.mcpServerConfigs().find((s) => s.name === serverName) ?? null;
     if (!cfg) return;
     editingMcp.set(cfg);
     mcpDialogOpen.set(true);
   };
 
   const handleDeleteMcp = async (serverName: string) => {
-    if ((await confirmAndDeleteMcp(serverName)) && expandedMcpName() === serverName) {
+    if ((await confirmAndDeleteMcp(store, serverName)) && expandedMcpName() === serverName) {
       expandedMcpName.set(null);
     }
   };
@@ -227,7 +190,7 @@ export function ToolsMcpPage() {
     if (togglingApproval()) return;
     togglingApproval.set(fullToolName);
     try {
-      await updateMcpToolApproval(serverName, fullToolName, requireApproval);
+      await updateMcpToolApproval(store, serverName, fullToolName, requireApproval);
     } catch (err) {
       pushToast({
         title: L("Failed to update approval policy", "更新审批开关失败"),
@@ -245,14 +208,14 @@ export function ToolsMcpPage() {
   };
 
   const openEditA2aPeer = (peerName: string) => {
-    const cfg = getA2aPeerConfigs().find((p) => p.name === peerName) ?? null;
+    const cfg = store.catalog.a2aPeerConfigs().find((p) => p.name === peerName) ?? null;
     if (!cfg) return;
     editingA2aPeer.set(cfg);
     a2aDialogOpen.set(true);
   };
 
   const handleDeleteA2aPeer = async (peerName: string) => {
-    if ((await confirmAndDeleteA2aPeer(peerName)) && expandedA2aPeerName() === peerName) {
+    if ((await confirmAndDeleteA2aPeer(store, peerName)) && expandedA2aPeerName() === peerName) {
       expandedA2aPeerName.set(null);
     }
   };
@@ -261,7 +224,7 @@ export function ToolsMcpPage() {
     if (refreshingA2aPeer()) return;
     refreshingA2aPeer.set(peerName);
     try {
-      await refreshA2aPeer(peerName);
+      await store.catalog.refreshA2aPeer(peerName);
     } catch (err) {
       pushToast({
         title: L(`Failed to refresh ${peerName}`, `刷新 A2A 节点 ${peerName} 失败`),
@@ -277,7 +240,7 @@ export function ToolsMcpPage() {
     if (togglingApproval()) return;
     togglingApproval.set(fullToolName);
     try {
-      await updateA2aToolApproval(peerName, fullToolName, requireApproval);
+      await updateA2aToolApproval(store, peerName, fullToolName, requireApproval);
     } catch (err) {
       pushToast({
         title: L("Failed to update approval policy", "更新审批开关失败"),
@@ -290,7 +253,7 @@ export function ToolsMcpPage() {
   };
 
   const handleInspectA2aTool = (qualifiedName: string) => {
-    setToolsTab("tools");
+    store.catalog.setToolsTab("tools");
     showToolsYaml.set(false);
     const curFilter = toolSourceFilter();
     if (curFilter !== "all" && curFilter !== "a2a") {
@@ -311,14 +274,14 @@ export function ToolsMcpPage() {
     testResult.set(null);
     showRawSchema.set(false);
     testInputMode.set("form");
-    const tool = getTools().find((t) => t.name === name);
+    const tool = store.catalog.tools().find((t) => t.name === name);
     const init = buildInitialToolTestDraft(tool?.parameters);
     testFormValues.set(init.formValues);
     testArgsJson.set(init.rawJson);
   };
 
   const handleInspectMcpTool = (qualifiedName: string) => {
-    setToolsTab("tools");
+    store.catalog.setToolsTab("tools");
     showToolsYaml.set(false);
     const curFilter = toolSourceFilter();
     if (curFilter !== "all" && curFilter !== "mcp") {
@@ -341,7 +304,7 @@ export function ToolsMcpPage() {
     if (testingTool()) return;
     testingTool.set(true);
     try {
-      const res = await executeToolTestWithInput({
+      const res = await executeToolTestWithInput(store, {
         toolName,
         schema,
         mode: testInputMode(),
@@ -357,7 +320,7 @@ export function ToolsMcpPage() {
   const handleReconnect = async (serverName: string) => {
     reconnecting.set(serverName);
     try {
-      await reconnectMcpServer(serverName);
+      await store.catalog.reconnectMcpServer(serverName);
     } catch (err) {
       pushToast({
         title: L(`Failed to reconnect ${serverName}`, `重连 ${serverName} 失败`),
@@ -373,7 +336,7 @@ export function ToolsMcpPage() {
     if (savingYaml()) return;
     savingYaml.set(true);
     try {
-      await saveToolsYaml(getToolsYamlDraft());
+      await store.catalog.saveToolsYaml(store.catalog.toolsYamlDraft());
     } catch (err) {
       pushToast({
         title: L("Invalid tools.yaml", "tools.yaml 格式无效"),
@@ -389,7 +352,7 @@ export function ToolsMcpPage() {
     if (savingConnYaml()) return;
     savingConnYaml.set(true);
     try {
-      await saveConnectionsYaml(getConnectionsYamlDraft());
+      await store.catalog.saveConnectionsYaml(store.catalog.connectionsYamlDraft());
     } catch (err) {
       pushToast({
         title: L("Invalid connections.yaml", "connections.yaml 格式无效"),
@@ -405,7 +368,7 @@ export function ToolsMcpPage() {
     if (generatingTypes()) return;
     generatingTypes.set(true);
     try {
-      await generateWorkspaceTypes();
+      await store.catalog.generateWorkspaceTypes();
     } catch (err) {
       pushToast({
         title: L("Failed to generate editor types", "生成编辑器类型声明失败"),
@@ -428,13 +391,13 @@ export function ToolsMcpPage() {
   };
 
   const handleDeleteService = async (svc: ManagedServiceConfig) => {
-    await confirmAndDeleteService(svc.id);
+    await confirmAndDeleteService(store, svc.id);
   };
 
   const handleToggleService = async (svc: ManagedServiceConfig, nextEnabled: boolean) => {
     togglingServiceId.set(`svc:${svc.id}`);
     try {
-      await toggleManagedService(svc.id, nextEnabled);
+      await store.catalog.toggleManagedService(svc.id, nextEnabled);
     } catch (err) {
       pushToast({
         title: L("Failed to toggle service auto-start", "切换后台服务自动启动开关失败"),
@@ -451,11 +414,11 @@ export function ToolsMcpPage() {
     serviceActionId.set(serviceId);
     try {
       if (action === "start") {
-        await startManagedService(serviceId);
+        await store.catalog.startManagedService(serviceId);
       } else if (action === "stop") {
-        await stopManagedService(serviceId);
+        await store.catalog.stopManagedService(serviceId);
       } else {
-        await restartManagedService(serviceId);
+        await store.catalog.restartManagedService(serviceId);
       }
     } catch (err) {
       pushToast({
@@ -472,7 +435,7 @@ export function ToolsMcpPage() {
     const nextOpen = !expandedServiceLogs()[serviceId];
     expandedServiceLogs.update((prev) => ({ ...prev, [serviceId]: nextOpen }));
     if (nextOpen) {
-      void refreshServices();
+      void store.catalog.refreshServices();
     }
   };
 
@@ -480,7 +443,7 @@ export function ToolsMcpPage() {
     if (savingServicesYaml()) return;
     savingServicesYaml.set(true);
     try {
-      await saveSchedulesYaml(getSchedulesYamlDraft());
+      await store.catalog.saveSchedulesYaml(store.catalog.schedulesYamlDraft());
     } catch (err) {
       pushToast({
         title: L("Invalid schedules.yaml", "schedules.yaml 配置无效"),
@@ -513,8 +476,8 @@ export function ToolsMcpPage() {
                 onScroll={(e) => scrollY.set(e.offset.y)}
               >
               <ConnectionsListView
-                connections={getConnections()}
-                diagnostics={getConnectionDiagnostics()}
+                connections={store.catalog.connections()}
+                diagnostics={store.catalog.connectionDiagnostics()}
                 testingName={testingConnName()}
                 testResults={connTestResults()}
                 onAddConnection={openNewConn}
@@ -530,8 +493,8 @@ export function ToolsMcpPage() {
             testID="connections-yaml-editor"
             language="yaml"
             fontSize={getEditorFontSize()}
-            value={getConnectionsYamlDraft()}
-            onChange={(val) => setConnectionsYamlDraft(val)}
+            value={store.catalog.connectionsYamlDraft()}
+            onChange={(val) => store.catalog.setConnectionsYamlDraft(val)}
           />
         </If>
       </If>
@@ -548,7 +511,7 @@ export function ToolsMcpPage() {
               onScroll={(e) => scrollY.set(e.offset.y)}
             >
               <ToolsRegistryView
-                allTools={getTools()}
+                allTools={store.catalog.tools()}
               builtinTools={toolViews().builtinTools}
               filteredTools={toolViews().filteredTools}
               allCount={toolViews().allCount}
@@ -557,15 +520,15 @@ export function ToolsMcpPage() {
               connectionCount={toolViews().connectionCount}
               mcpCount={toolViews().mcpCount}
               a2aCount={toolViews().a2aCount}
-              mcpServers={getMcpServers()}
-              mcpUsedBy={getMcpUsedBy()}
+              mcpServers={store.catalog.mcpServers()}
+              mcpUsedBy={store.catalog.mcpUsedBy()}
               expandedMcpName={expandedMcpName()}
               reconnectingMcp={reconnecting()}
-              a2aPeers={getA2aPeers()}
-              a2aUsedBy={getA2aUsedBy()}
+              a2aPeers={store.catalog.a2aPeers()}
+              a2aUsedBy={store.catalog.a2aUsedBy()}
               expandedA2aPeerName={expandedA2aPeerName()}
               refreshingA2aPeer={refreshingA2aPeer()}
-              toolUsedBy={getToolUsedBy()}
+              toolUsedBy={store.catalog.toolUsedBy()}
               toolSourceFilter={toolSourceFilter()}
               toolSearch={toolSearch()}
               selectedToolName={selectedToolName()}
@@ -618,8 +581,8 @@ export function ToolsMcpPage() {
             testID="tools-yaml-editor"
             language="yaml"
             fontSize={getEditorFontSize()}
-            value={getToolsYamlDraft()}
-            onChange={(val) => setToolsYamlDraft(val)}
+            value={store.catalog.toolsYamlDraft()}
+            onChange={(val) => store.catalog.setToolsYamlDraft(val)}
           />
         </If>
       </If>
@@ -636,8 +599,8 @@ export function ToolsMcpPage() {
               onScroll={(e) => scrollY.set(e.offset.y)}
             >
               <BackgroundServicesView
-                services={getManagedServices()}
-                serviceStatuses={getServiceStatuses()}
+                services={store.catalog.servicesOverview().services ?? []}
+                serviceStatuses={store.catalog.serviceStatuses()}
                 togglingId={togglingServiceId()}
                 serviceActionId={serviceActionId()}
                 expandedLogs={expandedServiceLogs()}
@@ -647,7 +610,7 @@ export function ToolsMcpPage() {
                 onToggleService={(svc, next) => void handleToggleService(svc, next)}
                 onServiceAction={(id, action) => void handleServiceAction(id, action)}
                 onToggleLogs={handleToggleServiceLogs}
-                onRefreshLogs={() => void refreshServices()}
+                onRefreshLogs={() => void store.catalog.refreshServices()}
               />
             </Scroll>
           }
@@ -657,8 +620,8 @@ export function ToolsMcpPage() {
             testID="schedules-yaml-editor"
             language="yaml"
             fontSize={getEditorFontSize()}
-            value={getSchedulesYamlDraft()}
-            onChange={(val) => setSchedulesYamlDraft(val)}
+            value={store.catalog.schedulesYamlDraft()}
+            onChange={(val) => store.catalog.setSchedulesYamlDraft(val)}
           />
         </If>
       </If>
@@ -675,7 +638,7 @@ export function ToolsMcpPage() {
           savingToolsYaml={savingYaml()}
           savingServicesYaml={savingServicesYaml()}
           generatingTypes={generatingTypes()}
-          onSelectTab={(next) => setToolsTab(next)}
+          onSelectTab={(next) => store.catalog.setToolsTab(next)}
           onToggleConnectionsYaml={() => showConnectionsYaml.set(!showConnectionsYaml())}
           onNewConnection={openNewConn}
           onSaveConnectionsYaml={() => void handleSaveConnectionsYaml()}
@@ -688,7 +651,7 @@ export function ToolsMcpPage() {
           onToggleServicesYaml={() => showServicesYaml.set(!showServicesYaml())}
           onNewService={openNewService}
           onSaveServicesYaml={() => void handleSaveServicesYaml()}
-          onRefreshServices={() => void refreshServices()}
+          onRefreshServices={() => void store.catalog.refreshServices()}
         />
       </View>
 

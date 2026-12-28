@@ -1,7 +1,7 @@
 import { computed, linkedSignal, Text, untracked, View } from "nsh";
 import { L } from "../../lib/i18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
-import { getWorkspaceConfig } from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { TokenBudgetStatus, WorkflowTokenBudget } from "../../store/types";
 import {
   Badge,
@@ -163,6 +163,7 @@ export interface WorkflowTokenBudgetSectionProps {
 }
 
 export function WorkflowTokenBudgetSection(props: WorkflowTokenBudgetSectionProps) {
+  const store = useWorkbenchStore();
   return (
     <View style={{ gap: 10 }}>
       <InlineFieldDiagnosticCallout
@@ -213,7 +214,7 @@ export function WorkflowTokenBudgetSection(props: WorkflowTokenBudgetSectionProp
                     testID="wf-token-budget-customize-btn"
                     label={L("Customize", "自定义覆盖")}
                     onPress={() => {
-                      const wsDef = getWorkspaceConfig()?.default_token_budget;
+                      const wsDef = store.catalog.workspaceConfig()?.default_token_budget;
                       const overrideSeed: WorkflowTokenBudget = {
                         enabled: true,
                         window: wsDef?.window || "1h",
@@ -244,7 +245,7 @@ export function WorkflowTokenBudgetSection(props: WorkflowTokenBudgetSectionProp
               )}
               onChange={(checked) => {
                 props.onUpdateDoc((prev) => {
-                  const wsDef = getWorkspaceConfig()?.default_token_budget;
+                  const wsDef = store.catalog.workspaceConfig()?.default_token_budget;
                   if (checked) {
                     const existing = prev.token_budget;
                     const hasCaps =

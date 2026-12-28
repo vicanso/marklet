@@ -29,32 +29,7 @@ import {
   buildToolStepLines,
   insertStepIntoWorkflowMarkdown,
 } from "../../lib/workflowTemplates";
-import {
-  closeWorkflowEditor,
-  getActiveWorkspaceId,
-  getDefaultModel,
-  getModels,
-  getSecrets,
-  getSelectedWorkflowName,
-  getTools,
-  getWorkflowDetail,
-  getWorkflowDraft,
-  getWorkflows,
-  getWorkspaces,
-  getWorkspaceEvalSuites,
-  getWorkspaceTestSuites,
-  isSidebarOpen,
-  openEvolveDialog,
-  openRevisionsDialog,
-  openWorkflowRunHistory,
-  reconnectMcpServer,
-  refreshWorkflows,
-  resumeWorkflowAutorun,
-  selectSection,
-  setSettingsTab,
-  setSidebarOpen,
-  validateWorkflowDraft,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { RunDetail, StepDefinition } from "../../store/types";
 import {
   ActionSurface,
@@ -134,13 +109,14 @@ export interface WorkflowEditorViewProps {
 }
 
 export function WorkflowEditorView(props: WorkflowEditorViewProps) {
+  const store = useWorkbenchStore();
   const problemsOpen = signal(false);
   const reconnectingMcp = signal(false);
   const resumingAutorun = signal(false);
   const focusTargetRequest = signal<{ target: ConfigureTarget; seq: number } | null>(null);
 
-  const allDiagnostics = () => getWorkflowDetail()?.diagnostics ?? [];
-  const parsedWorkflow = () => getWorkflowDetail()?.parsed ?? null;
+  const allDiagnostics = () => store.workflows.selectedWorkflow()?.diagnostics ?? [];
+  const parsedWorkflow = () => store.workflows.selectedWorkflow()?.parsed ?? null;
 
   const resolvedDiagnostics = computed<ResolvedDiagnosticInfo[]>(() =>
     allDiagnostics().map((d) => resolveDiagnosticInfo(d, parsedWorkflow())),
@@ -166,16 +142,16 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
   );
 
   const currentWfCanonicalName = () =>
-    getWorkflowDetail()?.parsed?.name || getSelectedWorkflowName() || "";
+    store.workflows.selectedWorkflow()?.parsed?.name || store.workflows.selectedWorkflowName() || "";
 
   const currentFileStem = () =>
-    getWorkflowDetail()?.file_name?.replace(/\.md$/, "");
+    store.workflows.selectedWorkflow()?.file_name?.replace(/\.md$/, "");
 
   const activeWorkflowFilePath = (): string | null => {
-    const detail = getWorkflowDetail();
+    const detail = store.workflows.selectedWorkflow();
     const fileName = detail?.file_name?.trim();
     if (!fileName) return null;
-    const ws = getWorkspaces().find((w) => w.id === getActiveWorkspaceId());
+    const ws = store.workspaces.items().find((w) => w.id === store.workspaces.activeWorkspaceId());
     if (!ws?.path) return null;
     return joinLocalPath(ws.path, `workflows/${fileName}`);
   };
@@ -183,7 +159,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
   const handleTrashWorkflowFile = async () => {
     const filePath = activeWorkflowFilePath();
     if (!filePath) return;
-    const label = getWorkflowDetail()?.file_name ?? filePath;
+    const label = store.workflows.selectedWorkflow()?.file_name ?? filePath;
     const confirmed = await confirmDestructiveAction({
       title: L("Move workflow to Trash?", "将工作流移到废纸篓？"),
       description: L(
@@ -195,15 +171,15 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
     if (!confirmed) return;
     const trashed = await trashLocalPath(filePath);
     if (!trashed) return;
-    await refreshWorkflows();
-    closeWorkflowEditor();
+    await store.workflows.refresh();
+    store.workflows.closeEditor();
   };
 
   const testCaseCount = computed(() => {
-    const selected = getSelectedWorkflowName();
+    const selected = store.workflows.selectedWorkflowName();
     const canonical = currentWfCanonicalName();
     const stem = currentFileStem();
-    const suite = getWorkspaceTestSuites().find(
+    const suite = store.quality.testSuites().find(
       (s) =>
         (canonical && s.workflow === canonical) ||
         (selected && s.workflow === selected) ||
@@ -213,10 +189,10 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
   });
 
   const evalCaseCount = computed(() => {
-    const selected = getSelectedWorkflowName();
+    const selected = store.workflows.selectedWorkflowName();
     const canonical = currentWfCanonicalName();
     const stem = currentFileStem();
-    const suite = getWorkspaceEvalSuites().find(
+    const suite = store.quality.evalSuites().find(
       (s) =>
         (canonical && s.workflow === canonical) ||
         (selected && s.workflow === selected) ||
@@ -254,11 +230,14 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
   const handleReconnectMcp = async (serverName: string) => {
     if (!serverName || reconnectingMcp()) return;
     reconnectingMcp.set(true);
-    const wsId = getActiveWorkspaceId();
+    const wsId = store.workspaces.activeWorkspaceId();
     try {
-      await reconnectMcpServer(serverName, wsId);
+      await store.catalog.reconnectMcpServer(serverName, wsId);
       if (props.isDirty) {
-        void validateWorkflowDraft(getWorkflowDraft(), getSelectedWorkflowName() ?? undefined);
+        void store.workflows.validateDraft(
+          store.workflows.draft(),
+          store.workflows.selectedWorkflowName() ?? undefined,
+        );
       }
     } catch (err) {
       pushToast({
@@ -273,8 +252,8 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
 
   const handleExternalQuickFix = (fix: DiagnosticQuickFix) => {
     if (fix.kind === "open_model_settings") {
-      selectSection("settings");
-      setSettingsTab("models");
+      store.shell.selectSection("settings");
+      store.shell.setSettingsTab("models");
       return;
     }
     if (fix.kind === "reconnect_mcp") {
@@ -284,7 +263,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
     if (fix.kind === "remove_disallowed_fields") {
       const parsed = parsedWorkflow();
       if (!parsed) return;
-      const doc = parsedToEditableDoc(parsed, getWorkflowDraft());
+      const doc = parsedToEditableDoc(parsed, store.workflows.draft());
       props.onApplySnippet(serializeWorkflowMarkdown(cleanDisallowedFieldsInDoc(doc, fix.targetStepId)));
     }
   };
@@ -310,10 +289,10 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
   };
 
   const editorDisplayTitle = () =>
-    getWorkflowDetail()?.parsed?.title?.trim() ||
-    getWorkflowDetail()?.parsed?.name?.trim() ||
-    getWorkflowDetail()?.name ||
-    getSelectedWorkflowName() ||
+    store.workflows.selectedWorkflow()?.parsed?.title?.trim() ||
+    store.workflows.selectedWorkflow()?.parsed?.name?.trim() ||
+    store.workflows.selectedWorkflow()?.name ||
+    store.workflows.selectedWorkflowName() ||
     "";
 
   const renderDebugPanel = () => (
@@ -346,7 +325,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
   return (
     <>
       <PageBar
-        back={{ label: L("Workflows", "工作流"), onPress: closeWorkflowEditor }}
+        back={{ label: L("Workflows", "工作流"), onPress: () => store.workflows.closeEditor() }}
         title={editorDisplayTitle()}
         detail={
           <View
@@ -358,7 +337,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
               flexShrink: 1,
             }}
           >
-            <If when={Boolean(getWorkflowDetail()?.file_name)}>
+            <If when={Boolean(store.workflows.selectedWorkflow()?.file_name)}>
               <Text
                 style={{
                   flexShrink: 2,
@@ -369,11 +348,11 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                   numberOfLines: 1,
                 }}
               >
-                {`workflows/${getWorkflowDetail()?.file_name ?? ""}`}
+                {`workflows/${store.workflows.selectedWorkflow()?.file_name ?? ""}`}
               </Text>
             </If>
             <TokenBudgetBadge
-              status={getWorkflowDetail()?.token_budget_status}
+              status={store.workflows.selectedWorkflow()?.token_budget_status}
               testID="wf-editor-budget-badge"
             />
             <If when={props.isDirty}>
@@ -508,8 +487,8 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
             </If>
           </View>
         }
-        sidebarOpen={isSidebarOpen()}
-        onOpenSidebar={() => setSidebarOpen(true)}
+        sidebarOpen={store.shell.sidebarOpen()}
+        onOpenSidebar={() => store.shell.setSidebarOpen(true)}
       >
         <>
           <Segmented
@@ -569,11 +548,11 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                   label={L("Insert LLM step", "插入 LLM 推理步骤")}
                   onSelect={() => {
                     const snip = buildLlmStepSnippet(
-                      (getWorkflowDetail()?.parsed?.steps ?? []).map((s) => s.id),
+                      (store.workflows.selectedWorkflow()?.parsed?.steps ?? []).map((s) => s.id),
                     );
                     props.onApplySnippet(
                       insertStepIntoWorkflowMarkdown(
-                        getWorkflowDraft(),
+                        store.workflows.draft(),
                         snip.stepLines,
                         snip.promptSection,
                       ),
@@ -585,11 +564,11 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                   label={L("Insert branch step", "插入条件分支 (branch)")}
                   onSelect={() => {
                     const snip = buildBranchSnippet(
-                      (getWorkflowDetail()?.parsed?.steps ?? []).map((s) => s.id),
+                      (store.workflows.selectedWorkflow()?.parsed?.steps ?? []).map((s) => s.id),
                     );
                     props.onApplySnippet(
                       insertStepIntoWorkflowMarkdown(
-                        getWorkflowDraft(),
+                        store.workflows.draft(),
                         snip.stepLines,
                         snip.promptSection,
                       ),
@@ -601,20 +580,20 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                   label={L("Insert loop evaluate (+context)", "插入循环评估 (+上下文)")}
                   onSelect={() => {
                     const snip = buildLoopEvaluateSnippet(
-                      (getWorkflowDetail()?.parsed?.steps ?? []).map((s) => s.id),
+                      (store.workflows.selectedWorkflow()?.parsed?.steps ?? []).map((s) => s.id),
                     );
                     props.onApplySnippet(
                       insertStepIntoWorkflowMarkdown(
-                        getWorkflowDraft(),
+                        store.workflows.draft(),
                         snip.stepLines,
                         snip.promptSection,
                       ),
                     );
                   }}
                 />
-                <If when={getTools().length > 0}>
+                <If when={store.catalog.tools().length > 0}>
                   <MenuSep />
-                  <Each of={getTools()} key={(t) => t.name}>
+                  <Each of={store.catalog.tools()} key={(t) => t.name}>
                     {(tool) => (
                       <MenuRow
                         icon="tools"
@@ -626,10 +605,10 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                         onSelect={() =>
                           props.onApplySnippet(
                             insertStepIntoWorkflowMarkdown(
-                              getWorkflowDraft(),
+                              store.workflows.draft(),
                               buildToolStepLines(
                                 tool(),
-                                (getWorkflowDetail()?.parsed?.steps ?? []).map((s) => s.id),
+                                (store.workflows.selectedWorkflow()?.parsed?.steps ?? []).map((s) => s.id),
                               ),
                             ),
                           )
@@ -649,7 +628,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
             testID="wf-editor-runs-btn"
             onPress={() => {
               const name = currentWfCanonicalName();
-              if (name) void openWorkflowRunHistory(name);
+              if (name) void store.shell.openWorkflowRunHistory(name);
             }}
           />
           <IconButton
@@ -659,13 +638,13 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
             testID="wf-editor-save-template-btn"
             onPress={() =>
               props.onOpenSaveTemplate({
-                name: getWorkflowDetail()?.parsed?.name ?? getSelectedWorkflowName() ?? "template",
-                description: getWorkflowDetail()?.parsed?.description,
-                markdown: getWorkflowDraft(),
+                name: store.workflows.selectedWorkflow()?.parsed?.name ?? store.workflows.selectedWorkflowName() ?? "template",
+                description: store.workflows.selectedWorkflow()?.parsed?.description,
+                markdown: store.workflows.draft(),
               })
             }
           />
-          <If when={desktopAvailable && Boolean(getWorkflowDetail())}>
+          <If when={desktopAvailable && Boolean(store.workflows.selectedWorkflow())}>
             <DropdownMenu
               placement="bottom"
               align="end"
@@ -705,13 +684,13 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                   testID="wf-export-md-item"
                   label={L("Export Markdown Copy…", "导出 Markdown 副本…")}
                   onSelect={() => {
-                    const name = getWorkflowDetail()?.file_name?.trim() ||
+                    const name = store.workflows.selectedWorkflow()?.file_name?.trim() ||
                       `${currentWfCanonicalName() || "workflow"}.md`;
-                    const ws = getWorkspaces().find((w) => w.id === getActiveWorkspaceId());
+                    const ws = store.workspaces.items().find((w) => w.id === store.workspaces.activeWorkspaceId());
                     void exportTextWithSaveDialog({
                       fileName: name.endsWith(".md") ? name : `${name}.md`,
                       directory: ws?.path ? joinLocalPath(ws.path, "workflows") : undefined,
-                      content: getWorkflowDraft(),
+                      content: store.workflows.draft(),
                     });
                   }}
                 />
@@ -738,8 +717,8 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
             onPress={() => {
               const name = currentWfCanonicalName();
               if (!name) return;
-              openEvolveDialog({
-                workspaceId: getActiveWorkspaceId(),
+              store.evolution.openEvolveDialog({
+                workspaceId: store.workspaces.activeWorkspaceId(),
                 workflowName: name,
               });
             }}
@@ -751,8 +730,8 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
             label={L("Revisions", "修订历史")}
             testID="wf-editor-revisions-btn"
             onPress={() =>
-              openRevisionsDialog({
-                workspaceId: getActiveWorkspaceId(),
+              store.evolution.openRevisionsDialog({
+                workspaceId: store.workspaces.activeWorkspaceId(),
                 workflowName: currentWfCanonicalName() || undefined,
               })
             }
@@ -771,9 +750,9 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
       </PageBar>
 
       {/* Auto-run Suspension Banner */}
-      <If when={Boolean(getWorkflowDetail()?.autorun_state?.suspended)}>
+      <If when={Boolean(store.workflows.selectedWorkflow()?.autorun_state?.suspended)}>
         {() => {
-          const st = () => getWorkflowDetail()!.autorun_state!;
+          const st = () => store.workflows.selectedWorkflow()!.autorun_state!;
           const wfName = () => currentWfCanonicalName();
           return (
             <View
@@ -815,8 +794,8 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                   label={L("Evolve Fix", "生成修复候选")}
                   testID="wf-editor-suspended-evolve-btn"
                   onPress={() =>
-                    openEvolveDialog({
-                      workspaceId: getActiveWorkspaceId(),
+                    store.evolution.openEvolveDialog({
+                      workspaceId: store.workspaces.activeWorkspaceId(),
                       workflowName: wfName(),
                       seedRunId: st().last_failure_trace_id ?? undefined,
                       requirement: st().last_failure_error
@@ -838,8 +817,8 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                   label={L("Revisions", "修订历史")}
                   testID="wf-editor-suspended-revisions-btn"
                   onPress={() =>
-                    openRevisionsDialog({
-                      workspaceId: getActiveWorkspaceId(),
+                    store.evolution.openRevisionsDialog({
+                      workspaceId: store.workspaces.activeWorkspaceId(),
                       workflowName: wfName(),
                     })
                   }
@@ -853,9 +832,9 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                   onPress={() => {
                     if (resumingAutorun()) return;
                     resumingAutorun.set(true);
-                    void resumeWorkflowAutorun(wfName(), getActiveWorkspaceId()).finally(() =>
-                      resumingAutorun.set(false),
-                    );
+                    void store.workflows
+                      .resumeAutorun(wfName(), store.workspaces.activeWorkspaceId())
+                      .finally(() => resumingAutorun.set(false));
                   }}
                 />
               </View>
@@ -867,7 +846,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
       {/* Top-Level Body */}
       <If when={props.topTab === "flow"}>
         <If
-          when={Boolean(getWorkflowDetail())}
+          when={Boolean(store.workflows.selectedWorkflow())}
           else={
             <Empty
               icon="workflow"
@@ -922,7 +901,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                       flex
                       language="markdown"
                       fontSize={getEditorFontSize()}
-                      value={getWorkflowDraft()}
+                      value={store.workflows.draft()}
                       diagnostics={editorDiagnostics()}
                       onChange={props.onDraftChange}
                     />
@@ -956,14 +935,14 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
             }
           >
             <WorkflowVisualBuilder
-              detail={getWorkflowDetail()}
-              rawMarkdown={getWorkflowDraft()}
-              models={getModels()}
-              defaultModel={getDefaultModel()}
-              secrets={getSecrets()}
-              tools={getTools()}
-              workflows={getWorkflows()}
-              budgetStatus={getWorkflowDetail()?.token_budget_status}
+              detail={store.workflows.selectedWorkflow()}
+              rawMarkdown={store.workflows.draft()}
+              models={store.catalog.models()}
+              defaultModel={store.catalog.defaultModel()}
+              secrets={store.catalog.secrets()}
+              tools={store.catalog.tools()}
+              workflows={store.workflows.items()}
+              budgetStatus={store.workflows.selectedWorkflow()?.token_budget_status}
               selectedTarget={props.selectedTarget}
               onSelectTarget={props.onSelectTarget}
               panelMode={props.panelMode}

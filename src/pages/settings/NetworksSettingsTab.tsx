@@ -8,15 +8,7 @@ import {
   updateWebSearchPrefs,
   type WebSearchProviderPref,
 } from "../../lib/preferences";
-import {
-  deleteNetworkProfile,
-  getNetworksOverview,
-  getNetworksYamlDraft,
-  refreshNetworks,
-  saveNetworksYaml,
-  setNetworksYamlDraft,
-  testNetworkProfile,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { NetworkProfileOverviewItem } from "../../store/types";
 import {
   Badge,
@@ -41,6 +33,7 @@ export function NetworksSettingsTab(props: {
   onNewNetwork: () => void;
   onEditNetwork: (item: NetworkProfileOverviewItem) => void;
 }) {
+  const store = useWorkbenchStore();
   const viewMode = signal<"list" | "yaml">("list");
   const savingYaml = signal(false);
   const refreshing = signal(false);
@@ -138,14 +131,14 @@ export function NetworksSettingsTab(props: {
     }
   };
 
-  const profiles = () => getNetworksOverview()?.networks ?? [];
-  const interfaces = () => getNetworksOverview()?.interfaces ?? [];
-  const configPath = () => getNetworksOverview()?.path ?? "~/.marklet/config/networks.yaml";
+  const profiles = () => store.catalog.networksOverview()?.networks ?? [];
+  const interfaces = () => store.catalog.networksOverview()?.interfaces ?? [];
+  const configPath = () => store.catalog.networksOverview()?.path ?? "~/.marklet/config/networks.yaml";
 
   const handleRefreshAll = async () => {
     refreshing.set(true);
     try {
-      await refreshNetworks();
+      await store.catalog.refreshNetworks();
     } finally {
       refreshing.set(false);
     }
@@ -154,7 +147,7 @@ export function NetworksSettingsTab(props: {
   const handleTestOne = async (name: string) => {
     testingName.set(name);
     try {
-      await testNetworkProfile({ name });
+      await store.catalog.testNetworkProfile({ name });
     } catch (err) {
       pushToast({
         title: L(`Failed to test network "${name}"`, `检测网络“${name}”失败`),
@@ -177,7 +170,7 @@ export function NetworksSettingsTab(props: {
     });
     if (!confirmed) return;
     try {
-      await deleteNetworkProfile(name);
+      await store.catalog.deleteNetworkProfile(name);
     } catch (err) {
       pushToast({
         title: L(`Failed to delete "${name}"`, `删除网络档案“${name}”失败`),
@@ -190,7 +183,7 @@ export function NetworksSettingsTab(props: {
   const handleSaveYaml = async () => {
     savingYaml.set(true);
     try {
-      await saveNetworksYaml(getNetworksYamlDraft());
+      await store.catalog.saveNetworksYaml(store.catalog.networksYamlDraft());
     } catch (err) {
       pushToast({
         title: L("Invalid networks.yaml", "networks.yaml 格式无效"),
@@ -272,11 +265,11 @@ export function NetworksSettingsTab(props: {
               <SettingsItem first style={{ paddingHorizontal: 0, paddingVertical: 0 }}>
                 <CodeEditor
                   testID="networks-yaml-editor"
-                  value={getNetworksYamlDraft()}
+                  value={store.catalog.networksYamlDraft()}
                   language="yaml"
                   fontSize={getEditorFontSize()}
                   minHeight={320}
-                  onChange={(val) => setNetworksYamlDraft(val)}
+                  onChange={(val) => store.catalog.setNetworksYamlDraft(val)}
                 />
               </SettingsItem>
               <SettingsItem>

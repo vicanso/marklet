@@ -1,7 +1,7 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { L } from "../../../lib/i18n";
 import { stepTypeLabel } from "../../../lib/workflowI18n";
-import { openRunDetail } from "../../../store/appStore";
+import { useWorkbenchStore } from "../../../store/workbenchStore";
 import type {
   RunDetail,
   RunRecord,
@@ -101,6 +101,7 @@ function isSameJsonPayload(rawText: string, jsonVal: unknown): boolean {
 }
 
 export function StepDebugInspector(props: StepDebugInspectorProps) {
+  const store = useWorkbenchStore();
   const showReasoning = signal(false);
 
   const execRecord = (): StepExecutionRecord | null => {
@@ -452,7 +453,7 @@ export function StepDebugInspector(props: StepDebugInspectorProps) {
                                 size="sm"
                                 variant="outline"
                                 label={L("Inspect run", "查看运行")}
-                                onPress={() => openRunDetail(child().trace_id)}
+                                onPress={() => void store.shell.openRunDetail(child().trace_id)}
                               />
                             </View>
                           </Card>

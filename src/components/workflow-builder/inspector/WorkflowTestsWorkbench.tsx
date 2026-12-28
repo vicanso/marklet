@@ -1,15 +1,6 @@
 import { effect, signal, Text, View } from "nsh";
 import { L } from "../../../lib/i18n";
-import {
-  getActiveWorkspaceId,
-  getLastTestRunSummary,
-  getSelectedWorkflowName,
-  getTestResultsByKey,
-  getWorkflowDetail,
-  getWorkspaceTestDiagnostics,
-  getWorkspaceTestSuites,
-  isTestsRunning,
-} from "../../../store/appStore";
+import { useWorkbenchStore } from "../../../store/workbenchStore";
 import type {
   TestCaseResult,
   WorkflowTestCaseSummary,
@@ -36,18 +27,19 @@ export interface WorkflowTestsWorkbenchProps {
 }
 
 export function WorkflowTestsWorkbench(props: WorkflowTestsWorkbenchProps) {
+  const store = useWorkbenchStore();
   const expandedKeys = signal<Record<string, boolean>>({});
   let lastHighlighted: string | null = null;
 
   const currentWfCanonicalName = () =>
-    getWorkflowDetail()?.parsed?.name || getSelectedWorkflowName() || "";
+    store.workflows.selectedWorkflow()?.parsed?.name || store.workflows.selectedWorkflowName() || "";
 
   const currentTestSuite = (): WorkflowTestSuiteSummary | null => {
-    const selected = getSelectedWorkflowName();
+    const selected = store.workflows.selectedWorkflowName();
     const canonical = currentWfCanonicalName();
-    const fileStem = getWorkflowDetail()?.file_name?.replace(/\.md$/, "");
+    const fileStem = store.workflows.selectedWorkflow()?.file_name?.replace(/\.md$/, "");
     return (
-      getWorkspaceTestSuites().find(
+      store.quality.testSuites().find(
         (s) =>
           (canonical && s.workflow === canonical) ||
           (selected && s.workflow === selected) ||
@@ -59,12 +51,12 @@ export function WorkflowTestsWorkbench(props: WorkflowTestsWorkbenchProps) {
   const directTestCases = (): WorkflowTestCaseSummary[] => currentTestSuite()?.cases ?? [];
 
   const lookupCaseResult = (wfName: string, caseName: string): TestCaseResult | undefined =>
-    getTestResultsByKey()[`${wfName}::${caseName}`];
+    store.quality.testResultsByKey()[`${wfName}::${caseName}`];
 
   const callerTestResults = (): TestCaseResult[] => {
-    const summary = getLastTestRunSummary();
+    const summary = store.quality.lastTestRunSummary();
     const canonical = currentWfCanonicalName();
-    const selected = getSelectedWorkflowName();
+    const selected = store.workflows.selectedWorkflowName();
     if (!summary || (!canonical && !selected)) return [];
     return summary.results.filter(
       (r) => r.workflow !== canonical && r.workflow !== selected,
@@ -108,12 +100,12 @@ export function WorkflowTestsWorkbench(props: WorkflowTestsWorkbenchProps) {
           variant="primary"
           icon="play"
           label={L("Run tests", "运行测试")}
-          loading={isTestsRunning()}
-          disabled={!getSelectedWorkflowName()}
+          loading={store.quality.isTestsRunning()}
+          disabled={!store.workflows.selectedWorkflowName()}
           testID="wf-run-tests-btn"
           onPress={() => {
             const target = currentWfCanonicalName();
-            if (target) props.onRunTests(target, getActiveWorkspaceId());
+            if (target) props.onRunTests(target, store.workspaces.activeWorkspaceId());
           }}
         />
       </View>
@@ -152,7 +144,7 @@ export function WorkflowTestsWorkbench(props: WorkflowTestsWorkbenchProps) {
       </If>
 
       <If
-        when={getWorkspaceTestDiagnostics().some(
+        when={store.quality.testDiagnostics().some(
           (d) =>
             d.severity === "error" &&
             currentTestSuite()?.file_name === d.file_name,
@@ -170,7 +162,7 @@ export function WorkflowTestsWorkbench(props: WorkflowTestsWorkbenchProps) {
           }}
         >
           <Each
-            of={getWorkspaceTestDiagnostics().filter(
+            of={store.quality.testDiagnostics().filter(
               (d) =>
                 d.severity === "error" &&
                 currentTestSuite()?.file_name === d.file_name,

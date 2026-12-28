@@ -4,13 +4,7 @@ import { L } from "../../lib/i18n";
 import { resolveWorkspaceName } from "../../lib/statusFormat";
 import { formatUpcoming, since } from "../../lib/time";
 import { formatScheduleExpression } from "../../lib/workflowI18n";
-import {
-  getActiveWorkspaceId,
-  getStatsScope,
-  getWorkspaces,
-  openWorkflowEditor,
-  selectWorkspace,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { HealthyAutorunItem } from "../../store/types";
 import {
   alpha,
@@ -60,13 +54,14 @@ export function OverviewHealthyAutorunsSection(props: {
   items: HealthyAutorunItem[];
   onManageAutorun: () => void;
 }) {
+  const store = useWorkbenchStore();
   const expanded = signal(false);
 
   const handleOpenWorkflow = async (item: HealthyAutorunItem) => {
-    if (item.workspace_id && item.workspace_id !== getActiveWorkspaceId()) {
-      await selectWorkspace(item.workspace_id);
+    if (item.workspace_id && item.workspace_id !== store.workspaces.activeWorkspaceId()) {
+      await store.workspaces.select(item.workspace_id);
     }
-    await openWorkflowEditor(item.workflow_name);
+    await store.shell.openWorkflowEditor(item.workflow_name);
   };
 
   return (
@@ -115,10 +110,10 @@ export function OverviewHealthyAutorunsSection(props: {
                     resolveWorkspaceName(
                       item().workspace_id,
                       item().workspace_name,
-                      getWorkspaces(),
+                      store.workspaces.items(),
                     );
                   const showWsBadge = () =>
-                    (getStatsScope() === "all" || getWorkspaces().length > 1) &&
+                    (store.catalog.statsScope() === "all" || store.workspaces.items().length > 1) &&
                     Boolean(wsName());
                   const statusText = () => healthyStatusLabel(item());
                   return (

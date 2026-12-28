@@ -1,17 +1,6 @@
 import { L } from "../../lib/i18n";
-import {
-  deleteA2aPeer,
-  deleteConnection,
-  deleteManagedService,
-  deleteMcpServer,
-  deleteTool,
-  getA2aPeerConfigs,
-  getMcpServerConfigs,
-  testToolExecution,
-  upsertA2aPeer,
-  upsertMcpServer,
-} from "../../store/appStore";
 import type { ToolTestResult, UnifiedToolInfo, UnifiedToolSource } from "../../store/types";
+import type { WorkbenchStore } from "../../store/workbenchStore";
 import { confirmDestructiveAction, pushToast } from "../../ui";
 import {
   buildArgsFromForm,
@@ -124,7 +113,10 @@ export function convertToolTestInputs(
   return { formValues, rawJson };
 }
 
-export async function confirmAndDeleteConnection(name: string): Promise<boolean> {
+export async function confirmAndDeleteConnection(
+  store: WorkbenchStore,
+  name: string,
+): Promise<boolean> {
   const confirmed = await confirmDestructiveAction({
     title: L(`Remove connection "${name}"?`, `删除连接“${name}”？`),
     description: L(
@@ -135,7 +127,7 @@ export async function confirmAndDeleteConnection(name: string): Promise<boolean>
   });
   if (!confirmed) return false;
   try {
-    await deleteConnection(name);
+    await store.catalog.deleteConnection(name);
     return true;
   } catch (err) {
     pushToast({
@@ -147,7 +139,10 @@ export async function confirmAndDeleteConnection(name: string): Promise<boolean>
   }
 }
 
-export async function confirmAndDeleteTool(toolName: string): Promise<boolean> {
+export async function confirmAndDeleteTool(
+  store: WorkbenchStore,
+  toolName: string,
+): Promise<boolean> {
   const confirmed = await confirmDestructiveAction({
     title: L(`Delete tool "${toolName}"?`, `删除工具“${toolName}”？`),
     description: L(
@@ -158,7 +153,7 @@ export async function confirmAndDeleteTool(toolName: string): Promise<boolean> {
   });
   if (!confirmed) return false;
   try {
-    await deleteTool(toolName);
+    await store.catalog.deleteTool(toolName);
     return true;
   } catch (err) {
     pushToast({
@@ -170,7 +165,10 @@ export async function confirmAndDeleteTool(toolName: string): Promise<boolean> {
   }
 }
 
-export async function confirmAndDeleteMcp(serverName: string): Promise<boolean> {
+export async function confirmAndDeleteMcp(
+  store: WorkbenchStore,
+  serverName: string,
+): Promise<boolean> {
   const confirmed = await confirmDestructiveAction({
     title: L(`Remove MCP server "${serverName}"?`, `删除 MCP 服务“${serverName}”？`),
     description: L(
@@ -181,7 +179,7 @@ export async function confirmAndDeleteMcp(serverName: string): Promise<boolean> 
   });
   if (!confirmed) return false;
   try {
-    await deleteMcpServer(serverName);
+    await store.catalog.deleteMcpServer(serverName);
     return true;
   } catch (err) {
     pushToast({
@@ -193,7 +191,10 @@ export async function confirmAndDeleteMcp(serverName: string): Promise<boolean> 
   }
 }
 
-export async function confirmAndDeleteService(serviceId: string): Promise<boolean> {
+export async function confirmAndDeleteService(
+  store: WorkbenchStore,
+  serviceId: string,
+): Promise<boolean> {
   const confirmed = await confirmDestructiveAction({
     title: L(`Delete background service "${serviceId}"?`, `删除后台服务“${serviceId}”？`),
     description: L(
@@ -204,7 +205,7 @@ export async function confirmAndDeleteService(serviceId: string): Promise<boolea
   });
   if (!confirmed) return false;
   try {
-    await deleteManagedService(serviceId);
+    await store.catalog.deleteManagedService(serviceId);
     return true;
   } catch (err) {
     pushToast({
@@ -217,11 +218,12 @@ export async function confirmAndDeleteService(serviceId: string): Promise<boolea
 }
 
 export async function updateMcpToolApproval(
+  store: WorkbenchStore,
   serverName: string,
   fullToolName: string,
   requireApproval: boolean,
 ): Promise<void> {
-  const cfg = getMcpServerConfigs().find((s) => s.name === serverName);
+  const cfg = store.catalog.mcpServerConfigs().find((s) => s.name === serverName);
   if (!cfg) {
     pushToast({
       title: L(`MCP server "${serverName}" config not found`, `未找到 MCP 服务 ${serverName} 的配置`),
@@ -235,13 +237,16 @@ export async function updateMcpToolApproval(
   const existing = (cfg.require_approval_tools ?? []).filter(
     (n) => n !== shortName && n !== fullToolName,
   );
-  await upsertMcpServer(
+  await store.catalog.upsertMcpServer(
     { ...cfg, require_approval_tools: requireApproval ? [...existing, shortName] : existing },
     cfg.name,
   );
 }
 
-export async function confirmAndDeleteA2aPeer(peerName: string): Promise<boolean> {
+export async function confirmAndDeleteA2aPeer(
+  store: WorkbenchStore,
+  peerName: string,
+): Promise<boolean> {
   const confirmed = await confirmDestructiveAction({
     title: L(`Remove A2A peer "${peerName}"?`, `删除 A2A 节点“${peerName}”？`),
     description: L(
@@ -252,7 +257,7 @@ export async function confirmAndDeleteA2aPeer(peerName: string): Promise<boolean
   });
   if (!confirmed) return false;
   try {
-    await deleteA2aPeer(peerName);
+    await store.catalog.deleteA2aPeer(peerName);
     return true;
   } catch (err) {
     pushToast({
@@ -265,11 +270,12 @@ export async function confirmAndDeleteA2aPeer(peerName: string): Promise<boolean
 }
 
 export async function updateA2aToolApproval(
+  store: WorkbenchStore,
   peerName: string,
   fullToolName: string,
   requireApproval: boolean,
 ): Promise<void> {
-  const cfg = getA2aPeerConfigs().find((p) => p.name === peerName);
+  const cfg = store.catalog.a2aPeerConfigs().find((p) => p.name === peerName);
   if (!cfg) {
     pushToast({
       title: L(`A2A peer "${peerName}" config not found`, `未找到 A2A 节点 ${peerName} 的配置`),
@@ -283,19 +289,22 @@ export async function updateA2aToolApproval(
   const existing = (cfg.require_approval_skills ?? []).filter(
     (n) => n !== shortName && n !== fullToolName,
   );
-  await upsertA2aPeer(
+  await store.catalog.upsertA2aPeer(
     { ...cfg, require_approval_skills: requireApproval ? [...existing, shortName] : existing },
     cfg.name,
   );
 }
 
-export async function executeToolTestWithInput(opts: {
-  toolName: string;
-  schema: unknown;
-  mode: "form" | "json";
-  rawJson: string;
-  formValues: Record<string, string>;
-}): Promise<ToolTestResult | null> {
+export async function executeToolTestWithInput(
+  store: WorkbenchStore,
+  opts: {
+    toolName: string;
+    schema: unknown;
+    mode: "form" | "json";
+    rawJson: string;
+    formValues: Record<string, string>;
+  },
+): Promise<ToolTestResult | null> {
   const fields = extractSchemaFields(opts.schema);
   let args: unknown;
   if (opts.mode === "json") {
@@ -331,7 +340,7 @@ export async function executeToolTestWithInput(opts: {
   }
 
   try {
-    return await testToolExecution(opts.toolName, args);
+    return await store.catalog.testToolExecution(opts.toolName, args);
   } catch (err) {
     return {
       ok: false,

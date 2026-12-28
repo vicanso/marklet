@@ -1,13 +1,7 @@
 import { computed, linkedSignal, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { getKvCachePrefs, updateKvCachePrefs } from "../lib/preferences";
-import {
-  getActiveWorkspaceId,
-  getWorkspaceConfig,
-  refreshWorkspaceConfig,
-  saveWorkspaceConfig,
-  testKvCacheConnection,
-} from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type {
   KvCacheBackend,
   KvCacheMode,
@@ -211,6 +205,7 @@ function RedisConnectionFields(props: {
 
 /** Global Engine KV Cache defaults card stored in `<marklet_home>/config/preferences.yaml`. */
 export function GlobalKvCacheCard() {
+  const store = useWorkbenchStore();
   const prefsKey = computed(() => JSON.stringify(getKvCachePrefs()));
   const backendDraft = linkedSignal<KvCacheBackend>(() => {
     void prefsKey();
@@ -246,7 +241,7 @@ export function GlobalKvCacheCard() {
     }
     testing.set(true);
     try {
-      const res = await testKvCacheConnection({
+      const res = await store.catalog.testKvCacheConnection({
         backend: b,
         redis_url: urlDraft().trim(),
         timeout_ms: timeoutDraft(),
@@ -283,7 +278,7 @@ export function GlobalKvCacheCard() {
         timeoutMs: Math.min(30000, Math.max(100, Math.round(timeoutDraft()))),
         fallback: fallbackDraft(),
       });
-      await refreshWorkspaceConfig().catch(() => {});
+      await store.catalog.refreshWorkspaceConfig().catch(() => {});
       pushToast({
         title: L("Saved global KV cache defaults", "已保存全局 KV 缓存默认配置"),
         tone: "success",
@@ -390,15 +385,16 @@ export function GlobalKvCacheCard() {
 
 /** Workspace-scoped KV Cache override card stored in `config/workspace.yaml`. */
 export function WorkspaceKvCacheCard() {
+  const store = useWorkbenchStore();
   const cfgKey = computed(() => {
-    const cfg = getWorkspaceConfig();
+    const cfg = store.catalog.workspaceConfig();
     if (!cfg) return "";
     return JSON.stringify([cfg.configured_kv_cache ?? null, cfg.kv_cache ?? null]);
   });
   const modeDraft = linkedSignal<KvCacheMode>(() => {
     void cfgKey();
     return untracked(() => {
-      const rawMode = getWorkspaceConfig()?.configured_kv_cache?.mode;
+      const rawMode = store.catalog.workspaceConfig()?.configured_kv_cache?.mode;
       if (
         rawMode === "local" ||
         rawMode === "redis" ||
@@ -412,23 +408,23 @@ export function WorkspaceKvCacheCard() {
   });
   const urlDraft = linkedSignal(() => {
     void cfgKey();
-    return untracked(() => getWorkspaceConfig()?.configured_kv_cache?.redis_url ?? "");
+    return untracked(() => store.catalog.workspaceConfig()?.configured_kv_cache?.redis_url ?? "");
   });
   const prefixDraft = linkedSignal(() => {
     void cfgKey();
-    return untracked(() => getWorkspaceConfig()?.configured_kv_cache?.key_prefix ?? "");
+    return untracked(() => store.catalog.workspaceConfig()?.configured_kv_cache?.key_prefix ?? "");
   });
   const timeoutDraft = linkedSignal(() => {
     void cfgKey();
     return untracked(() => {
-      const cfg = getWorkspaceConfig();
+      const cfg = store.catalog.workspaceConfig();
       return cfg?.configured_kv_cache?.timeout_ms ?? cfg?.kv_cache?.timeout_ms ?? 1500;
     });
   });
   const fallbackDraft = linkedSignal<KvFallbackPolicy>(() => {
     void cfgKey();
     return untracked(() => {
-      const cfg = getWorkspaceConfig();
+      const cfg = store.catalog.workspaceConfig();
       const raw = cfg?.configured_kv_cache;
       const eff = cfg?.kv_cache;
       return raw?.fallback === "local" || raw?.fallback === "error"
@@ -445,11 +441,11 @@ export function WorkspaceKvCacheCard() {
     const mode = modeDraft();
     const effBackend: KvCacheBackend =
       mode === "inherit"
-        ? getWorkspaceConfig()?.kv_cache?.backend ?? getKvCachePrefs().backend
+        ? store.catalog.workspaceConfig()?.kv_cache?.backend ?? getKvCachePrefs().backend
         : mode;
     const targetUrl =
       mode === "inherit"
-        ? getWorkspaceConfig()?.kv_cache?.redis_url ?? getKvCachePrefs().redisUrl
+        ? store.catalog.workspaceConfig()?.kv_cache?.redis_url ?? getKvCachePrefs().redisUrl
         : urlDraft().trim() || getKvCachePrefs().redisUrl;
 
     if (effBackend !== "local") {
@@ -461,8 +457,8 @@ export function WorkspaceKvCacheCard() {
     }
     testing.set(true);
     try {
-      const res = await testKvCacheConnection({
-        workspace_id: getActiveWorkspaceId(),
+      const res = await store.catalog.testKvCacheConnection({
+        workspace_id: store.workspaces.activeWorkspaceId(),
         backend: effBackend,
         redis_url: targetUrl,
         timeout_ms: timeoutDraft(),
@@ -518,17 +514,17 @@ export function WorkspaceKvCacheCard() {
               fallback: fallbackDraft(),
             };
 
-    const cfg = getWorkspaceConfig();
+    const cfg = store.catalog.workspaceConfig();
     saving.set(true);
     try {
-      await saveWorkspaceConfig(
+      await store.catalog.saveWorkspaceConfig(
         {
           timezone: cfg?.configured_timezone ?? null,
           week_start: (cfg?.configured_week_start as WeekStart | undefined) ?? null,
           default_token_budget: cfg?.configured_default_token_budget ?? null,
           kv_cache: kvPayload,
         },
-        getActiveWorkspaceId(),
+        store.workspaces.activeWorkspaceId(),
         L("Saved workspace KV cache", "已保存工作区 KV 缓存"),
       );
     } catch (err) {
@@ -543,7 +539,7 @@ export function WorkspaceKvCacheCard() {
   };
 
   const effectiveBackend = () =>
-    getWorkspaceConfig()?.kv_cache?.backend ?? getKvCachePrefs().backend;
+    store.catalog.workspaceConfig()?.kv_cache?.backend ?? getKvCachePrefs().backend;
 
   return (
     <SettingsGroup

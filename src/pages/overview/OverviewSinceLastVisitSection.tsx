@@ -8,14 +8,7 @@ import {
   resolveWorkspaceName,
 } from "../../lib/statusFormat";
 import { formatLocalClock, formatVisitBaselineLabel, since } from "../../lib/time";
-import {
-  getActiveWorkspaceId,
-  getStatsScope,
-  getWorkspaces,
-  openRunDetail,
-  openRunsSinceLastVisit,
-  openWorkflowEditor,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { NotableRunEvent, OverviewSinceResponse } from "../../store/types";
 import {
   alpha,
@@ -195,6 +188,7 @@ export function OverviewSinceLastVisitSection(props: {
   summary: OverviewSinceResponse | null;
   visitBaseline: string | null;
 }) {
+  const store = useWorkbenchStore();
   const effectiveSinceIso = () =>
     props.summary?.since ||
     props.visitBaseline ||
@@ -207,13 +201,13 @@ export function OverviewSinceLastVisitSection(props: {
   const notableEvents = () => props.summary?.notable_events ?? [];
 
   const targetWorkspaceId = () =>
-    getStatsScope() === "workspace" ? getActiveWorkspaceId() : "all";
+    store.catalog.statsScope() === "workspace" ? store.workspaces.activeWorkspaceId() : "all";
 
   const jumpToRuns = (opts: {
     status?: "all" | "completed" | "failed";
     catchUp?: boolean;
   }) => {
-    void openRunsSinceLastVisit({
+    void store.shell.openRunsSinceLastVisit({
       since: effectiveSinceIso(),
       status: opts.status ?? "all",
       catchUp: Boolean(opts.catchUp),
@@ -309,10 +303,10 @@ export function OverviewSinceLastVisitSection(props: {
                 resolveWorkspaceName(
                   ev().workspace_id,
                   ev().workspace_name,
-                  getWorkspaces(),
+                  store.workspaces.items(),
                 );
               const showWsBadge = () =>
-                (getStatsScope() === "all" || getWorkspaces().length > 1) &&
+                (store.catalog.statsScope() === "all" || store.workspaces.items().length > 1) &&
                 Boolean(wsName());
               const showActorBadge = () =>
                 isExternalActor(ev().actor, ev().origin_kind);
@@ -324,9 +318,9 @@ export function OverviewSinceLastVisitSection(props: {
                   testID={`overview-since-event-${rowKeySuffix()}`}
                   onPress={() => {
                     if (ev().trace_id) {
-                      void openRunDetail(ev().trace_id);
+                      void store.shell.openRunDetail(ev().trace_id);
                     } else {
-                      void openWorkflowEditor(ev().workflow_name, ev().workspace_id);
+                      void store.shell.openWorkflowEditor(ev().workflow_name, ev().workspace_id);
                     }
                   }}
                   style={{ flexDirection: "row", alignItems: "center" }}

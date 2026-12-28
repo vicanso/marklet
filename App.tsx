@@ -1,14 +1,9 @@
-import { cleanup, colorScheme, effect, keymap, LayoutAnimation, mount, reduceMotion, signal, Text, untracked, UrlScheme, View, type ViewRef } from "nsh";
+import { cleanup, colorScheme, effect, keymap, LayoutAnimation, mount, reduceMotion, signal, Text, untracked, View, type ViewRef } from "nsh";
 import {
-  Application,
-  GlobalShortcut,
   isAvailable as desktopAvailable,
-  Menu,
   type MenuItem,
-  Tray,
   Window,
 } from "nsh/desktop";
-import { MarkletNative } from "marklet-native";
 import trayIcon from "./assets/tray.svg";
 import { NewRunDialog } from "./src/components/NewRunDialog";
 import { NewWorkspaceDialog } from "./src/components/NewWorkspaceDialog";
@@ -19,83 +14,20 @@ import { WorkspacePanelColumn } from "./src/components/panels/WorkspacePanelColu
 import { Sidebar } from "./src/components/Sidebar";
 import { getLangPref, getThemePref, L, setLangPref, setThemePref, toggleTheme } from "./src/lib/i18n";
 import {
-  flushPreferencesSave,
   getNotificationPrefs,
   getQuickRunPresets,
   getQuickRunShortcut,
   setCustomizeTabActive,
   setNotificationMode,
 } from "./src/lib/preferences";
-import { parseQuickTriggerUrl } from "./src/lib/quickTriggerUrl";
 import { buildDockMenuItems, buildTrayDescriptor, type TrayMenuCallbacks, type TrayMenuState } from "./src/lib/trayMenu";
 import { OverviewPage } from "./src/pages/OverviewPage";
 import { SessionsPage } from "./src/pages/SessionsPage";
 import { SettingsPage } from "./src/pages/SettingsPage";
 import { ToolsMcpPage } from "./src/pages/ToolsMcpPage";
 import { WorkflowsPage } from "./src/pages/WorkflowsPage";
-import {
-  activeSection,
-  bootstrapApp,
-  cancelPendingMemoryReclaim,
-  closeRunDetail,
-  closeWorkflowEditor,
-  createStarterPanel,
-  detachPanel,
-  dockAllDetachedPanels,
-  focusDetachedPanel,
-  getActivePanelName,
-  getActiveWorkspaceId,
-  getBootError,
-  getDaemonHealth,
-  getDetachedPanels,
-  getDockedPanels,
-  getLiveRunRecords,
-  getPanelColumnWidth,
-  getPanelEntry,
-  getPanelSnapshot,
-  getPanelSnapshots,
-  getPendingApprovals,
-  getPendingHumanInputs,
-  getSelectedTraceId,
-  getSelectedWorkflowName,
-  getServiceStatuses,
-  getSessions,
-  getSidebarProblemWorkflowCount,
-  getTrayMaturedTraceIds,
-  getWorkflowLiveTraceId,
-  getWorkflows,
-  getWorkspaces,
-  hideMainWindowToTray,
-  isBooted,
-  isCommandPaletteOpen,
-  isNewWorkspaceModalOpen,
-  isPanelCapableSection,
-  isRightPanelVisible,
-  isSidebarOpen,
-  isWindowVisible,
-  markOverviewVisitedIfActive,
-  mountPanel,
-  openEvolveDialog,
-  openOverviewProblems,
-  openQuickRunModal,
-  openRevisionsDialog,
-  openRunDetail,
-  openWorkflowEditor,
-  panelKey,
-  revealMainWindow,
-  selectSection,
-  setCommandPaletteOpen,
-  setNewRunModalOpen,
-  setNewWorkspaceModalOpen,
-  setPanelColumnWidth,
-  setSettingsTab,
-  setSidebarOpen,
-  setToolsTab,
-  setWorkflowDirectoryFilter,
-  startWorkflowRun,
-  syncPanelWorkbenchContext,
-  togglePanelColumn,
-} from "./src/store/appStore";
+import { createNshDesktopHostAdapter } from "./src/store/adapters/nshDesktopHostAdapter";
+import { createWorkbenchStore, useWorkbenchStore, WorkbenchContext } from "./src/store/workbenchStore";
 import {
   actionShortcutLabel,
   APP_ACTIONS,
@@ -145,6 +77,7 @@ function ensureAppKeymapLoaded() {
 
 function WorkbenchShell() {
   ensureAppKeymapLoaded();
+  const store = useWorkbenchStore();
 
   const surfaceLayoutSpring = {
     type: LayoutAnimation.Types.spring,
@@ -154,11 +87,11 @@ function WorkbenchShell() {
   let primaryPaneRef: ViewRef | null = null;
   let rightPaneShellRef: ViewRef | null = null;
 
-  let wasBootedForSidebar = untracked(isBooted);
-  let prevSidebarOpen = untracked(isSidebarOpen);
+  let wasBootedForSidebar = untracked(store.booted);
+  let prevSidebarOpen = untracked(store.shell.sidebarOpen);
   effect(() => {
-    const booted = isBooted();
-    const nextOpen = isSidebarOpen();
+    const booted = store.booted();
+    const nextOpen = store.shell.sidebarOpen();
     if (nextOpen !== prevSidebarOpen) {
       prevSidebarOpen = nextOpen;
       if (booted && wasBootedForSidebar && !reduceMotion()) {
@@ -169,11 +102,11 @@ function WorkbenchShell() {
     wasBootedForSidebar = booted;
   });
 
-  let wasBootedForPanels = untracked(isBooted);
-  let prevRightPanelVisible = untracked(isRightPanelVisible);
+  let wasBootedForPanels = untracked(store.booted);
+  let prevRightPanelVisible = untracked(store.panels.isRightPanelVisible);
   effect(() => {
-    const booted = isBooted();
-    const nextVisible = isRightPanelVisible();
+    const booted = store.booted();
+    const nextVisible = store.panels.isRightPanelVisible();
     if (nextVisible !== prevRightPanelVisible) {
       prevRightPanelVisible = nextVisible;
       if (booted && wasBootedForPanels && !reduceMotion()) {
@@ -185,46 +118,50 @@ function WorkbenchShell() {
   });
 
   effect(() => {
-    if (!isBooted()) return;
-    const wsId = getActiveWorkspaceId();
-    const _sec = activeSection();
-    const _wf = getSelectedWorkflowName();
-    const _run = getSelectedTraceId() ?? getWorkflowLiveTraceId();
-    const visible = isRightPanelVisible();
-    const activePanel = getActivePanelName();
-    const snaps = untracked(getPanelSnapshots);
-    const detached = untracked(getDetachedPanels);
+    if (!store.booted()) return;
+    const wsId = store.workspaces.activeWorkspaceId();
+    const _sec = store.shell.activeSection();
+    const _wf = store.workflows.selectedWorkflowName();
+    const _run = store.runs.selectedTraceId() ?? store.runs.workflowLiveTraceId();
+    const visible = store.panels.isRightPanelVisible();
+    const activePanel = store.panels.activePanelName();
+    const snaps = untracked(store.panels.snapshots);
+    const detached = untracked(store.panels.detachedPanels);
     if (visible || Object.keys(snaps).length > 0 || detached.length > 0) {
-      void syncPanelWorkbenchContext(wsId);
+      void store.panels.syncWorkbenchContext(wsId);
     }
     if (
       visible &&
       activePanel &&
       !detached.some((d) => d.workspaceId === wsId && d.panelName === activePanel) &&
-      !untracked(() => getPanelSnapshot(activePanel, wsId))
+      !untracked(() => store.panels.panelSnapshot(activePanel, wsId))
     ) {
-      void mountPanel(activePanel, wsId);
+      void store.panels.mount(activePanel, wsId);
     }
   });
 
-  keymap.onAction(APP_ACTIONS.toggleSidebar, () => setSidebarOpen(!isSidebarOpen()));
-  keymap.onAction(APP_ACTIONS.togglePanels, () => togglePanelColumn());
-  keymap.onAction(APP_ACTIONS.commandPalette, () => setCommandPaletteOpen(!isCommandPaletteOpen()));
-  keymap.onAction(APP_ACTIONS.navOverview, () => selectSection("overview"));
+  keymap.onAction(APP_ACTIONS.toggleSidebar, () =>
+    store.shell.setSidebarOpen(!store.shell.sidebarOpen()),
+  );
+  keymap.onAction(APP_ACTIONS.togglePanels, () => store.panels.toggleColumn());
+  keymap.onAction(APP_ACTIONS.commandPalette, () =>
+    store.shell.setCommandPaletteOpen(!store.shell.isCommandPaletteOpen()),
+  );
+  keymap.onAction(APP_ACTIONS.navOverview, () => store.shell.selectSection("overview"));
   keymap.onAction(APP_ACTIONS.navRuns, () => {
-    selectSection("sessions");
-    closeRunDetail();
+    store.shell.selectSection("sessions");
+    store.shell.closeRunDetail();
   });
   keymap.onAction(APP_ACTIONS.navWorkflows, () => {
-    selectSection("workflows");
-    closeWorkflowEditor();
+    store.shell.selectSection("workflows");
+    store.workflows.closeEditor();
   });
-  keymap.onAction(APP_ACTIONS.navTools, () => selectSection("tools"));
+  keymap.onAction(APP_ACTIONS.navTools, () => store.shell.selectSection("tools"));
   keymap.onAction(APP_ACTIONS.navSettings, () => {
     setCustomizeTabActive(false);
-    selectSection("settings");
+    store.shell.selectSection("settings");
   });
-  keymap.onAction(APP_ACTIONS.newRun, () => setNewRunModalOpen(true));
+  keymap.onAction(APP_ACTIONS.newRun, () => store.shell.setNewRunModalOpen(true));
 
   const commandItems = (): CommandItem[] => {
     const navGroup = L("Navigation", "导航");
@@ -313,15 +250,15 @@ function WorkbenchShell() {
       },
       ...(desktopAvailable
         ? (() => {
-            const wsId = getActiveWorkspaceId();
-            const activePanel = getActivePanelName();
+            const wsId = store.workspaces.activeWorkspaceId();
+            const activePanel = store.panels.activePanelName();
             const canDetach =
               Boolean(activePanel) &&
-              getDockedPanels(wsId).some((p) => p.name === activePanel);
-            const detached = getDetachedPanels();
+              store.panels.dockedPanels(wsId).some((p) => p.name === activePanel);
+            const detached = store.panels.detachedPanels();
             const items: CommandItem[] = [];
             if (canDetach && activePanel) {
-              const entry = getPanelEntry(activePanel, wsId);
+              const entry = store.panels.panelEntry(activePanel, wsId);
               const title = entry?.title?.trim() || activePanel;
               items.push({
                 id: "action:detach-panel",
@@ -356,7 +293,7 @@ function WorkbenchShell() {
         keywords: [preset.workflow, "preset", "quick", "快捷"],
       });
     }
-    for (const wf of getWorkflows()) {
+    for (const wf of store.workflows.items()) {
       const displayTitle = ((wf as { title?: string | null }).title ?? "").trim() || wf.name;
       items.push({
         id: `wf:${wf.name}`,
@@ -365,7 +302,7 @@ function WorkbenchShell() {
         keywords: [wf.name, wf.description ?? "", wf.model ?? ""],
       });
     }
-    for (const sess of getSessions().slice(0, 15)) {
+    for (const sess of store.runs.sessions().slice(0, 15)) {
       items.push({
         id: `trace:${sess.latest_trace_id}`,
         label: L(`Run: ${sess.workflow_name} (${sess.status})`, `运行：${sess.workflow_name} (${sess.status})`),
@@ -378,48 +315,48 @@ function WorkbenchShell() {
 
   const handleCommandSelect = (id: string) => {
     if (id === "nav:overview") {
-      selectSection("overview");
+      store.shell.selectSection("overview");
     } else if (id === "nav:sessions") {
-      selectSection("sessions");
-      closeRunDetail();
+      store.shell.selectSection("sessions");
+      store.shell.closeRunDetail();
     } else if (id === "nav:workflows") {
-      selectSection("workflows");
-      closeWorkflowEditor();
+      store.shell.selectSection("workflows");
+      store.workflows.closeEditor();
     } else if (id === "nav:workflows-autorun") {
-      setWorkflowDirectoryFilter("autorun");
-      selectSection("workflows");
-      closeWorkflowEditor();
+      store.workflows.setDirectoryFilter("autorun");
+      store.shell.selectSection("workflows");
+      store.workflows.closeEditor();
     } else if (id === "nav:tools") {
-      selectSection("tools");
+      store.shell.selectSection("tools");
     } else if (id === "nav:tools-services") {
-      setToolsTab("services");
-      selectSection("tools");
+      store.catalog.setToolsTab("services");
+      store.shell.selectSection("tools");
     } else if (id === "nav:settings") {
       setCustomizeTabActive(false);
-      selectSection("settings");
+      store.shell.selectSection("settings");
     } else if (id === "nav:customize") {
       setCustomizeTabActive(true);
-      selectSection("settings");
+      store.shell.selectSection("settings");
     } else if (id === "action:new-run") {
-      setNewRunModalOpen(true);
+      store.shell.setNewRunModalOpen(true);
     } else if (id === "action:evolve-workflow") {
-      openEvolveDialog({
-        workspaceId: getActiveWorkspaceId(),
-        workflowName: getSelectedWorkflowName() ?? undefined,
+      store.evolution.openEvolveDialog({
+        workspaceId: store.workspaces.activeWorkspaceId(),
+        workflowName: store.workflows.selectedWorkflowName() ?? undefined,
       });
     } else if (id === "action:workspace-revisions") {
-      openRevisionsDialog({
-        workspaceId: getActiveWorkspaceId(),
-        workflowName: getSelectedWorkflowName() ?? undefined,
+      store.evolution.openRevisionsDialog({
+        workspaceId: store.workspaces.activeWorkspaceId(),
+        workflowName: store.workflows.selectedWorkflowName() ?? undefined,
       });
     } else if (id === "action:new-workspace") {
-      setNewWorkspaceModalOpen(true);
+      store.shell.setNewWorkspaceModalOpen(true);
     } else if (id === "action:toggle-sidebar") {
-      setSidebarOpen(!isSidebarOpen());
+      store.shell.setSidebarOpen(!store.shell.sidebarOpen());
     } else if (id === "action:toggle-panels") {
-      togglePanelColumn();
+      store.panels.toggleColumn();
     } else if (id === "action:new-panel") {
-      void createStarterPanel();
+      void store.panels.createStarter();
     } else if (id === "action:toggle-theme") {
       toggleTheme();
     } else if (id === "action:lang-zh") {
@@ -431,51 +368,53 @@ function WorkbenchShell() {
     } else if (id === "action:toggle-notif-mute") {
       setNotificationMode(getNotificationPrefs().mode === "muted" ? "enabled" : "muted");
     } else if (id === "action:detach-panel") {
-      const wsId = getActiveWorkspaceId();
-      const activePanel = getActivePanelName();
-      if (activePanel && getDockedPanels(wsId).some((p) => p.name === activePanel)) {
-        void detachPanel(activePanel, wsId);
+      const wsId = store.workspaces.activeWorkspaceId();
+      const activePanel = store.panels.activePanelName();
+      if (activePanel && store.panels.dockedPanels(wsId).some((p) => p.name === activePanel)) {
+        void store.panels.detach(activePanel, wsId);
       }
     } else if (id === "action:dock-all-panels") {
-      void dockAllDetachedPanels({ focusMain: true });
+      void store.panels.dockAll({ focusMain: true });
     } else if (id.startsWith("preset:")) {
       const presetId = id.slice(7);
       const preset = getQuickRunPresets().find((p) => p.id === presetId);
       if (preset) {
-        void startWorkflowRun({
-          workspaceId: getActiveWorkspaceId(),
-          workflowName: preset.workflow,
-          input: preset.input,
-          source: "studio",
-          origin: "manual",
-          switchToSessions: true,
-        }).catch((err) => {
-          pushToast({
-            title: L(`Failed to run "${preset.title}"`, `启动「${preset.title}」失败`),
-            description: err instanceof Error ? err.message : String(err),
-            tone: "danger",
+        void store.runs
+          .startRun({
+            workspaceId: store.workspaces.activeWorkspaceId(),
+            workflowName: preset.workflow,
+            input: preset.input,
+            source: "studio",
+            origin: "manual",
+            switchToSessions: true,
+          })
+          .catch((err) => {
+            pushToast({
+              title: L(`Failed to run "${preset.title}"`, `启动「${preset.title}」失败`),
+              description: err instanceof Error ? err.message : String(err),
+              tone: "danger",
+            });
           });
-        });
       }
     } else if (id.startsWith("wf:")) {
-      void openWorkflowEditor(id.slice(3));
+      void store.shell.openWorkflowEditor(id.slice(3));
     } else if (id.startsWith("trace:")) {
-      void openRunDetail(id.slice(6));
+      void store.shell.openRunDetail(id.slice(6));
     }
   };
 
   return (
     <PageBarTrailingContext.Provider
       value={() =>
-        isPanelCapableSection(activeSection()) ? (
+        store.panels.isPanelCapableSection(store.shell.activeSection()) ? (
           <IconButton
             testID="toggle-workspace-panels-btn"
             icon="panel-right"
             size="sm"
-            selected={isRightPanelVisible()}
+            selected={store.panels.isRightPanelVisible()}
             shortcut={actionShortcutLabel(APP_ACTIONS.togglePanels, "mod+\\")}
             label={L("Toggle Workspace Panel", "切换工作区面板")}
-            onPress={togglePanelColumn}
+            onPress={store.panels.toggleColumn}
           />
         ) : null
       }
@@ -487,12 +426,12 @@ function WorkbenchShell() {
         }}
         testID="sidebar-shell"
         style={{
-          width: isSidebarOpen() ? size.sidebar : 0,
+          width: store.shell.sidebarOpen() ? size.sidebar : 0,
           overflow: "hidden",
           flexShrink: 0,
         }}
       >
-        <If when={isSidebarOpen()}>
+        <If when={store.shell.sidebarOpen()}>
           <View style={{ width: size.sidebar, flex: 1 }}>
             <Sidebar />
           </View>
@@ -506,22 +445,22 @@ function WorkbenchShell() {
           flex: 1,
           minWidth: 0,
           backgroundColor: colors.background,
-          borderTopLeftRadius: isSidebarOpen() ? 16 : 0,
-          borderBottomLeftRadius: isSidebarOpen() ? 16 : 0,
+          borderTopLeftRadius: store.shell.sidebarOpen() ? 16 : 0,
+          borderBottomLeftRadius: store.shell.sidebarOpen() ? 16 : 0,
           borderCurve: "continuous",
           overflow: "hidden",
-          boxShadow: isSidebarOpen() ? pageShadow.boxShadow : "none",
+          boxShadow: store.shell.sidebarOpen() ? pageShadow.boxShadow : "none",
           transitionProperty: reduceMotion() ? "none" : "all",
           transitionDuration: reduceMotion() ? 0 : duration.settle,
           transitionTimingFunction: reduceMotion() ? "linear" : springTiming(spring.surface),
         }}
       >
         <If
-          when={isBooted()}
+          when={store.booted()}
           else={
             <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 32 }}>
               <If
-                when={Boolean(getBootError())}
+                when={Boolean(store.bootError())}
                 else={
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
                     <Spinner size={18} tint={colors.muted} />
@@ -534,12 +473,12 @@ function WorkbenchShell() {
                 <Empty
                   icon="alert"
                   title={L("Failed to start Marklet engine", "Marklet 引擎启动失败")}
-                  description={getBootError() ?? ""}
+                  description={store.bootError() ?? ""}
                   action={
                     <Button
                       variant="primary"
                       label={L("Retry", "重试")}
-                      onPress={() => void bootstrapApp({ force: true })}
+                      onPress={() => void store.boot()}
                     />
                   }
                 />
@@ -556,30 +495,30 @@ function WorkbenchShell() {
                 testID="primary-workbench-pane"
                 style={{ flex: 1, minHeight: 0 }}
               >
-                <If when={activeSection() === "overview"}>
+                <If when={store.shell.activeSection() === "overview"}>
                   <OverviewPage />
                 </If>
-                <If when={activeSection() === "sessions"}>
+                <If when={store.shell.activeSection() === "sessions"}>
                   <SessionsPage />
                 </If>
-                <If when={activeSection() === "workflows"}>
+                <If when={store.shell.activeSection() === "workflows"}>
                   <WorkflowsPage />
                 </If>
-                <If when={activeSection() === "tools"}>
+                <If when={store.shell.activeSection() === "tools"}>
                   <ToolsMcpPage />
                 </If>
-                <If when={activeSection() === "settings" || activeSection() === "gallery"}>
+                <If when={store.shell.activeSection() === "settings" || store.shell.activeSection() === "gallery"}>
                   <SettingsPage />
                 </If>
               </View>
             </SplitPane>
             <SplitPane
-              size={getPanelColumnWidth()}
+              size={store.panels.columnWidth()}
               minSize={260}
               maxSize={560}
               fixed
-              visible={isRightPanelVisible()}
-              onResize={({ size: nextSize }) => setPanelColumnWidth(nextSize)}
+              visible={store.panels.isRightPanelVisible()}
+              onResize={({ size: nextSize }) => store.panels.setColumnWidth(nextSize)}
             >
               <View
                 ref={(r) => {
@@ -587,7 +526,7 @@ function WorkbenchShell() {
                 }}
                 style={{ flex: 1, minHeight: 0, overflow: "hidden" }}
               >
-                <If when={isRightPanelVisible()}>
+                <If when={store.panels.isRightPanelVisible()}>
                   <WorkspacePanelColumn />
                 </If>
               </View>
@@ -599,13 +538,13 @@ function WorkbenchShell() {
       <NewRunDialog />
       <WorkflowEvolveDialog />
       <WorkflowRevisionsDialog />
-      <If when={isNewWorkspaceModalOpen()}>
+      <If when={store.shell.isNewWorkspaceModalOpen()}>
         <NewWorkspaceDialog />
       </If>
       <CommandPalette
-        open={isCommandPaletteOpen()}
+        open={store.shell.isCommandPaletteOpen()}
         items={commandItems()}
-        onOpenChange={(open) => setCommandPaletteOpen(open)}
+        onOpenChange={(open) => store.shell.setCommandPaletteOpen(open)}
         onSelect={handleCommandSelect}
       />
       <AppToastStack />
@@ -615,57 +554,32 @@ function WorkbenchShell() {
 }
 
 function App() {
-  void bootstrapApp();
+  const host = createNshDesktopHostAdapter({ trayIcon });
+  const store = createWorkbenchStore({ host });
+  cleanup(() => store.dispose());
+  void store.boot();
 
-  const offUrlScheme = UrlScheme.on("open", ({ url }) => {
-    const parsed = parseQuickTriggerUrl(url);
-    if (!parsed) return;
-    revealMainWindow();
-    void openQuickRunModal({
-      workflow: parsed.workflow,
-      workspace: parsed.workspace,
-      input: parsed.input,
-      autoFillClipboard: parsed.clipboard,
-    });
+  let activeGlobalShortcut: string | null = null;
+  let offGlobalShortcut: (() => void) | null = null;
+  cleanup(() => {
+    offGlobalShortcut?.();
+    offGlobalShortcut = null;
   });
-  cleanup(offUrlScheme);
+  effect(() => {
+    const nextShortcut = getQuickRunShortcut().trim();
+    if (activeGlobalShortcut === nextShortcut) return;
+    offGlobalShortcut?.();
+    offGlobalShortcut = null;
+    activeGlobalShortcut = nextShortcut || null;
+    if (activeGlobalShortcut) {
+      offGlobalShortcut = store.host.setGlobalShortcut(activeGlobalShortcut, () => {
+        store.shell.revealMainWindow();
+        void store.shell.openQuickRunModal({ autoFillClipboard: true });
+      });
+    }
+  });
 
-  if (desktopAvailable) {
-    let registeredGlobalShortcut: string | null = null;
-    cleanup(() => {
-      if (registeredGlobalShortcut) {
-        GlobalShortcut.unregister(registeredGlobalShortcut);
-        registeredGlobalShortcut = null;
-      }
-    });
-    effect(() => {
-      const nextShortcut = getQuickRunShortcut().trim();
-      if (registeredGlobalShortcut && registeredGlobalShortcut !== nextShortcut) {
-        GlobalShortcut.unregister(registeredGlobalShortcut);
-        registeredGlobalShortcut = null;
-      }
-      if (!nextShortcut || nextShortcut === registeredGlobalShortcut) return;
-      registeredGlobalShortcut = nextShortcut;
-      void GlobalShortcut.register(nextShortcut, () => {
-        revealMainWindow();
-        void openQuickRunModal({ autoFillClipboard: true });
-      })
-        .then((ok) => {
-          if (!ok && registeredGlobalShortcut === nextShortcut) {
-            registeredGlobalShortcut = null;
-            pushToast({
-              title: L(
-                `Global shortcut "${nextShortcut}" could not be registered`,
-                `全局快捷键「${nextShortcut}」注册失败，可能已被其他应用占用`,
-              ),
-              tone: "warning",
-              timeoutMs: 3500,
-            });
-          }
-        })
-        .catch(() => {});
-    });
-    let quitting = false;
+  if (store.host.isDesktop) {
     const trayClockTick = signal(0);
     let trayExpiryTimer: ReturnType<typeof setTimeout> | null = null;
     const clearTrayExpiryTimer = () => {
@@ -676,48 +590,18 @@ function App() {
     };
     cleanup(() => {
       clearTrayExpiryTimer();
-      try {
-        Menu.setDockMenu(null);
-      } catch {
-        // Ignore on hosts without a Dock menu
-      }
-    });
-
-    const shutdownAndQuit = async () => {
-      if (quitting) return;
-      quitting = true;
-      clearTrayExpiryTimer();
-      cancelPendingMemoryReclaim();
-      markOverviewVisitedIfActive();
-      try {
-        await flushPreferencesSave();
-      } catch {
-        // best-effort flush before shutdown
-      }
-      try {
-        await MarkletNative.shutdown();
-      } catch {
-        // best-effort shutdown before exiting
-      }
-      Application.quit();
-    };
-
-    Application.setQuitMode("explicit");
-    Application.on("reopen", revealMainWindow);
-    Application.on("quitRequest", () => {
-      void shutdownAndQuit();
-    });
-    Application.on("quit", () => {
-      cancelPendingMemoryReclaim();
-      void MarkletNative.shutdown().catch(() => {});
+      store.host.syncChrome({
+        windowVisible: false,
+        dockBadgeCount: 0,
+        dockMenu: null,
+      });
     });
 
     effect(() => {
       const langPref = getLangPref();
       const themePref = getThemePref();
       const notifMode = getNotificationPrefs().mode;
-
-      Menu.setApplicationMenu([
+      const appMenu: MenuItem[] = [
         {
           label: "Marklet",
           submenu: [
@@ -727,9 +611,9 @@ function App() {
               label: L("Settings…", "设置…"),
               shortcut: "mod+,",
               onSelect: () => {
-                revealMainWindow();
+                store.shell.revealMainWindow();
                 setCustomizeTabActive(false);
-                selectSection("settings");
+                store.shell.selectSection("settings");
               },
             },
             {
@@ -770,24 +654,24 @@ function App() {
               label: L("New Run…", "新建运行…"),
               shortcut: "mod+n",
               onSelect: () => {
-                revealMainWindow();
-                setNewRunModalOpen(true);
+                store.shell.revealMainWindow();
+                store.shell.setNewRunModalOpen(true);
               },
             },
             {
               label: L("Command Palette…", "命令面板…"),
               shortcut: "mod+k",
               onSelect: () => {
-                revealMainWindow();
-                setCommandPaletteOpen(true);
+                store.shell.revealMainWindow();
+                store.shell.setCommandPaletteOpen(true);
               },
             },
             {
               label: L("Toggle Sidebar", "切换侧栏"),
               shortcut: "mod+b",
               onSelect: () => {
-                revealMainWindow();
-                setSidebarOpen(!isSidebarOpen());
+                store.shell.revealMainWindow();
+                store.shell.setSidebarOpen(!store.shell.sidebarOpen());
               },
             },
             { type: "separator" },
@@ -795,34 +679,34 @@ function App() {
               label: L("Overview", "概览"),
               shortcut: "mod+1",
               onSelect: () => {
-                revealMainWindow();
-                selectSection("overview");
+                store.shell.revealMainWindow();
+                store.shell.selectSection("overview");
               },
             },
             {
               label: L("Runs", "运行记录"),
               shortcut: "mod+2",
               onSelect: () => {
-                revealMainWindow();
-                selectSection("sessions");
-                closeRunDetail();
+                store.shell.revealMainWindow();
+                store.shell.selectSection("sessions");
+                store.shell.closeRunDetail();
               },
             },
             {
               label: L("Workflows", "工作流"),
               shortcut: "mod+3",
               onSelect: () => {
-                revealMainWindow();
-                selectSection("workflows");
-                closeWorkflowEditor();
+                store.shell.revealMainWindow();
+                store.shell.selectSection("workflows");
+                store.workflows.closeEditor();
               },
             },
             {
               label: L("Tools & Connections", "工具与连接"),
               shortcut: "mod+4",
               onSelect: () => {
-                revealMainWindow();
-                selectSection("tools");
+                store.shell.revealMainWindow();
+                store.shell.selectSection("tools");
               },
             },
           ],
@@ -842,62 +726,59 @@ function App() {
         {
           label: L("Window", "窗口"),
           submenu: (() => {
-            const detached = getDetachedPanels();
-            const wsNameById = new Map(getWorkspaces().map((w) => [w.id, w.name]));
+            const detached = store.panels.detachedPanels();
+            const wsNameById = new Map(store.workspaces.items().map((w) => [w.id, w.name]));
             const items: MenuItem[] = [
               {
                 label: L("Show Main Window", "显示主窗口"),
-                onSelect: () => revealMainWindow(),
+                onSelect: () => store.shell.revealMainWindow(),
               },
             ];
             if (detached.length > 0) {
               items.push({ type: "separator" });
               for (const d of detached) {
-                const title = getPanelEntry(d.panelName, d.workspaceId)?.title?.trim() || d.panelName;
+                const title = store.panels.panelEntry(d.panelName, d.workspaceId)?.title?.trim() || d.panelName;
                 const wsName = wsNameById.get(d.workspaceId);
                 items.push({
                   label: wsName ? `${title} (${wsName})` : title,
-                  onSelect: () => focusDetachedPanel(d.panelName, d.workspaceId),
+                  onSelect: () => store.panels.focusDetached(d.panelName, d.workspaceId),
                 });
               }
               items.push({ type: "separator" });
               items.push({
                 label: L("Dock All Panels to Main Window", "全部面板收回主窗口"),
-                onSelect: () => void dockAllDetachedPanels({ focusMain: true }),
+                onSelect: () => void store.panels.dockAll({ focusMain: true }),
               });
             }
             return items;
           })(),
         },
-      ]);
-    });
+      ];
 
-    effect(() => {
-      void getLangPref();
       void trayClockTick();
-      const nowMs = Date.now();
-      const workspaces = getWorkspaces();
-      const activeWsId = getActiveWorkspaceId();
+      const nowMs = store.now();
+      const workspaces = store.workspaces.items();
+      const activeWsId = store.workspaces.activeWorkspaceId();
       const activeWs =
         workspaces.find((w) => w.id === activeWsId) ?? workspaces[0] ?? null;
-      const daemonHealth = getDaemonHealth();
-      const bootError = getBootError();
-      const serviceStatuses = getServiceStatuses();
-      const pendingApprovals = getPendingApprovals();
-      const pendingHumanInputs = getPendingHumanInputs();
-      const problemWorkflowCount = getSidebarProblemWorkflowCount();
+      const daemonHealth = store.catalog.health();
+      const bootError = store.bootError();
+      const serviceStatuses = store.catalog.serviceStatuses();
+      const pendingApprovals = store.runs.approvals();
+      const pendingHumanInputs = store.runs.humanInputs();
+      const problemWorkflowCount = store.catalog.sidebarProblemWorkflowCount();
       const pinnedPresets = getQuickRunPresets().filter((p) => p.pinned);
-      const sessions = getSessions();
-      const workflows = getWorkflows();
-      const maturedRunningTraceIds = getTrayMaturedTraceIds();
+      const sessions = store.runs.sessions();
+      const workflows = store.workflows.items();
+      const maturedRunningTraceIds = store.runs.trayMaturedTraceIds();
       const runningCount = maturedRunningTraceIds.length;
-      const liveRunRecords = runningCount > 0 ? getLiveRunRecords() : undefined;
-      const notificationMode = getNotificationPrefs().mode;
+      const liveRunRecords = runningCount > 0 ? store.runs.liveRunRecords() : undefined;
+      const notificationMode = notifMode;
       const wsNameById = new Map(workspaces.map((w) => [w.id, w.name]));
-      const trayDetachedPanels = getDetachedPanels().map((d) => ({
+      const trayDetachedPanels = store.panels.detachedPanels().map((d) => ({
         workspaceId: d.workspaceId,
         panelName: d.panelName,
-        title: getPanelEntry(d.panelName, d.workspaceId)?.title,
+        title: store.panels.panelEntry(d.panelName, d.workspaceId)?.title,
         workspaceName: wsNameById.get(d.workspaceId),
       }));
 
@@ -922,77 +803,74 @@ function App() {
         detachedPanels: trayDetachedPanels,
       };
       const trayCallbacks: TrayMenuCallbacks = {
-        onShowWindow: revealMainWindow,
+        onShowWindow: store.shell.revealMainWindow,
         onOpenOverview: () => {
-          revealMainWindow();
-          selectSection("overview");
+          store.shell.revealMainWindow();
+          store.shell.selectSection("overview");
         },
         onOpenOverviewProblems: () => {
-          revealMainWindow();
-          openOverviewProblems();
+          store.shell.revealMainWindow();
+          store.shell.openOverviewProblems();
         },
         onOpenRunsList: () => {
-          revealMainWindow();
-          selectSection("sessions");
-          closeRunDetail();
+          store.shell.revealMainWindow();
+          store.shell.selectSection("sessions");
+          store.shell.closeRunDetail();
         },
         onOpenRunDetail: (traceId) => {
-          revealMainWindow();
-          void openRunDetail(traceId);
+          store.shell.revealMainWindow();
+          void store.shell.openRunDetail(traceId);
         },
         onOpenEngineSettings: () => {
-          revealMainWindow();
+          store.shell.revealMainWindow();
           setCustomizeTabActive(false);
-          setSettingsTab("engine");
-          selectSection("settings");
+          store.shell.setSettingsTab("engine");
+          store.shell.selectSection("settings");
         },
         onOpenBackgroundServices: () => {
-          revealMainWindow();
-          setToolsTab("services");
-          selectSection("tools");
+          store.shell.revealMainWindow();
+          store.catalog.setToolsTab("services");
+          store.shell.selectSection("tools");
         },
         onNewRun: () => {
-          revealMainWindow();
-          setNewRunModalOpen(true);
+          store.shell.revealMainWindow();
+          store.shell.setNewRunModalOpen(true);
         },
         onLaunchPreset: (preset) => {
-          revealMainWindow();
-          void startWorkflowRun({
-            workspaceId: getActiveWorkspaceId(),
-            workflowName: preset.workflow,
-            input: preset.input,
-            source: "studio",
-            origin: "manual",
-            switchToSessions: true,
-          }).catch((err) => {
-            pushToast({
-              title: L(`Failed to run "${preset.title}"`, `启动「${preset.title}」失败`),
-              description: err instanceof Error ? err.message : String(err),
-              tone: "danger",
+          store.shell.revealMainWindow();
+          void store.runs
+            .startRun({
+              workspaceId: store.workspaces.activeWorkspaceId(),
+              workflowName: preset.workflow,
+              input: preset.input,
+              source: "studio",
+              origin: "manual",
+              switchToSessions: true,
+            })
+            .catch((err) => {
+              pushToast({
+                title: L(`Failed to run "${preset.title}"`, `启动「${preset.title}」失败`),
+                description: err instanceof Error ? err.message : String(err),
+                tone: "danger",
+              });
             });
-          });
         },
         onSetNotificationMode: (mode) => setNotificationMode(mode),
         onFocusDetachedPanel: (workspaceId, panelName) =>
-          focusDetachedPanel(panelName, workspaceId),
-        onDockAllDetachedPanels: () => void dockAllDetachedPanels({ focusMain: true }),
-        onQuit: () => void shutdownAndQuit(),
+          store.panels.focusDetached(panelName, workspaceId),
+        onDockAllDetachedPanels: () => void store.panels.dockAll({ focusMain: true }),
+        onQuit: () => void store.shell.shutdownAndQuit(),
       };
 
       const tray = buildTrayDescriptor(trayState, trayCallbacks);
-
-      Tray.set({
-        icon: trayIcon,
-        tooltip: tray.tooltip,
-        title: tray.title,
-        menu: tray.menu,
+      const dockMenu = buildDockMenuItems(trayState, trayCallbacks);
+      store.host.syncChrome({
+        windowVisible: store.shell.isWindowVisible(),
+        dockBadgeCount: store.needsMe.waitsCount(),
+        tray,
+        dockMenu,
+        applicationMenu: appMenu,
       });
-
-      try {
-        Menu.setDockMenu(buildDockMenuItems(trayState, trayCallbacks));
-      } catch {
-        // Ignore on platforms/hosts without Dock menus
-      }
 
       clearTrayExpiryTimer();
       if (tray.nextExpiryAtMs !== null) {
@@ -1006,27 +884,28 @@ function App() {
   }
 
   return (
-    <>
+    <WorkbenchContext.Provider value={store}>
       <Window
         id="main"
         title="Marklet"
         titleBar={{ style: "hidden", height: size.bar }}
-        open={isWindowVisible()}
+        open={store.shell.isWindowVisible()}
         closeOnPress={false}
         restoreBounds
-        onClosePress={() => hideMainWindowToTray()}
+        onClosePress={() => store.shell.hideMainWindowToTray()}
         onOpenChange={(ev) => {
-          if (!ev.open) hideMainWindowToTray();
+          if (!ev.open) store.shell.hideMainWindowToTray();
         }}
       >
-        <If when={isWindowVisible()}>
+        <If when={store.shell.isWindowVisible()}>
           <WorkbenchShell />
         </If>
       </Window>
-      <If when={desktopAvailable && isBooted()}>
-        <Each of={getDetachedPanels()} key={(d) => panelKey(d.workspaceId, d.panelName)}>
+      <If when={desktopAvailable && store.booted()}>
+        <Each of={store.panels.detachedPanels()} key={(d) => store.panels.panelKey(d.workspaceId, d.panelName)}>
           {(d) => (
             <DetachedPanelWindow
+              store={store}
               workspaceId={d().workspaceId}
               panelName={d().panelName}
               alwaysOnTop={d().alwaysOnTop}
@@ -1034,7 +913,7 @@ function App() {
           )}
         </Each>
       </If>
-    </>
+    </WorkbenchContext.Provider>
   );
 }
 

@@ -1,13 +1,6 @@
 import { effect, signal, Text, untracked, View } from "nsh";
 import { L } from "../../lib/i18n";
-import {
-  getActorDiagnostics,
-  getActorGroups,
-  getActorsYamlDraft,
-  saveActorsGroups,
-  saveActorsYaml,
-  setActorsYamlDraft,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import {
   Badge,
   Button,
@@ -51,7 +44,8 @@ function parseMembers(text: string): string[] {
 }
 
 export function ActorGroupsCard() {
-  const rows = signal<EditableActorGroupRow[]>(groupsRecordToRows(getActorGroups()));
+  const store = useWorkbenchStore();
+  const rows = signal<EditableActorGroupRow[]>(groupsRecordToRows(store.catalog.actorGroups()));
   const newGroupName = signal("");
   const newGroupMembers = signal("");
   const rawMode = signal(false);
@@ -59,7 +53,7 @@ export function ActorGroupsCard() {
   const errorMsg = signal<string | null>(null);
 
   effect(() => {
-    const groups = getActorGroups();
+    const groups = store.catalog.actorGroups();
     untracked(() => {
       rows.set(groupsRecordToRows(groups));
       errorMsg.set(null);
@@ -118,7 +112,7 @@ export function ActorGroupsCard() {
 
     saving.set(true);
     try {
-      await saveActorsGroups(groups);
+      await store.catalog.saveActorsGroups(groups);
       newGroupName.set("");
       newGroupMembers.set("");
     } catch (err) {
@@ -133,7 +127,7 @@ export function ActorGroupsCard() {
     errorMsg.set(null);
     saving.set(true);
     try {
-      await saveActorsYaml(getActorsYamlDraft());
+      await store.catalog.saveActorsYaml(store.catalog.actorsYamlDraft());
     } catch (err) {
       errorMsg.set(err instanceof Error ? err.message : String(err));
     } finally {
@@ -168,9 +162,9 @@ export function ActorGroupsCard() {
             />
           </View>
 
-          <If when={getActorDiagnostics().length > 0}>
+          <If when={store.catalog.actorDiagnostics().length > 0}>
             <View style={{ gap: 4 }}>
-              <Each of={getActorDiagnostics()} key={(d) => `${d.code}:${d.message}`}>
+              <Each of={store.catalog.actorDiagnostics()} key={(d) => `${d.code}:${d.message}`}>
                 {(diag) => (
                   <Text
                     style={{
@@ -191,10 +185,10 @@ export function ActorGroupsCard() {
               <View style={{ gap: 8 }}>
                 <Textarea
                   testID="actors-yaml-input"
-                  value={getActorsYamlDraft()}
+                  value={store.catalog.actorsYamlDraft()}
                   monospace
                   minHeight={160}
-                  onChange={(val) => setActorsYamlDraft(val)}
+                  onChange={(val) => store.catalog.setActorsYamlDraft(val)}
                 />
                 <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
                   <Button

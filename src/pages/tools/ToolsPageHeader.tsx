@@ -4,13 +4,7 @@ import { McpEditorDialog } from "../../components/McpEditorDialog";
 import { ServiceEditorDialog } from "../../components/ServiceEditorDialog";
 import { ToolEditorDialog } from "../../components/ToolEditorDialog";
 import { L } from "../../lib/i18n";
-import {
-  getSelectedToolsFile,
-  getToolConfigFiles,
-  isSidebarOpen,
-  loadToolsRawFile,
-  setSidebarOpen,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type {
   A2aPeerConfig,
   ConnectionConfig,
@@ -166,14 +160,15 @@ export function ToolsPageHeader(props: {
   onSaveServicesYaml: () => void;
   onRefreshServices: () => void;
 }) {
+  const store = useWorkbenchStore();
   return (
     <PageBar
       testID={props.testID}
       floating={props.floating}
       scrolled={props.scrolled}
       title={L("Tools & Connections", "工具与连接")}
-      sidebarOpen={isSidebarOpen()}
-      onOpenSidebar={() => setSidebarOpen(true)}
+      sidebarOpen={store.shell.sidebarOpen()}
+      onOpenSidebar={() => store.shell.setSidebarOpen(true)}
     >
       <>
         <Segmented
@@ -299,10 +294,10 @@ export function ToolsPageHeader(props: {
                   <SelectField
                     size="sm"
                     testID="tools-yaml-file-select"
-                    value={getSelectedToolsFile()}
-                    items={getToolConfigFiles().map((f) => ({ value: f, title: f }))}
+                    value={store.catalog.selectedToolsFile()}
+                    items={store.catalog.toolConfigFiles().map((f) => ({ value: f, title: f }))}
                     onChange={(val) => {
-                      if (val) void loadToolsRawFile(val);
+                      if (val) void store.catalog.loadToolsRawFile(val);
                     }}
                   />
                 </View>

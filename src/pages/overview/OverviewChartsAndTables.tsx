@@ -6,13 +6,7 @@ import { L } from "../../lib/i18n";
 import { formatProviderLabel } from "../../lib/modelI18n";
 import { formatCompactTokens, formatMoney, resolveWorkspaceName } from "../../lib/statusFormat";
 import { formatDuration } from "../../lib/time";
-import {
-  getStatsScope,
-  getWorkspaces,
-  openWorkflowEditor,
-  selectSection,
-  setSettingsTab,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type {
   DailyStatsPoint,
   ModelUsageStats,
@@ -110,6 +104,7 @@ export function OverviewDailyTrendSection(props: {
 }
 
 export function OverviewModelBreakdownSection(props: { modelRows: ModelUsageStats[] }) {
+  const store = useWorkbenchStore();
   return (
     <SettingsGroup
       testID="overview-models-section"
@@ -121,8 +116,8 @@ export function OverviewModelBreakdownSection(props: { modelRows: ModelUsageStat
           variant="ghost"
           label={L("Configure models", "配置模型与单价")}
           onPress={() => {
-            setSettingsTab("models");
-            selectSection("settings");
+            store.shell.setSettingsTab("models");
+            store.shell.selectSection("settings");
           }}
         />
       }
@@ -207,6 +202,7 @@ export function OverviewTopWorkflowsSection(props: {
   workflowRows: WorkflowUsageStats[];
   budgetByWorkflowName: Record<string, TokenBudgetStatus>;
 }) {
+  const store = useWorkbenchStore();
   return (
     <SettingsGroup
       testID="overview-workflows-section"
@@ -226,10 +222,10 @@ export function OverviewTopWorkflowsSection(props: {
                 resolveWorkspaceName(
                   wf().workspace_id,
                   wf().workspace_name,
-                  getWorkspaces(),
+                  store.workspaces.items(),
                 );
               const showWsBadge = () =>
-                (getStatsScope() === "all" || getWorkspaces().length > 1) &&
+                (store.catalog.statsScope() === "all" || store.workspaces.items().length > 1) &&
                 Boolean(wsName());
               return (
                 <SettingsItem
@@ -237,9 +233,9 @@ export function OverviewTopWorkflowsSection(props: {
                   first={idx() === 0}
                   onPress={() => {
                     if (wf().workflow_name.startsWith("job:")) {
-                      selectSection("workflows");
+                      store.shell.selectSection("workflows");
                     } else {
-                      void openWorkflowEditor(wf().workflow_name, wf().workspace_id);
+                      void store.shell.openWorkflowEditor(wf().workflow_name, wf().workspace_id);
                     }
                   }}
                   style={{ flexDirection: "row", alignItems: "center" }}

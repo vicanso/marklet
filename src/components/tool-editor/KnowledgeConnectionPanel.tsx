@@ -1,12 +1,7 @@
 import { signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { formatLocalClock } from "../../lib/time";
-import {
-  deleteKnowledgeDocument,
-  reindexKnowledgeConnection,
-  searchKnowledgePreview,
-  upsertKnowledgeDocument,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type {
   ConnectionConfig,
   KnowledgeIndexStatus,
@@ -47,6 +42,7 @@ export function KnowledgeConnectionPanel(props: {
   status: KnowledgeIndexStatus | null;
   testIdPrefix: string;
 }) {
+  const store = useWorkbenchStore();
   const reindexing = signal(false);
   const query = signal("");
   const searching = signal(false);
@@ -74,7 +70,7 @@ export function KnowledgeConnectionPanel(props: {
     reindexing.set(true);
     searchError.set(null);
     try {
-      await reindexKnowledgeConnection(props.connection.name);
+      await store.catalog.reindexKnowledgeConnection(props.connection.name);
     } catch (err) {
       searchError.set(err instanceof Error ? err.message : String(err));
     } finally {
@@ -88,8 +84,7 @@ export function KnowledgeConnectionPanel(props: {
     searching.set(true);
     searchError.set(null);
     try {
-      const res = await searchKnowledgePreview(props.connection.name, {
-        query: q,
+      const res = await store.catalog.searchKnowledgePreview(props.connection.name, q, {
         top_k: 5,
       });
       hits.set(res.hits ?? []);
@@ -116,7 +111,7 @@ export function KnowledgeConnectionPanel(props: {
     }
     savingDoc.set(true);
     try {
-      await upsertKnowledgeDocument(props.connection.name, {
+      await store.catalog.upsertKnowledgeDocument(props.connection.name, {
         doc_id: id,
         title,
         content,
@@ -141,7 +136,7 @@ export function KnowledgeConnectionPanel(props: {
     if (deletingDocId()) return;
     deletingDocId.set(targetDocId);
     try {
-      await deleteKnowledgeDocument(props.connection.name, targetDocId);
+      await store.catalog.deleteKnowledgeDocument(props.connection.name, targetDocId);
       if (query().trim()) {
         await handleSearch();
       }

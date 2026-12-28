@@ -1,5 +1,5 @@
 import { batch, cleanup, Clipboard, computed, effect, Image, linkedSignal, List, reduceMotion, Scroll, type ScrollRef, signal, Text, View } from "nsh";
-import { extractAttachmentFilename, fetchAttachmentPreview, isDataImageUri } from "../lib/attachments";
+import { extractAttachmentFilename, isDataImageUri } from "../lib/attachments";
 import { OnboardingBanner } from "../components/OnboardingBanner";
 import {
   computeEffectiveRunMetrics,
@@ -21,45 +21,13 @@ import {
   runStatusLabel,
 } from "../lib/statusFormat";
 import { dayLabel, formatDuration, formatLocalClock } from "../lib/time";
-import {
-  cancelRun,
-  closeRunDetail,
-  getActiveWorkspaceId,
-  getPendingApprovals,
-  getPendingHumanInputs,
-  getRuns,
-  getRunsIncludeDebug,
-  getRunsOriginFilter,
-  getSelectedDetail,
-  getSelectedTraceId,
-  getSessionCatchUpFilter,
-  getSessionHideEmpty,
-  getSessionSearchQuery,
-  getSessionsHasMore,
-  getSessionSinceFilter,
-  getSessionStatusFilter,
-  getSessionWorkflowFilter,
-  getStreamingText,
-  getWorkflows,
-  getWorkspaces,
-  isRunDetailOpen,
-  isSessionsLoading,
-  isSidebarOpen,
-  loadMoreSessions,
-  openEvolveDialog,
-  openRunDetail,
-  openWorkflowEditor,
-  refreshSessions,
-  saveRunAsEvalCase,
-  saveRunAsTestCase,
-  setNewRunModalOpen,
-  setSessionFilters,
-  setSidebarOpen,
-  setWorkflowPaneTab,
-  startWorkflowRun,
-} from "../store/appStore";
-import { storeSignals } from "../store/state";
-import type { RunRecord, SaveEvalCaseResult, SaveTestCaseResult } from "../store/types";
+import { useWorkbenchStore } from "../store/workbenchStore";
+import type {
+  RunRecord,
+  SaveEvalCaseResult,
+  SaveTestCaseResult,
+  WorkflowSummary,
+} from "../store/types";
 import {
   alpha,
   Badge,
@@ -112,11 +80,11 @@ function isCandidateText(val: unknown): string | null {
   return trimmed;
 }
 
-function runHeadline(run: RunRecord): string {
+function runHeadline(run: RunRecord, workflows: readonly WorkflowSummary[]): string {
   const input = run.input_json;
   if (input && typeof input === "object" && !Array.isArray(input)) {
     const obj = input as Record<string, unknown>;
-    const wf = getWorkflows().find((w) => w.name === run.workflow_name);
+    const wf = workflows.find((w) => w.name === run.workflow_name);
     if (wf && wf.inputs.length > 0) {
       for (const field of wf.inputs) {
         const text = isCandidateText(obj[field.name]);
@@ -139,16 +107,17 @@ function runHeadline(run: RunRecord): string {
       if (text) return text;
     }
   }
-  return wfTitleOrName(run.workflow_name);
+  return wfTitleOrName(run.workflow_name, workflows);
 }
 
-function wfTitleOrName(workflowName: string): string {
-  const wf = getWorkflows().find((w) => w.name === workflowName);
+function wfTitleOrName(workflowName: string, workflows: readonly WorkflowSummary[]): string {
+  const wf = workflows.find((w) => w.name === workflowName);
   const title = wf?.title?.trim();
   return title ? title : workflowName;
 }
 
 function RunInputValueCell(props: { value: string }) {
+  const store = useWorkbenchStore();
   const thumbSrc = signal<string | null>(null);
   let lastKey = "";
 
@@ -167,7 +136,8 @@ function RunInputValueCell(props: { value: string }) {
     }
     if (lastKey === filename) return;
     lastKey = filename;
-    void fetchAttachmentPreview(filename)
+    void store.catalog
+      .fetchAttachmentPreview(filename)
       .then((dataUrl) => {
         if (lastKey === filename) {
           thumbSrc.set(dataUrl);
@@ -275,12 +245,13 @@ type RunListEntry =
     };
 
 export function SessionsPage() {
+  const store = useWorkbenchStore();
   const rerunning = signal(false);
   const cancelling = signal(false);
   const loadingMore = signal(false);
   const savingTest = signal(false);
   const savingEval = signal(false);
-  const viewKey = computed(() => `${isRunDetailOpen()}:${getSelectedTraceId() ?? ""}`);
+  const viewKey = computed(() => `${store.shell.isRunDetailOpen()}:${store.runs.selectedTraceId() ?? ""}`);
   const listScrollY = linkedSignal(() => (void viewKey(), 0));
   const detailScrollY = linkedSignal(() => (void viewKey(), 0));
   const listScrolled = computed(() => listScrollY() > 2);
@@ -311,7 +282,7 @@ export function SessionsPage() {
   const compact = () => getUiDensity() === "compact";
 
   const originFilterValue = (): RunOriginFilterValue => {
-    const raw = getRunsOriginFilter().trim().toLowerCase();
+    const raw = store.runs.runsOriginFilter().trim().toLowerCase();
     if (raw === "api" || raw === "cli" || raw === "api,cli") return "api,cli";
     if (
       raw === "manual" ||
@@ -327,37 +298,28 @@ export function SessionsPage() {
 
   const workflowTitleMap = computed(() => {
     const map = new Map<string, string>();
-    for (const wf of getWorkflows()) {
+    for (const wf of store.workflows.items()) {
       const title = wf.title?.trim();
       if (title) map.set(wf.name, title);
     }
     return map;
   });
 
-  const pendingAttentionByTrace = computed(() => {
-    const counts = new Map<string, number>();
-    for (const apr of getPendingApprovals()) {
-      counts.set(apr.trace_id, (counts.get(apr.trace_id) ?? 0) + 1);
-    }
-    for (const inp of getPendingHumanInputs()) {
-      counts.set(inp.trace_id, (counts.get(inp.trace_id) ?? 0) + 1);
-    }
-    return counts;
-  });
+  const pendingAttentionByTrace = store.needsMe.countByTrace;
 
   const runEntries = computed<RunListEntry[]>(() => {
-    const originFilter = getRunsOriginFilter();
-    const includeDebug = getRunsIncludeDebug();
-    const workflowFilter = getSessionWorkflowFilter().trim();
-    const sinceFilter = getSessionSinceFilter();
-    const catchUpFilter = getSessionCatchUpFilter();
+    const originFilter = store.runs.runsOriginFilter();
+    const includeDebug = store.runs.runsIncludeDebug();
+    const workflowFilter = store.runs.sessionWorkflowFilter().trim();
+    const sinceFilter = store.runs.sessionSinceFilter();
+    const catchUpFilter = store.runs.sessionCatchUpFilter();
     const attention = pendingAttentionByTrace();
     const titleByName = workflowTitleMap();
     const out: RunListEntry[] = [];
     let currentDay = "";
     let groupCount = 0;
 
-    for (const r of getRuns()) {
+    for (const r of store.runs.runs()) {
       if (
         !matchesRunFilters(
           r,
@@ -394,7 +356,7 @@ export function SessionsPage() {
     return out;
   });
 
-  const detail = () => getSelectedDetail();
+  const detail = () => store.runs.selectedDetail();
   const detailMetrics = computed(() => (detail() ? computeEffectiveRunMetrics(detail()!) : null));
 
   const isInputExpanded = (traceId: string) => Boolean(expandedInputByTrace()[traceId]);
@@ -407,7 +369,7 @@ export function SessionsPage() {
     if (!d || cancelling()) return;
     cancelling.set(true);
     try {
-      await cancelRun(d.run.trace_id);
+      await store.runs.cancelRun(d.run.trace_id);
     } catch (err) {
       pushToast({
         title: L("Failed to cancel run", "中止运行失败"),
@@ -422,7 +384,7 @@ export function SessionsPage() {
   const workflowFilterOptions = (): SelectOption[] => {
     const opts: SelectOption[] = [{ value: "all", title: L("All workflows", "全部工作流") }];
     const seen = new Set<string>(["all"]);
-    for (const wf of getWorkflows()) {
+    for (const wf of store.workflows.items()) {
       if (!wf.name || seen.has(wf.name)) continue;
       seen.add(wf.name);
       const title = wf.title?.trim();
@@ -431,12 +393,12 @@ export function SessionsPage() {
         title: title ? `${title} (${wf.name})` : wf.name,
       });
     }
-    for (const r of getRuns()) {
+    for (const r of store.runs.runs()) {
       if (!r.workflow_name || seen.has(r.workflow_name)) continue;
       seen.add(r.workflow_name);
       opts.push({ value: r.workflow_name, title: r.workflow_name });
     }
-    const active = getSessionWorkflowFilter().trim();
+    const active = store.runs.sessionWorkflowFilter().trim();
     if (active && active !== "all" && !seen.has(active)) {
       opts.push({ value: active, title: active });
     }
@@ -445,36 +407,36 @@ export function SessionsPage() {
 
   const shownRunCount = computed(() => runEntries().filter((e) => e.kind === "run").length);
   const hasActiveRunFilters = () =>
-    getSessionWorkflowFilter() !== "all" ||
-    getSessionStatusFilter() !== "all" ||
-    getRunsOriginFilter() !== "all" ||
-    Boolean(getSessionSinceFilter()) ||
-    getSessionCatchUpFilter() ||
-    Boolean(getSessionSearchQuery().trim());
+    store.runs.sessionWorkflowFilter() !== "all" ||
+    store.runs.sessionStatusFilter() !== "all" ||
+    store.runs.runsOriginFilter() !== "all" ||
+    Boolean(store.runs.sessionSinceFilter()) ||
+    store.runs.sessionCatchUpFilter() ||
+    Boolean(store.runs.sessionSearchQuery().trim());
 
   const handleLoadMore = async () => {
     if (loadingMore()) return;
     loadingMore.set(true);
     try {
-      await loadMoreSessions(200);
+      await store.runs.loadMoreSessions(200);
     } finally {
       loadingMore.set(false);
     }
   };
 
   const showOnboarding = () =>
-    !isSessionsLoading() &&
+    !store.runs.sessionsLoading() &&
     !getOnboardingDismissed() &&
     runEntries().length === 0 &&
-    getRuns().length === 0 &&
-    getSessionWorkflowFilter() === "all" &&
-    getSessionStatusFilter() === "all" &&
-    getRunsOriginFilter() === "all" &&
-    !getRunsIncludeDebug() &&
-    !getSessionHideEmpty() &&
-    !getSessionSinceFilter() &&
-    !getSessionCatchUpFilter() &&
-    !getSessionSearchQuery().trim();
+    store.runs.runs().length === 0 &&
+    store.runs.sessionWorkflowFilter() === "all" &&
+    store.runs.sessionStatusFilter() === "all" &&
+    store.runs.runsOriginFilter() === "all" &&
+    !store.runs.runsIncludeDebug() &&
+    !store.runs.sessionHideEmpty() &&
+    !store.runs.sessionSinceFilter() &&
+    !store.runs.sessionCatchUpFilter() &&
+    !store.runs.sessionSearchQuery().trim();
 
   const handleRerun = async (skipSideEffectConfirm = false) => {
     const d = detail();
@@ -498,7 +460,7 @@ export function SessionsPage() {
     }
     rerunning.set(true);
     try {
-      await startWorkflowRun({
+      await store.runs.startRun({
         workspaceId: d.run.workspace_id,
         workflowName: d.run.workflow_name,
         input: (d.run.input_json as Record<string, unknown>) ?? {},
@@ -521,7 +483,7 @@ export function SessionsPage() {
     if (!d || savingTest() || !isTerminalRunStatus(d.run.status)) return;
     savingTest.set(true);
     try {
-      const saved = await saveRunAsTestCase(d.run.trace_id, d.run.workspace_id);
+      const saved = await store.quality.saveRunAsTestCase(d.run.trace_id, d.run.workspace_id);
       savedTestNotice.set({ traceId: d.run.trace_id, saved });
       pushToast({
         title: L(`Saved test case: ${saved.case_name}`, `已保存测试用例：${saved.case_name}`),
@@ -544,11 +506,11 @@ export function SessionsPage() {
     if (!d || savingEval() || !isTerminalRunStatus(d.run.status)) return;
     savingEval.set(true);
     try {
-      const saved = await saveRunAsEvalCase(
+      const saved = await store.quality.saveRunAsEvalCase(
         d.run.workflow_name,
         d.run.trace_id,
         undefined,
-        d.run.workspace_id || getActiveWorkspaceId(),
+        d.run.workspace_id || store.workspaces.activeWorkspaceId(),
       );
       savedEvalNotice.set({
         traceId: d.run.trace_id,
@@ -569,7 +531,7 @@ export function SessionsPage() {
   return (
     <View style={{ flex: 1, position: "relative" }}>
       <If
-        when={isRunDetailOpen()}
+        when={store.shell.isRunDetailOpen()}
         else={
           <>
             <List
@@ -608,10 +570,10 @@ export function SessionsPage() {
                       size="sm"
                       searchable
                       searchPlaceholder={L("Search workflows…", "搜索工作流…")}
-                      value={getSessionWorkflowFilter()}
+                      value={store.runs.sessionWorkflowFilter()}
                       items={workflowFilterOptions()}
                       accessibilityLabel={L("Filter by workflow", "按工作流筛选")}
-                      onChange={(val) => void setSessionFilters({ workflow: val ?? "all" })}
+                      onChange={(val) => void store.runs.setSessionFilters({ workflow: val ?? "all" })}
                       style={{ minWidth: 160, maxWidth: 260, flexShrink: 1 }}
                     />
                     <Segmented
@@ -629,7 +591,7 @@ export function SessionsPage() {
                         { value: "debug", label: L("Debug", "调试"), testID: "sessions-origin-debug" },
                       ]}
                       onChange={(orig) =>
-                        void setSessionFilters({
+                        void store.runs.setSessionFilters({
                           origin: orig,
                           includeDebug: orig === "debug",
                           source: orig === "manual" || orig === "schedule" ? orig : "all",
@@ -637,7 +599,7 @@ export function SessionsPage() {
                       }
                     />
                     <If
-                      when={Boolean(getSessionSinceFilter())}
+                      when={Boolean(store.runs.sessionSinceFilter())}
                       else={
                         <If when={Boolean(getLastOverviewVisitAt())}>
                           <Button
@@ -647,7 +609,7 @@ export function SessionsPage() {
                             label={L("Since last visit", "自上次查看以来")}
                             testID="sessions-filter-since-enable"
                             onPress={() =>
-                              void setSessionFilters({ since: getLastOverviewVisitAt() })
+                              void store.runs.setSessionFilters({ since: getLastOverviewVisitAt() })
                             }
                           />
                         </If>
@@ -660,10 +622,10 @@ export function SessionsPage() {
                         label={L("Since last visit", "自上次查看以来")}
                         testID="sessions-filter-since"
                         accessibilityLabel={L("Clear Since last visit filter", "清除「自上次查看以来」筛选")}
-                        onPress={() => void setSessionFilters({ since: null })}
+                        onPress={() => void store.runs.setSessionFilters({ since: null })}
                       />
                     </If>
-                    <If when={getSessionCatchUpFilter()}>
+                    <If when={store.runs.sessionCatchUpFilter()}>
                       <Button
                         size="sm"
                         variant="secondary"
@@ -671,7 +633,7 @@ export function SessionsPage() {
                         label={L("Catch-ups", "补跑")}
                         testID="sessions-filter-catch-up"
                         accessibilityLabel={L("Clear Catch-ups filter", "清除「补跑」筛选")}
-                        onPress={() => void setSessionFilters({ catchUp: false })}
+                        onPress={() => void store.runs.setSessionFilters({ catchUp: false })}
                       />
                     </If>
                     <View
@@ -683,7 +645,7 @@ export function SessionsPage() {
                         flexShrink: 0,
                       }}
                     >
-                      <If when={isSessionsLoading() && runEntries().length > 0}>
+                      <If when={store.runs.sessionsLoading() && runEntries().length > 0}>
                         <View
                           testID="sessions-loading-indicator"
                           style={{ flexDirection: "row", alignItems: "center", gap: 6, marginRight: 4 }}
@@ -700,8 +662,8 @@ export function SessionsPage() {
                       <Switch
                         testID="sessions-hide-empty-switch"
                         label={L("Hide empty scheduled runs", "过滤空巡检")}
-                        checked={getSessionHideEmpty()}
-                        onChange={(checked) => void setSessionFilters({ hideEmpty: checked })}
+                        checked={store.runs.sessionHideEmpty()}
+                        onChange={(checked) => void store.runs.setSessionFilters({ hideEmpty: checked })}
                       />
                     </View>
                   </View>
@@ -719,7 +681,7 @@ export function SessionsPage() {
                     alignItems: "center",
                   }}
                 >
-                  <If when={!isSessionsLoading() && getSessionsHasMore()}>
+                  <If when={!store.runs.sessionsLoading() && store.runs.sessionsHasMore()}>
                     <Button
                       variant="outline"
                       size="sm"
@@ -732,7 +694,7 @@ export function SessionsPage() {
                       onPress={() => void handleLoadMore()}
                     />
                   </If>
-                  <If when={!isSessionsLoading() && !getSessionsHasMore() && shownRunCount() >= 100}>
+                  <If when={!store.runs.sessionsLoading() && !store.runs.sessionsHasMore() && shownRunCount() >= 100}>
                     <Text
                       style={{
                         fontSize: 12,
@@ -759,7 +721,7 @@ export function SessionsPage() {
                   }}
                 >
                   <If
-                    when={isSessionsLoading()}
+                    when={store.runs.sessionsLoading()}
                     else={
                       <If
                         when={showOnboarding()}
@@ -779,7 +741,7 @@ export function SessionsPage() {
                                     variant="secondary"
                                     icon="plus"
                                     label={L("Run a workflow", "运行工作流")}
-                                    onPress={() => setNewRunModalOpen(true)}
+                                    onPress={() => store.shell.setNewRunModalOpen(true)}
                                   />
                                 }
                               />
@@ -798,7 +760,7 @@ export function SessionsPage() {
                                   label={L("Clear filters", "清除筛选")}
                                   testID="sessions-clear-filters-btn"
                                   onPress={() =>
-                                    void setSessionFilters({
+                                    void store.runs.setSessionFilters({
                                       workflow: "all",
                                       status: "all",
                                       origin: "all",
@@ -868,7 +830,7 @@ export function SessionsPage() {
                         compact={compact()}
                         showTopSeparator={!runItem()!.firstInDay}
                         testID={`run-list-row-${runItem()!.run.trace_id}`}
-                        onOpen={(traceId) => void openRunDetail(traceId)}
+                        onOpen={(traceId) => void store.shell.openRunDetail(traceId)}
                       />
                     </If>
                   </View>
@@ -881,14 +843,14 @@ export function SessionsPage() {
               floating
               scrolled={listScrolled()}
               title={L("Runs", "运行记录")}
-              sidebarOpen={isSidebarOpen()}
-              onOpenSidebar={() => setSidebarOpen(true)}
+              sidebarOpen={store.shell.sidebarOpen()}
+              onOpenSidebar={() => store.shell.setSidebarOpen(true)}
             >
               <>
                 <Segmented
                   size="small"
                   value={
-                    getSessionStatusFilter() as
+                    store.runs.sessionStatusFilter() as
                       | "all"
                       | "waiting_approval"
                       | "running"
@@ -902,20 +864,17 @@ export function SessionsPage() {
                     { value: "completed", label: L("Completed", "已完成"), testID: "sessions-filter-completed" },
                     { value: "failed", label: L("Failed", "失败"), testID: "sessions-filter-failed" },
                   ]}
-                  onChange={(st) => void setSessionFilters({ status: st })}
+                  onChange={(st) => void store.runs.setSessionFilters({ status: st })}
                 />
                 <SearchField
-                  value={getSessionSearchQuery()}
+                  value={store.runs.sessionSearchQuery()}
                   placeholder={L("Filter runs…", "筛选运行记录…")}
                   onChange={(q) => {
-                    batch(() => {
-                      storeSignals.sessionSearchQuery.set(q);
-                      storeSignals.sessionsPageLimit.set(100);
-                    });
+                    store.runs.setSearchQuery(q);
                     if (sessionSearchTimer) clearTimeout(sessionSearchTimer);
                     sessionSearchTimer = setTimeout(() => {
                       sessionSearchTimer = null;
-                      void refreshSessions();
+                      void store.runs.refreshSessions();
                     }, 200);
                   }}
                   onSubmit={() => {
@@ -923,14 +882,14 @@ export function SessionsPage() {
                       clearTimeout(sessionSearchTimer);
                       sessionSearchTimer = null;
                     }
-                    void refreshSessions();
+                    void store.runs.refreshSessions();
                   }}
                   onClear={() => {
                     if (sessionSearchTimer) {
                       clearTimeout(sessionSearchTimer);
                       sessionSearchTimer = null;
                     }
-                    void setSessionFilters({ q: "" });
+                    void store.runs.setSessionFilters({ q: "" });
                   }}
                   style={{ width: 220 }}
                 />
@@ -940,7 +899,7 @@ export function SessionsPage() {
                   icon="plus"
                   label={L("New run", "新建运行")}
                   testID="sessions-new-run-btn"
-                  onPress={() => setNewRunModalOpen(true)}
+                  onPress={() => store.shell.setNewRunModalOpen(true)}
                 />
               </>
             </PageBar>
@@ -999,7 +958,7 @@ export function SessionsPage() {
                         }
                       />
                       <RunActorBadge actor={detail()!.run.actor} testID="session-run-actor-badge" />
-                      <If when={getWorkspaces().length > 1 || detail()!.run.workspace_id !== getActiveWorkspaceId()}>
+                      <If when={store.workspaces.items().length > 1 || detail()!.run.workspace_id !== store.workspaces.activeWorkspaceId()}>
                         <WorkspaceBadge
                           name={detail()!.run.workspace_name || detail()!.run.workspace_id}
                           testID="session-run-workspace-badge"
@@ -1019,7 +978,7 @@ export function SessionsPage() {
                           icon="back"
                           label={L("Parent run", "父级运行")}
                           testID="run-open-parent-btn"
-                          onPress={() => void openRunDetail(detail()!.run.parent_trace_id!)}
+                          onPress={() => void store.shell.openRunDetail(detail()!.run.parent_trace_id!)}
                         />
                       </If>
                       <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.faint }}>
@@ -1033,7 +992,7 @@ export function SessionsPage() {
                       style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}
                     >
                       <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.muted }}>
-                        {wfTitleOrName(detail()!.run.workflow_name)}
+                        {wfTitleOrName(detail()!.run.workflow_name, store.workflows.items())}
                       </Text>
                       <If
                         when={Boolean(
@@ -1058,7 +1017,7 @@ export function SessionsPage() {
                           color: colors.text,
                         }}
                       >
-                        {runHeadline(detail()!.run)}
+                        {runHeadline(detail()!.run, store.workflows.items())}
                       </Text>
                     </View>
 
@@ -1243,8 +1202,8 @@ export function SessionsPage() {
                       testID="open-saved-test-btn"
                       onPress={() => {
                         const targetWf = savedTestNotice()!.saved.workflow_name;
-                        setWorkflowPaneTab("tests");
-                        void openWorkflowEditor(targetWf);
+                        store.workflows.setPaneTab("tests");
+                        void store.shell.openWorkflowEditor(targetWf);
                       }}
                     />
                   </View>
@@ -1290,8 +1249,8 @@ export function SessionsPage() {
                       testID="open-saved-eval-btn"
                       onPress={() => {
                         const targetWf = savedEvalNotice()!.workflowName;
-                        setWorkflowPaneTab("evals");
-                        void openWorkflowEditor(targetWf);
+                        store.workflows.setPaneTab("evals");
+                        void store.shell.openWorkflowEditor(targetWf);
                       }}
                     />
                   </View>
@@ -1299,8 +1258,7 @@ export function SessionsPage() {
 
                 {/* Result-First RunExecutionView (Approvals -> Output -> Feedback -> WorkflowFlowCanvas Execution) */}
                 <RunExecutionView
-                  detail={detail()!}
-                  streamingText={getStreamingText(detail()!.run.trace_id)}
+                  traceId={detail()!.run.trace_id}
                   compact={compact()}
                   showHeader={false}
                   outputSectionTestID="run-final-output-section"
@@ -1315,14 +1273,14 @@ export function SessionsPage() {
             testID="run-detail-page-bar"
             floating
             scrolled={detailScrolled()}
-            back={{ label: L("Runs", "运行记录"), onPress: closeRunDetail }}
+            back={{ label: L("Runs", "运行记录"), onPress: () => store.shell.closeRunDetail() }}
             title={
               detail()
-                ? wfTitleOrName(detail()!.run.workflow_name)
+                ? wfTitleOrName(detail()!.run.workflow_name, store.workflows.items())
                 : L("Run detail", "运行详情")
             }
-            sidebarOpen={isSidebarOpen()}
-            onOpenSidebar={() => setSidebarOpen(true)}
+            sidebarOpen={store.shell.sidebarOpen()}
+            onOpenSidebar={() => store.shell.setSidebarOpen(true)}
           >
             <>
               <If
@@ -1358,7 +1316,10 @@ export function SessionsPage() {
                   label={L("Open in editor", "在编辑器中打开")}
                   testID="run-open-editor-btn"
                   onPress={() =>
-                    void openWorkflowEditor(detail()!.run.workflow_name, detail()!.run.workspace_id)
+                    void store.shell.openWorkflowEditor(
+                      detail()!.run.workflow_name,
+                      detail()!.run.workspace_id,
+                    )
                   }
                 />
               </If>
@@ -1387,7 +1348,7 @@ export function SessionsPage() {
                       !Array.isArray(d.run.input_json)
                         ? (d.run.input_json as Record<string, unknown>)
                         : undefined;
-                    openEvolveDialog({
+                    store.evolution.openEvolveDialog({
                       workspaceId: d.run.workspace_id,
                       workflowName: d.run.workflow_name,
                       seedRunId: d.run.trace_id,

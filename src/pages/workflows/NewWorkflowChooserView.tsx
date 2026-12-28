@@ -17,16 +17,7 @@ import {
   WORKFLOW_GOALS,
   type WorkflowGoalId,
 } from "../../lib/workflowTemplates";
-import {
-  getConnections,
-  getDefaultModel,
-  getModels,
-  getSecrets,
-  getTools,
-  getWorkflows,
-  isSidebarOpen,
-  setSidebarOpen,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import {
   ActionSurface,
   alpha,
@@ -110,17 +101,18 @@ export interface NewWorkflowChooserViewProps {
 }
 
 export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
+  const store = useWorkbenchStore();
   const isCompact = () => getUiDensity() === "compact";
 
-  const existingWorkflowNames = () => getWorkflows().map((w) => w.name);
+  const existingWorkflowNames = () => store.workflows.items().map((w) => w.name);
 
   const derivedSlug = () =>
     deriveWorkflowSlug(props.title.trim(), existingWorkflowNames());
 
   const workspaceDefaultChatModel = () => {
-    const dm = getDefaultModel()?.trim();
+    const dm = store.catalog.defaultModel()?.trim();
     if (!dm) return null;
-    const models = getModels();
+    const models = store.catalog.models();
     if (models.length === 0) return dm;
     const found = models.find((m) => m.name === dm);
     return found && isChatModel(found) ? dm : null;
@@ -129,8 +121,8 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
   const hasWorkspaceDefaultModel = () => Boolean(workspaceDefaultChatModel());
 
   const chatModelOptions = () => {
-    const secs = getSecrets();
-    return getModels()
+    const secs = store.catalog.secrets();
+    return store.catalog.models()
       .filter(isChatModel)
       .map((m) => {
         const ready = isModelReady(m, secs);
@@ -141,14 +133,14 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
       });
   };
 
-  const sqlConnections = () => getConnections().filter((c) => c.kind === "sql");
+  const sqlConnections = () => store.catalog.connections().filter((c) => c.kind === "sql");
   const knowledgeConnections = () =>
-    getConnections().filter((c) => c.kind === "knowledge");
+    store.catalog.connections().filter((c) => c.kind === "knowledge");
 
-  const preferredPipelineTool = () => pickPreferredStarterTool(getTools());
+  const preferredPipelineTool = () => pickPreferredStarterTool(store.catalog.tools());
 
   const toolSelectOptions = () =>
-    getTools().map((t) => ({
+    store.catalog.tools().map((t) => ({
       value: t.name,
       title: t.display_name ? `${t.display_name} (${t.name})` : t.name,
     }));
@@ -177,8 +169,8 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
       <PageBar
         title={L("New Workflow", "新建工作流")}
         back={{ label: L("Workflows", "工作流"), onPress: props.onCancel }}
-        sidebarOpen={isSidebarOpen()}
-        onOpenSidebar={() => setSidebarOpen(true)}
+        sidebarOpen={store.shell.sidebarOpen()}
+        onOpenSidebar={() => store.shell.setSidebarOpen(true)}
       />
 
       <Scroll style={{ flex: 1 }}>

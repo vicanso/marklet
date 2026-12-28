@@ -1,5 +1,4 @@
 import { batch, Storage, signal } from "nsh";
-import { MarkletNative } from "marklet-native";
 import {
   applyHydratedI18nPrefs,
   getLangPref,
@@ -174,14 +173,31 @@ let storageNamespace = "";
 let filePersistenceReady = false;
 let hadLegacyStorageData = false;
 let writeChain: Promise<void> = Promise.resolve();
-let resetListener: (() => void) | null = null;
+const resetListeners = new Set<() => void>();
+let preferencesFileSaver: ((payload: PreferencesFilePayload) => Promise<void>) | null = null;
 
 export function setPrefsStorageNamespace(ns: string): void {
   storageNamespace = ns;
 }
 
-export function setPreferencesResetListener(fn: (() => void) | null): void {
-  resetListener = fn;
+export function setPreferencesResetListener(fn: (() => void) | null): () => void {
+  if (!fn) return () => {};
+  resetListeners.add(fn);
+  return () => {
+    resetListeners.delete(fn);
+  };
+}
+
+/** Inject the persistence saver (wired by `WorkbenchStore` to `daemon.call("system.preferencesSave", ...)`). */
+export function setPreferencesFileSaver(
+  saver: ((payload: PreferencesFilePayload) => Promise<void>) | null,
+): () => void {
+  preferencesFileSaver = saver;
+  return () => {
+    if (preferencesFileSaver === saver) {
+      preferencesFileSaver = null;
+    }
+  };
 }
 
 export function flushPreferencesSave(): Promise<void> {
@@ -478,12 +494,13 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
 }
 
 function enqueueFileSave(): void {
-  if (!filePersistenceReady) return;
-  const serialized = JSON.stringify(buildPreferencesFilePayload());
+  if (!filePersistenceReady || !preferencesFileSaver) return;
+  const payload = buildPreferencesFilePayload();
+  const saver = preferencesFileSaver;
   writeChain = writeChain
     .catch(() => {})
     .then(async () => {
-      await MarkletNative.request("PUT", "/api/v1/preferences", serialized);
+      await saver(payload);
     })
     .catch(() => {});
 }
@@ -1419,5 +1436,7 @@ export function resetPreferences(): void {
   });
   void Storage.removeItem(scopedKey(PREFS_STORAGE_KEY)).catch(() => {});
   enqueueFileSave();
-  resetListener?.();
+  for (const listener of Array.from(resetListeners)) {
+    listener();
+  }
 }

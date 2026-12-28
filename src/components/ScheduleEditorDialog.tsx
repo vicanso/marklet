@@ -2,7 +2,7 @@ import { batch, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { formatKeyValueLines, parseKeyValueLines, suggestToolNameFromCommand } from "../lib/shellSplit";
 import { type EditableWorkflowDoc, serializeWorkflowMarkdown } from "../lib/workflowSerializer";
-import { createWorkflow, getTools, previewSchedule, refreshSchedules, upsertTool } from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type {
   TsRuntime,
   UnifiedToolInfo,
@@ -68,6 +68,7 @@ export function ScheduleEditorDialog(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const store = useWorkbenchStore();
   const id = signal("");
   const idTouched = signal(false);
   const name = signal("");
@@ -98,7 +99,7 @@ export function ScheduleEditorDialog(props: {
 
   effect(() => {
     if (!props.open) return;
-    const availableTools = untracked(() => getTools());
+    const availableTools = untracked(() => store.catalog.tools());
 
     batch(() => {
       errorMsg.set(null);
@@ -126,7 +127,7 @@ export function ScheduleEditorDialog(props: {
   });
 
   const handleTargetChange = (next: ScriptTarget) => {
-    const firstTool = untracked(() => getTools()[0]);
+    const firstTool = untracked(() => store.catalog.tools()[0]);
     batch(() => {
       target.set(next);
       errorMsg.set(null);
@@ -142,7 +143,7 @@ export function ScheduleEditorDialog(props: {
 
   const handleSelectTool = (picked: string | null) => {
     const prevArgs = untracked(() => argsText()).trim();
-    const def = untracked(() => getTools().find((t) => t.name === picked));
+    const def = untracked(() => store.catalog.tools().find((t) => t.name === picked));
     batch(() => {
       toolName.set(picked);
       if (!prevArgs || prevArgs === "{}") {
@@ -244,7 +245,7 @@ export function ScheduleEditorDialog(props: {
     try {
       let stepToolName = trimmedId;
       if (curTarget === "bash") {
-        await upsertTool({
+        await store.catalog.upsertTool({
           name: trimmedId,
           display_name: name().trim() || undefined,
           type: "bash",
@@ -259,7 +260,7 @@ export function ScheduleEditorDialog(props: {
           source_file: "config/tools/scheduled-scripts.yaml",
         });
       } else if (curTarget === "ts") {
-        await upsertTool({
+        await store.catalog.upsertTool({
           name: trimmedId,
           display_name: name().trim() || undefined,
           type: "ts",
@@ -305,8 +306,8 @@ export function ScheduleEditorDialog(props: {
         prompts: {},
       };
       const markdown = serializeWorkflowMarkdown(wfDoc);
-      await createWorkflow(trimmedId, markdown);
-      await refreshSchedules();
+      await store.workflows.create(trimmedId, markdown);
+      await store.catalog.refreshSchedules();
       props.onOpenChange(false);
     } catch (err) {
       errorMsg.set(err instanceof Error ? err.message : String(err));
@@ -383,7 +384,7 @@ export function ScheduleEditorDialog(props: {
                 value={scheduleModel()}
                 onChange={(next) => scheduleModel.set({ ...next, enabled: enabled() })}
                 showInputOverride={false}
-                previewFetcher={previewSchedule}
+                previewFetcher={(sched, count) => store.catalog.previewSchedule(sched, count)}
                 expressionTestID="sched-expression-input"
               />
             </Field>
@@ -552,9 +553,9 @@ export function ScheduleEditorDialog(props: {
                 <SelectField
                   testID="sched-tool-select"
                   value={toolName()}
-                  searchable={getTools().length > 5}
+                  searchable={store.catalog.tools().length > 5}
                   placeholder={L("Choose a tool…", "选择一个工具…")}
-                  items={getTools().map((t) => ({
+                  items={store.catalog.tools().map((t) => ({
                     value: t.name,
                     title: t.display_name ? `${t.display_name} (${t.name})` : t.name,
                   }))}

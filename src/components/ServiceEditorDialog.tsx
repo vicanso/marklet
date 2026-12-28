@@ -1,7 +1,7 @@
 import { batch, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { formatKeyValueLines, parseKeyValueLines, suggestToolNameFromCommand } from "../lib/shellSplit";
-import { upsertManagedService } from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type { ManagedServiceConfig, ServiceRestartPolicy } from "../store/types";
 import {
   alpha,
@@ -22,6 +22,7 @@ export function ServiceEditorDialog(props: {
   initial: ManagedServiceConfig | null;
   onOpenChange: (open: boolean) => void;
 }) {
+  const store = useWorkbenchStore();
   const id = signal("");
   const idTouched = signal(false);
   const name = signal("");
@@ -129,7 +130,7 @@ export function ServiceEditorDialog(props: {
 
     saving.set(true);
     try {
-      await upsertManagedService(payload, props.initial?.id);
+      await store.catalog.upsertManagedService(payload, props.initial?.id);
       props.onOpenChange(false);
     } catch (err) {
       errorMsg.set(err instanceof Error ? err.message : String(err));

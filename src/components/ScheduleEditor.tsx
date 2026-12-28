@@ -11,7 +11,7 @@ import {
   type ScheduleRuleModel,
   type WorkflowScheduleModel,
 } from "../lib/workflowSerializer";
-import { getNetworksOverview, selectSection, setSettingsTab } from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type { SchedulePreviewResult } from "../store/types";
 import {
   Button,
@@ -66,6 +66,7 @@ const CRON_PRESETS = [
 ] as const;
 
 export function ScheduleEditor(props: ScheduleEditorProps) {
+  const store = useWorkbenchStore();
   const editorMode = signal<"single" | "multi">(
     isMultiRuleSchedule(untracked(() => props.value)) ? "multi" : "single",
   );
@@ -582,7 +583,7 @@ export function ScheduleEditor(props: ScheduleEditorProps) {
             />
             <Each
               of={(() => {
-                const configured = getNetworksOverview()?.networks ?? [];
+                const configured = store.catalog.networksOverview()?.networks ?? [];
                 const configuredNames = new Set(configured.map((n) => n.name));
                 const selected = normalizeScheduleNetworkList(props.value.network) ?? [];
                 const extras = selected
@@ -642,8 +643,8 @@ export function ScheduleEditor(props: ScheduleEditorProps) {
             label={L("Manage networks…", "管理网络…")}
             testID="sched-manage-networks-btn"
             onPress={() => {
-              selectSection("settings");
-              setSettingsTab("networks");
+              store.shell.selectSection("settings");
+              store.shell.setSettingsTab("networks");
             }}
           />
         </View>

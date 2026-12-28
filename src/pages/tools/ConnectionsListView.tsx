@@ -1,6 +1,6 @@
 import { signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import { getKnowledgeIndexStatusFor } from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type {
   ConnectionConfig,
   ConnectionConfigDiagnostic,
@@ -34,6 +34,7 @@ export function ConnectionsListView(props: {
   onDeleteConnection: (name: string) => void;
   onTestConnection: (name: string) => void;
 }) {
+  const store = useWorkbenchStore();
   const collapsedKb = signal<Record<string, boolean>>({});
 
   const connectionSummary = (conn: ConnectionConfig) => {
@@ -113,7 +114,7 @@ export function ConnectionsListView(props: {
           <Each of={props.connections} key={(c) => c.name}>
             {(conn, idx) => {
               const latestTest = () => props.testResults[conn().name];
-              const kbStatus = () => getKnowledgeIndexStatusFor(conn().name);
+              const kbStatus = () => store.catalog.getKnowledgeIndexStatusFor(conn().name);
               const kbExpanded = () =>
                 conn().kind === "knowledge" && collapsedKb()[conn().name] !== true;
               const toggleKbInspector = () => {

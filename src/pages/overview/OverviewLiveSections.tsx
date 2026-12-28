@@ -11,25 +11,11 @@ import {
   serviceStateLabel,
 } from "../../lib/statusFormat";
 import { formatDeadlineCountdown } from "../../lib/time";
-import {
-  getActiveWorkspaceId,
-  getLiveRunRecords,
-  getRuns,
-  getStatsScope,
-  getWorkflows,
-  getWorkspaces,
-  openRunDetail,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
+import type { NeedsMeEntry } from "../../store/uiTypes";
 import type {
-  Actor,
-  ApprovalRequestRecord,
-  HumanInputRequestRecord,
   ManagedServiceStatus,
-  RunOrigin,
   RunRecord,
-  StatsScope,
-  WorkflowSummary,
-  WorkspaceRecord,
 } from "../../store/types";
 import {
   Accordion,
@@ -203,55 +189,12 @@ export function OverviewServiceAlertBanner(props: {
   );
 }
 
-type NeedsMeEntry =
-  | {
-      key: string;
-      kind: "approval";
-      expiresAtMs: number;
-      expiresAt: string;
-      workspaceId: string;
-      workspaceName?: string | null;
-      workflowName: string;
-      workflowTitle?: string | null;
-      actor?: Actor | null;
-      origin?: RunOrigin | null;
-      traceId: string;
-      approval: ApprovalRequestRecord;
-    }
-  | {
-      key: string;
-      kind: "input";
-      expiresAtMs: number;
-      expiresAt: string;
-      workspaceId: string;
-      workspaceName?: string | null;
-      workflowName: string;
-      workflowTitle?: string | null;
-      actor?: Actor | null;
-      origin?: RunOrigin | null;
-      traceId: string;
-      request: HumanInputRequestRecord;
-    };
-
-function parseDeadlineMs(iso?: string | null): number {
-  if (!iso) return Number.MAX_SAFE_INTEGER;
-  const ms = Date.parse(iso);
-  return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
-}
-
 /**
  * Triage list of pending Approval Gates and Human Input Steps sorted soonest-deadline first.
  * Each item is an Accordion collapsed by default; expanding embeds ApprovalCard / HumanInputCard + Open run.
  */
-export function OverviewNeedsMeSection(props: {
-  pendingApprovals: ApprovalRequestRecord[];
-  pendingHumanInputs: HumanInputRequestRecord[];
-  workflows?: WorkflowSummary[];
-  workspaces?: WorkspaceRecord[];
-  statsScope?: StatsScope;
-  liveRunRecords?: Record<string, RunRecord>;
-  runs?: RunRecord[];
-}) {
+export function OverviewNeedsMeSection() {
+  const store = useWorkbenchStore();
   const openKeys = signal<string[]>([]);
   const nowMs = signal(Date.now());
   const exitRevision = signal(0);
@@ -263,7 +206,7 @@ export function OverviewNeedsMeSection(props: {
   let headingRef: ViewRef | null = null;
   let lastEntriesByKey = new Map<string, NeedsMeEntry>();
   const scopeKey = () =>
-    `${getActiveWorkspaceId()}:${props.statsScope ?? getStatsScope()}`;
+    `${store.workspaces.activeWorkspaceId()}:${store.catalog.statsScope()}`;
   let lastScopeKey = scopeKey();
 
   const clearExitTimers = () => {
@@ -281,7 +224,7 @@ export function OverviewNeedsMeSection(props: {
 
   const workflowTitleByName = computed(() => {
     const map = new Map<string, string>();
-    for (const wf of props.workflows ?? getWorkflows()) {
+    for (const wf of store.workflows.items()) {
       const title = wf.title?.trim();
       if (title) map.set(wf.name, title);
     }
@@ -291,54 +234,17 @@ export function OverviewNeedsMeSection(props: {
   const resolveWorkflowTitle = (entry: NeedsMeEntry): string => {
     const inline = entry.workflowTitle?.trim();
     if (inline) return inline;
-    if (props.workflows || entry.workspaceId === getActiveWorkspaceId()) {
+    if (entry.workspaceId === store.workspaces.activeWorkspaceId()) {
       return workflowTitleByName().get(entry.workflowName) ?? entry.workflowName;
     }
     return entry.workflowName;
   };
 
-  const workspacesList = () => props.workspaces ?? getWorkspaces();
-  const effectiveScope = () => props.statsScope ?? getStatsScope();
-  const liveRunMap = () => props.liveRunRecords ?? getLiveRunRecords();
-  const runsList = () => props.runs ?? getRuns();
-
-  const sortedLiveEntries = computed<NeedsMeEntry[]>(() => {
-    const items: NeedsMeEntry[] = [];
-    for (const apr of props.pendingApprovals) {
-      items.push({
-        key: `apr:${apr.approval_id}`,
-        kind: "approval",
-        expiresAtMs: parseDeadlineMs(apr.expires_at),
-        expiresAt: apr.expires_at,
-        workspaceId: apr.workspace_id,
-        workspaceName: apr.workspace_name,
-        workflowName: apr.workflow_name,
-        workflowTitle: apr.workflow_title,
-        actor: apr.actor,
-        origin: apr.origin,
-        traceId: apr.trace_id,
-        approval: apr,
-      });
-    }
-    for (const req of props.pendingHumanInputs) {
-      items.push({
-        key: `inp:${req.request_id}`,
-        kind: "input",
-        expiresAtMs: parseDeadlineMs(req.expires_at),
-        expiresAt: req.expires_at,
-        workspaceId: req.workspace_id,
-        workspaceName: req.workspace_name,
-        workflowName: req.workflow_name,
-        workflowTitle: req.workflow_title,
-        actor: req.actor,
-        origin: req.origin,
-        traceId: req.trace_id,
-        request: req,
-      });
-    }
-    items.sort((a, b) => a.expiresAtMs - b.expiresAtMs || a.key.localeCompare(b.key));
-    return items;
-  });
+  const workspacesList = () => store.workspaces.items();
+  const effectiveScope = () => store.catalog.statsScope();
+  const liveRunMap = () => store.runs.liveRunRecords();
+  const runsList = () => store.runs.runs();
+  const sortedLiveEntries = store.needsMe.scopedItems;
 
   const liveKeySet = computed(() => new Set(sortedLiveEntries().map((e) => e.key)));
   const activeOpenKeys = computed(() => {
@@ -645,7 +551,7 @@ export function OverviewNeedsMeSection(props: {
                                       ? undefined
                                       : `overview-apr-open-run-${(entry() as Extract<NeedsMeEntry, { kind: "approval" }>).approval.approval_id}`
                                   }
-                                  onPress={() => void openRunDetail(entry().traceId)}
+                                  onPress={() => void store.shell.openRunDetail(entry().traceId)}
                                 />
                               }
                             />
@@ -667,7 +573,7 @@ export function OverviewNeedsMeSection(props: {
                                       ? undefined
                                       : `overview-input-open-run-${(entry() as Extract<NeedsMeEntry, { kind: "input" }>).request.request_id}`
                                   }
-                                  onPress={() => void openRunDetail(entry().traceId)}
+                                  onPress={() => void store.shell.openRunDetail(entry().traceId)}
                                 />
                               }
                             />

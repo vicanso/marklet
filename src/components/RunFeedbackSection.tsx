@@ -1,8 +1,8 @@
 import { computed, effect, linkedSignal, signal, Text, View } from "nsh";
 import { L, localizeActor } from "../lib/i18n";
 import { formatLocalClock } from "../lib/time";
-import { getFeedbackForRun, openEvolveDialog, refreshRunFeedback, submitRunFeedback } from "../store/appStore";
-import type { Actor, FeedbackRating, FeedbackRecord } from "../store/types";
+import { useWorkbenchStore } from "../store/workbenchStore";
+import type { Actor, FeedbackRating } from "../store/types";
 import {
   alpha,
   Badge,
@@ -24,13 +24,11 @@ export interface RunFeedbackSectionProps {
   workflowName?: string;
   actor?: Actor;
   compact?: boolean;
-  entries?: FeedbackRecord[];
-  onSubmitFeedback?: (rating: FeedbackRating, correction?: string) => Promise<void> | void;
-  onEvolveFeedback?: (entry: FeedbackRecord) => void;
 }
 
 /** Terminal-run 👍/👎 feedback controls, correction composer, and submitted feedback log. */
 export function RunFeedbackSection(props: RunFeedbackSectionProps) {
+  const store = useWorkbenchStore();
   const traceKey = computed(() => props.traceId);
   const activeRating = linkedSignal<FeedbackRating | null>(() => {
     void traceKey();
@@ -45,15 +43,14 @@ export function RunFeedbackSection(props: RunFeedbackSectionProps) {
 
   effect(() => {
     const tid = props.traceId;
-    if (props.entries !== undefined || !tid || !props.workspaceId || tid === lastFetchedTrace) {
+    if (!tid || !props.workspaceId || tid === lastFetchedTrace) {
       return;
     }
     lastFetchedTrace = tid;
-    void refreshRunFeedback(props.workspaceId, tid);
+    void store.quality.refreshRunFeedback(props.workspaceId, tid);
   });
 
-  const feedbackEntries = (): FeedbackRecord[] =>
-    props.entries !== undefined ? props.entries : getFeedbackForRun(props.traceId);
+  const feedbackEntries = () => store.quality.getFeedbackForRun(props.traceId);
 
   const hasUp = () =>
     activeRating() === "up" ||
@@ -68,17 +65,13 @@ export function RunFeedbackSection(props: RunFeedbackSectionProps) {
     submitting.set(true);
     try {
       const cleaned = correction?.trim() || undefined;
-      if (props.onSubmitFeedback) {
-        await props.onSubmitFeedback(rating, cleaned);
-      } else {
-        await submitRunFeedback(props.traceId, {
-          rating,
-          correction: cleaned,
-          actor: props.actor,
-          source: "studio",
-          workspaceId: props.workspaceId,
-        });
-      }
+      await store.quality.submitRunFeedback(props.traceId, {
+        rating,
+        correction: cleaned,
+        actor: props.actor,
+        source: "studio",
+        workspaceId: props.workspaceId,
+      });
       correctionDraft.set("");
       activeRating.set(null);
     } finally {
@@ -281,11 +274,7 @@ export function RunFeedbackSection(props: RunFeedbackSectionProps) {
                         testID={`run-feedback-evolve-${entry().id}`}
                         onPress={() => {
                           const item = entry();
-                          if (props.onEvolveFeedback) {
-                            props.onEvolveFeedback(item);
-                            return;
-                          }
-                          openEvolveDialog({
+                          store.evolution.openEvolveDialog({
                             workspaceId: props.workspaceId,
                             workflowName: props.workflowName,
                             feedbackId: item.id,

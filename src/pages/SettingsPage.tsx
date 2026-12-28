@@ -9,15 +9,8 @@ import {
   type QuickRunPreset,
   setCustomizeTabActive,
 } from "../lib/preferences";
-import {
-  getSettingsTab,
-  isSidebarOpen,
-  saveSecret,
-  setSettingsTab,
-  setSidebarOpen,
-  type SettingsTab,
-} from "../store/appStore";
-import type { ModelConfig, NetworkProfileOverviewItem } from "../store/types";
+import { useWorkbenchStore } from "../store/workbenchStore";
+import type { ModelConfig, NetworkProfileOverviewItem, SettingsTab } from "../store/types";
 import {
   Button,
   Column,
@@ -38,6 +31,7 @@ import { UiGalleryPage } from "./UiGalleryPage";
 type SettingsViewTab = SettingsTab | "customize";
 
 export function SettingsPage() {
+  const store = useWorkbenchStore();
   const modelDialogOpen = signal(false);
   const editingModel = signal<ModelConfig | null>(null);
   const networkDialogOpen = signal(false);
@@ -52,9 +46,9 @@ export function SettingsPage() {
   let scrollRef: ScrollRef | null = null;
 
   // Sync external tab jumps (e.g., OnboardingBanner -> Models, Sidebar -> Workspaces)
-  let lastStoreTab = getSettingsTab();
+  let lastStoreTab = store.shell.settingsTab();
   effect(() => {
-    const current = getSettingsTab();
+    const current = store.shell.settingsTab();
     if (current !== lastStoreTab) {
       lastStoreTab = current;
       if (isCustomizeTabActive()) {
@@ -65,14 +59,14 @@ export function SettingsPage() {
 
   // Ensure gallery tab falls back cleanly when developer toggle is disabled
   effect(() => {
-    if (!getShowDevGallery() && getSettingsTab() === "gallery") {
-      setSettingsTab("general");
+    if (!getShowDevGallery() && store.shell.settingsTab() === "gallery") {
+      store.shell.setSettingsTab("general");
     }
   });
 
   const activeTab = computed<SettingsViewTab>(() => {
     if (isCustomizeTabActive()) return "customize";
-    const tab = getSettingsTab();
+    const tab = store.shell.settingsTab();
     if (tab === "gallery" && !getShowDevGallery()) return "general";
     return tab;
   });
@@ -93,7 +87,7 @@ export function SettingsPage() {
       setCustomizeTabActive(true);
     } else {
       setCustomizeTabActive(false);
-      setSettingsTab(next);
+      store.shell.setSettingsTab(next);
     }
   };
 
@@ -127,7 +121,7 @@ export function SettingsPage() {
     const r = editingSecretRemark().trim();
     if (!k || (!v && !editingSecretExists())) return;
     try {
-      await saveSecret(k, v || undefined, r);
+      await store.catalog.saveSecret(k, v || undefined, r);
       secretDialogOpen.set(false);
     } catch (err) {
       pushToast({
@@ -217,8 +211,8 @@ export function SettingsPage() {
         floating
         scrolled={isScrolled()}
         title={L("Settings", "设置")}
-        sidebarOpen={isSidebarOpen()}
-        onOpenSidebar={() => setSidebarOpen(true)}
+        sidebarOpen={store.shell.sidebarOpen()}
+        onOpenSidebar={() => store.shell.setSidebarOpen(true)}
       >
         <Segmented
           size="small"

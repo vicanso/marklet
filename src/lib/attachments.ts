@@ -1,27 +1,10 @@
-import { apiJson } from "../store/state";
-
 export const MAX_IMAGE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
-export interface SpooledAttachmentInfo {
-  path: string;
-  filename: string;
-  mime: string;
-  size_bytes: number;
-}
-
-export interface AttachmentPreviewResponse {
-  filename: string;
-  mime: string;
-  size_bytes: number;
-  data_url: string;
-}
+export type { AttachmentPreviewResponse, SpooledAttachmentInfo } from "../store/protocolTypes";
 
 const ATTACHMENT_PATH_RE =
   /(?:^|[\\/])attachments[\\/]([0-9a-f]{64}\.(?:png|jpg|webp|gif))$/i;
 const ATTACHMENT_BARE_RE = /^([0-9a-f]{64}\.(?:png|jpg|webp|gif))$/i;
-
-const previewCache = new Map<string, string>();
-const previewInflight = new Map<string, Promise<string>>();
 
 /** Extract `<sha256>.<ext>` when `raw` points into `<marklet_home>/attachments/` or is a canonical filename. */
 export function extractAttachmentFilename(raw: string): string | null {
@@ -60,34 +43,4 @@ export async function fileToDataUrl(file: File): Promise<string> {
   }
   const buf = await file.arrayBuffer();
   return arrayBufferToDataUrl(buf, file.type);
-}
-
-/** Upload an image `data:` URI to the daemon attachment cache and return its spooled path. */
-export async function uploadDataUrlAttachment(dataUrl: string): Promise<SpooledAttachmentInfo> {
-  return apiJson<SpooledAttachmentInfo>("POST", "/api/v1/attachments", {
-    data_url: dataUrl,
-  });
-}
-
-/** Load (and memoize) a base64 preview data URL for a cached attachment filename. */
-export async function fetchAttachmentPreview(filename: string): Promise<string> {
-  const cached = previewCache.get(filename);
-  if (cached) return cached;
-  const existing = previewInflight.get(filename);
-  if (existing) return existing;
-
-  const task = apiJson<AttachmentPreviewResponse>(
-    "GET",
-    `/api/v1/attachments/${encodeURIComponent(filename)}?format=json`,
-  )
-    .then((res) => {
-      previewCache.set(filename, res.data_url);
-      return res.data_url;
-    })
-    .finally(() => {
-      previewInflight.delete(filename);
-    });
-
-  previewInflight.set(filename, task);
-  return task;
 }

@@ -1,7 +1,7 @@
 import { effect, Scroll, signal, Text, View } from "nsh";
 import { deriveSecretVarName, extractSecretVarName, formatSecretSource, mL } from "../lib/modelI18n";
 import { formatKeyValueLines, parseKeyValueLines } from "../lib/shellSplit";
-import { getModels, getSecrets, saveSecret, upsertModel } from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type {
   ModelConfig,
   ModelKind,
@@ -213,6 +213,7 @@ export function ModelEditorDialog(props: {
   initial: ModelConfig | null;
   onOpenChange: (open: boolean) => void;
 }) {
+  const store = useWorkbenchStore();
   const activePreset = signal<string | null>(null);
   const name = signal("");
   const kind = signal<ModelKind>("chat");
@@ -284,7 +285,7 @@ export function ModelEditorDialog(props: {
       }
     } else {
       activePreset.set("openai");
-      const existing = new Set(getModels().map((m) => m.name));
+      const existing = new Set(store.catalog.models().map((m) => m.name));
       name.set(pickAvailableModelName("gpt-4o-mini", existing));
       kind.set("chat");
       provider.set("openai_compatible");
@@ -328,7 +329,7 @@ export function ModelEditorDialog(props: {
   const secretRecord = (): SecretInfo | null => {
     const key = referencedSecretKey();
     if (!key) return null;
-    return getSecrets().find((s) => s.key === key) ?? null;
+    return store.catalog.secrets().find((s) => s.key === key) ?? null;
   };
 
   const hasPlaintextKeyWarning = () => {
@@ -359,7 +360,7 @@ export function ModelEditorDialog(props: {
       cachedInputPrice.set(null);
     }
     if (!props.initial) {
-      const existing = new Set(getModels().map((m) => m.name));
+      const existing = new Set(store.catalog.models().map((m) => m.name));
       name.set(pickAvailableModelName(preset.name, existing));
       modelId.set(preset.model_id);
       contextWindow.set(null);
@@ -496,9 +497,9 @@ export function ModelEditorDialog(props: {
 
     saving.set(true);
     try {
-      await upsertModel(payload, props.initial?.name);
+      await store.catalog.upsertModel(payload, props.initial?.name);
       if (secretToSave) {
-        await saveSecret(secretToSave.key, secretToSave.value);
+        await store.catalog.saveSecret(secretToSave.key, secretToSave.value);
       }
       props.onOpenChange(false);
     } catch (err) {
@@ -587,7 +588,7 @@ export function ModelEditorDialog(props: {
                   kind.set(nextKind);
                   if (!props.initial && nextKind === "embedding") {
                     if (name() === "gpt-4o-mini" || name().startsWith("gpt-4o-mini-")) {
-                      const existing = new Set(getModels().map((m) => m.name));
+                      const existing = new Set(store.catalog.models().map((m) => m.name));
                       name.set(pickAvailableModelName("embed-small", existing));
                     }
                     if (modelId() === "gpt-4o-mini") {

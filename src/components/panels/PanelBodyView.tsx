@@ -1,6 +1,6 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import { getMarkletEnvDts } from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { PanelDiagnostic, PanelStateSnapshot } from "../../store/types";
 import {
   alpha,
@@ -44,6 +44,7 @@ export interface PanelBodyViewProps {
 
 /** Shared body for docked and detached Workspace Panels (source drawer, error view, live tree, console). */
 export function PanelBodyView(props: PanelBodyViewProps) {
+  const store = useWorkbenchStore();
   const logsOpen = signal(false);
   const tid = (suffix: string) => `${props.testIdPrefix ?? "panel"}-${suffix}`;
 
@@ -130,7 +131,7 @@ export function PanelBodyView(props: PanelBodyViewProps) {
             value={props.sourceDraft}
             language="typescript"
             minHeight={260}
-            typeDefinitions={getMarkletEnvDts()}
+            typeDefinitions={store.panels.markletEnvDts()}
             onChange={props.onDraftChange}
           />
         </View>

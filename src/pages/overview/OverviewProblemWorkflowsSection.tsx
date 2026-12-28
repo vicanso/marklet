@@ -8,21 +8,7 @@ import {
   resolveWorkspaceName,
 } from "../../lib/statusFormat";
 import { since } from "../../lib/time";
-import {
-  getActiveWorkspaceId,
-  getStatsScope,
-  getWorkspaces,
-  openEvolveDialog,
-  openRevisionsDialog,
-  openRunDetail,
-  openWorkflowEditor,
-  openWorkflowRunHistory,
-  resumeWorkflowAutorun,
-  selectSection,
-  selectWorkspace,
-  setSettingsTab,
-  startWorkflowRun,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { ProblemWorkflowItem } from "../../store/types";
 import {
   alpha,
@@ -99,6 +85,7 @@ export function OverviewProblemWorkflowsSection(props: {
   problems: ProblemWorkflowItem[];
   sectionRef?: (ref: ViewRef) => void;
 }) {
+  const store = useWorkbenchStore();
   const busyKey = signal<string | null>(null);
   const exitRevision = signal(0);
   const activeExits = new Map<
@@ -106,7 +93,7 @@ export function OverviewProblemWorkflowsSection(props: {
     { item: ProblemWorkflowItem; orderIndex: number; timer: ReturnType<typeof setTimeout> }
   >();
   let prevLiveByKey = new Map<string, { item: ProblemWorkflowItem; orderIndex: number }>();
-  const scopeKey = () => `${getActiveWorkspaceId()}:${getStatsScope()}`;
+  const scopeKey = () => `${store.workspaces.activeWorkspaceId()}:${store.catalog.statsScope()}`;
   let lastScopeKey = scopeKey();
 
   const clearExitTimers = () => {
@@ -179,8 +166,8 @@ export function OverviewProblemWorkflowsSection(props: {
   });
 
   const ensureWorkspace = async (workspaceId: string) => {
-    if (workspaceId && workspaceId !== getActiveWorkspaceId()) {
-      await selectWorkspace(workspaceId);
+    if (workspaceId && workspaceId !== store.workspaces.activeWorkspaceId()) {
+      await store.workspaces.select(workspaceId);
     }
   };
 
@@ -192,7 +179,7 @@ export function OverviewProblemWorkflowsSection(props: {
         busyKey.set(key);
         try {
           // Resuming clears state silently (no toast per DESIGN.md §8.7).
-          await resumeWorkflowAutorun(item.workflow_name, item.workspace_id);
+          await store.workflows.resumeAutorun(item.workflow_name, item.workspace_id);
         } catch (err) {
           pushToast({
             title: L("Failed to resume auto-run", "恢复自动运行失败"),
@@ -206,21 +193,21 @@ export function OverviewProblemWorkflowsSection(props: {
       }
       case "failing_streak": {
         if (item.latest_trace_id) {
-          await openRunDetail(item.latest_trace_id);
+          await store.shell.openRunDetail(item.latest_trace_id);
         } else {
           await ensureWorkspace(item.workspace_id);
-          await openWorkflowRunHistory(item.workflow_name);
+          await store.shell.openWorkflowRunHistory(item.workflow_name);
         }
         return;
       }
       case "token_budget_exceeded": {
         await ensureWorkspace(item.workspace_id);
-        await openWorkflowEditor(item.workflow_name);
+        await store.shell.openWorkflowEditor(item.workflow_name);
         return;
       }
       case "unconfigured_network": {
-        setSettingsTab("networks");
-        selectSection("settings");
+        store.shell.setSettingsTab("networks");
+        store.shell.selectSection("settings");
         return;
       }
     }
@@ -228,7 +215,7 @@ export function OverviewProblemWorkflowsSection(props: {
 
   const handleOpenEditor = async (item: ProblemWorkflowItem) => {
     await ensureWorkspace(item.workspace_id);
-    await openWorkflowEditor(item.workflow_name);
+    await store.shell.openWorkflowEditor(item.workflow_name);
   };
 
   const handleRerunSameInput = async (item: ProblemWorkflowItem) => {
@@ -239,7 +226,7 @@ export function OverviewProblemWorkflowsSection(props: {
         ? (item.latest_run_input as Record<string, unknown>)
         : {};
     try {
-      await startWorkflowRun({
+      await store.runs.startRun({
         workspaceId: item.workspace_id,
         workflowName: item.workflow_name,
         input: inputObj,
@@ -258,7 +245,7 @@ export function OverviewProblemWorkflowsSection(props: {
 
   const handleViewAllRuns = async (item: ProblemWorkflowItem) => {
     await ensureWorkspace(item.workspace_id);
-    await openWorkflowRunHistory(item.workflow_name);
+    await store.shell.openWorkflowRunHistory(item.workflow_name);
   };
 
   return (
@@ -314,10 +301,10 @@ export function OverviewProblemWorkflowsSection(props: {
                   resolveWorkspaceName(
                     item().workspace_id,
                     item().workspace_name,
-                    getWorkspaces(),
+                    store.workspaces.items(),
                   );
                 const showWsBadge = () =>
-                  (getStatsScope() === "all" || getWorkspaces().length > 1) &&
+                  (store.catalog.statsScope() === "all" || store.workspaces.items().length > 1) &&
                   Boolean(wsName());
                 const showActorBadge = () =>
                   isExternalActor(item().latest_actor, item().latest_origin_kind);
@@ -470,7 +457,7 @@ export function OverviewProblemWorkflowsSection(props: {
                                       !Array.isArray(target.latest_run_input)
                                         ? (target.latest_run_input as Record<string, unknown>)
                                         : undefined;
-                                    openEvolveDialog({
+                                    store.evolution.openEvolveDialog({
                                       workspaceId: target.workspace_id,
                                       workflowName: target.workflow_name,
                                       seedRunId: target.latest_trace_id ?? undefined,
@@ -493,7 +480,7 @@ export function OverviewProblemWorkflowsSection(props: {
                                       : `overview-problem-menu-revisions-${item().workflow_name}`
                                   }
                                   onSelect={() =>
-                                    openRevisionsDialog({
+                                    store.evolution.openRevisionsDialog({
                                       workspaceId: item().workspace_id,
                                       workflowName: item().workflow_name,
                                     })

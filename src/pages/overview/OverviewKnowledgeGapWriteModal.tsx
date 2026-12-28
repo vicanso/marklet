@@ -1,12 +1,6 @@
 import { effect, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import {
-  getActiveWorkspaceId,
-  getConnections,
-  refreshKnowledgeGaps,
-  selectSection,
-  upsertKnowledgeDocument,
-} from "../../store/appStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { KnowledgeGapGroup } from "../../store/types";
 import {
   Button,
@@ -49,6 +43,7 @@ export interface OverviewKnowledgeGapWriteModalProps {
 
 /** Human-approved dialog for writing a corrective Markdown doc to a read_write knowledge base connection. */
 export function OverviewKnowledgeGapWriteModal(props: OverviewKnowledgeGapWriteModalProps) {
+  const store = useWorkbenchStore();
   const selectedConnection = signal<string>("");
   const docId = signal("");
   const title = signal("");
@@ -56,7 +51,7 @@ export function OverviewKnowledgeGapWriteModal(props: OverviewKnowledgeGapWriteM
   const saving = signal(false);
 
   const writableKnowledgeConnections = () =>
-    getConnections().filter((c) => c.kind === "knowledge" && c.access === "read_write");
+    store.catalog.connections().filter((c) => c.kind === "knowledge" && c.access === "read_write");
 
   effect(() => {
     const gap = props.gap;
@@ -82,8 +77,8 @@ export function OverviewKnowledgeGapWriteModal(props: OverviewKnowledgeGapWriteM
     if (!gap || !conn || !id || !docTitle || !body || saving()) return;
     saving.set(true);
     try {
-      const wsId = getActiveWorkspaceId();
-      await upsertKnowledgeDocument(
+      const wsId = store.workspaces.activeWorkspaceId();
+      await store.catalog.upsertKnowledgeDocument(
         conn,
         {
           doc_id: id,
@@ -94,7 +89,7 @@ export function OverviewKnowledgeGapWriteModal(props: OverviewKnowledgeGapWriteM
         },
         wsId,
       );
-      await refreshKnowledgeGaps(wsId);
+      await store.quality.refreshKnowledgeGaps(wsId);
       props.onSaved?.();
       props.onClose();
     } catch (err) {
@@ -168,7 +163,7 @@ export function OverviewKnowledgeGapWriteModal(props: OverviewKnowledgeGapWriteM
                 label={L("Open Tools & Connections", "前往工具与连接")}
                 onPress={() => {
                   props.onClose();
-                  selectSection("tools");
+                  store.shell.selectSection("tools");
                 }}
               />
             </View>

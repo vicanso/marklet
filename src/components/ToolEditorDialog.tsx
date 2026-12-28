@@ -4,13 +4,7 @@ import {
   splitCommandLine,
   suggestToolNameFromCommand,
 } from "../lib/shellSplit";
-import {
-  fetchMarkletEnvDts,
-  getConnections,
-  getMarkletEnvDts,
-  getSandboxAllowedHosts,
-  upsertTool,
-} from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type { ToolConfig } from "../store/types";
 import { supportsSideEffectToggle } from "../pages/tools/toolRegistryUtils";
 import { AdvancedSection, ModalDialog } from "../ui";
@@ -56,6 +50,7 @@ export function ToolEditorDialog(props: {
   onOpenChange: (open: boolean) => void;
   onSaved?: (toolName: string, isNew: boolean) => void;
 }) {
+  const store = useWorkbenchStore();
   const toolType = signal<ToolConfig["type"]>("bash");
   const displayName = signal("");
   const name = signal("");
@@ -100,12 +95,12 @@ export function ToolEditorDialog(props: {
   const errorMsg = signal<string | null>(null);
   const saving = signal(false);
 
-  const sqlConnections = () => getConnections().filter((c) => c.kind === "sql");
-  const httpConnections = () => getConnections().filter((c) => c.kind === "http");
+  const sqlConnections = () => store.catalog.connections().filter((c) => c.kind === "sql");
+  const httpConnections = () => store.catalog.connections().filter((c) => c.kind === "http");
 
   effect(() => {
     if (!props.open) return;
-    void fetchMarkletEnvDts();
+    void store.panels.fetchMarkletEnvDts();
     errorMsg.set(null);
     quickCommand.set("");
     const next = resolveInitialToolDraft(props.initial, sqlConnections()[0]?.name ?? null);
@@ -255,7 +250,7 @@ export function ToolEditorDialog(props: {
 
     saving.set(true);
     try {
-      await upsertTool(payload, props.initial?.name);
+      await store.catalog.upsertTool(payload, props.initial?.name);
       props.onSaved?.(payload.name, !props.initial);
       props.onOpenChange(false);
     } catch (err) {
@@ -383,8 +378,8 @@ export function ToolEditorDialog(props: {
                 script={tsScript()}
                 code={tsCode()}
                 selectedConnections={tsConnections()}
-                workspaceConnections={getConnections()}
-                typeDefinitions={getMarkletEnvDts()}
+                workspaceConnections={store.catalog.connections()}
+                typeDefinitions={store.panels.markletEnvDts()}
                 onRuntimeChange={(v) => tsRuntime.set(v)}
                 onSourceModeChange={(v) => tsSourceMode.set(v)}
                 onScriptChange={(v) => tsScript.set(v)}
@@ -422,7 +417,7 @@ export function ToolEditorDialog(props: {
                     runtime={tsRuntime()}
                     envText={tsEnvText()}
                     allowedHostsText={tsAllowedHostsText()}
-                    workspaceAllowedHosts={getSandboxAllowedHosts()}
+                    workspaceAllowedHosts={store.catalog.sandboxAllowedHosts()}
                     onEnvTextChange={(val) => tsEnvText.set(val)}
                     onAllowedHostsTextChange={(val) => tsAllowedHostsText.set(val)}
                   />

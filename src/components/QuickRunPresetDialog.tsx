@@ -1,7 +1,7 @@
 import { effect, Scroll, signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
 import { upsertQuickRunPreset, type QuickRunPreset } from "../lib/preferences";
-import { getWorkflows } from "../store/appStore";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import type { InferredInputField } from "../store/types";
 import {
   Button,
@@ -68,6 +68,7 @@ function coerceFormPayload(
 }
 
 export function QuickRunPresetDialog(props: QuickRunPresetDialogProps) {
+  const store = useWorkbenchStore();
   const title = signal("");
   const chosenWorkflow = signal<string | null>(null);
   const mode = signal<"form" | "json">("form");
@@ -77,7 +78,7 @@ export function QuickRunPresetDialog(props: QuickRunPresetDialogProps) {
   const errorMsg = signal<string | null>(null);
 
   const selectedWorkflowSummary = () =>
-    getWorkflows().find((w) => w.name === chosenWorkflow()) ?? null;
+    store.workflows.items().find((w) => w.name === chosenWorkflow()) ?? null;
 
   const inputs = (): InferredInputField[] => selectedWorkflowSummary()?.inputs ?? [];
 
@@ -86,7 +87,7 @@ export function QuickRunPresetDialog(props: QuickRunPresetDialogProps) {
     errorMsg.set(null);
     mode.set("form");
     const init = props.initial ?? null;
-    const list = getWorkflows();
+    const list = store.workflows.items();
 
     if (init) {
       title.set(init.title);
@@ -109,7 +110,7 @@ export function QuickRunPresetDialog(props: QuickRunPresetDialogProps) {
 
   const handleWorkflowChange = (wfName: string | null) => {
     chosenWorkflow.set(wfName);
-    const wf = getWorkflows().find((w) => w.name === wfName);
+    const wf = store.workflows.items().find((w) => w.name === wfName);
     const defs = buildDefaultsForInputs(wf?.inputs ?? []);
     fieldValues.set(defs);
     rawJson.set(JSON.stringify(coerceFormPayload(wf?.inputs ?? [], defs), null, 2));
@@ -169,7 +170,7 @@ export function QuickRunPresetDialog(props: QuickRunPresetDialogProps) {
   };
 
   const workflowOptions = () =>
-    getWorkflows().map((w) => ({
+    store.workflows.items().map((w) => ({
       value: w.name,
       title: w.description ? `${w.name} — ${w.description}` : w.name,
     }));
