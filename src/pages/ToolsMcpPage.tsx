@@ -94,11 +94,19 @@ export function ToolsMcpPage() {
   const requestedKbStatus = new Set<string>();
   effect(() => {
     if (tab() !== "connections") return;
+    const wsId = store.workspaces.activeWorkspaceId();
+    if (!wsId) return;
     for (const conn of store.catalog.connections()) {
       if (conn.kind !== "knowledge") continue;
-      if (store.catalog.getKnowledgeIndexStatusFor(conn.name) || requestedKbStatus.has(conn.name)) continue;
-      requestedKbStatus.add(conn.name);
-      void store.catalog.fetchKnowledgeIndexStatus(conn.name);
+      const key = `${wsId}:${conn.name}`;
+      if (
+        store.catalog.getKnowledgeIndexStatusFor(conn.name, wsId) ||
+        requestedKbStatus.has(key)
+      ) {
+        continue;
+      }
+      requestedKbStatus.add(key);
+      void store.catalog.fetchKnowledgeIndexStatus(conn.name, wsId);
     }
   });
 

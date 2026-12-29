@@ -73,6 +73,8 @@ pub(crate) struct RunExecutionOptions {
     pub supervisor: Option<std::sync::Weak<crate::supervisor::RunSupervisor>>,
     pub llm_factory: Option<Arc<dyn crate::llm::LlmProviderFactory>>,
     pub parent_inheritance: Option<super::call_exit::ParentRunInheritance>,
+    pub reference_now_utc: Option<chrono::DateTime<Utc>>,
+    pub persisted_started_at: Option<String>,
 }
 
 impl fmt::Debug for RunExecutionOptions {
@@ -85,6 +87,8 @@ impl fmt::Debug for RunExecutionOptions {
             .field("rerun_seed", &self.rerun_seed)
             .field("supervisor", &self.supervisor.is_some())
             .field("llm_factory", &self.llm_factory.is_some())
+            .field("reference_now_utc", &self.reference_now_utc)
+            .field("persisted_started_at", &self.persisted_started_at)
             .finish()
     }
 }

@@ -4,7 +4,9 @@ use serde_json::Value;
 
 use crate::config::connections::ConnectionConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
-use crate::config::tools::{ToolConfig, ToolType, TsRuntime};
+use crate::config::tools::{
+    A2aPeerConfig, McpServerConfig, ToolConfig, ToolType, TsRuntime,
+};
 use crate::config::workflow::parse_approval_timeout;
 use super::ports::{candidate_tool_defs, evolution_tool_kind, EvolutionToolKind};
 
@@ -131,7 +133,106 @@ pub(crate) fn derive_static_tool_catalog(
     catalog
 }
 
+fn qualify_external_tool_name(prefix: &str, raw_name: &str) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed == "*" {
+        return format!("{prefix}.*");
+    }
+    let dotted = format!("{prefix}.");
+    if trimmed.starts_with(&dotted) {
+        trimmed.to_string()
+    } else {
+        format!("{prefix}.{trimmed}")
+    }
+}
+
+fn sanitize_a2a_segment(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn insert_a2a_skill_variants(set: &mut HashSet<String>, peer_name: &str, raw_skill: &str) {
+    let trimmed = raw_skill.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed == "*" {
+        set.insert(format!("{peer_name}.*"));
+        return;
+    }
+    let dotted = format!("{peer_name}.");
+    let seg = trimmed.strip_prefix(&dotted).unwrap_or(trimmed);
+    set.insert(format!("{peer_name}.{seg}"));
+    let sanitized = sanitize_a2a_segment(seg);
+    if !sanitized.is_empty() && sanitized != seg {
+        set.insert(format!("{peer_name}.{sanitized}"));
+    }
+}
+
 impl StaticToolCatalog {
+    pub(crate) fn apply_static_external_configs(
+        &mut self,
+        mcp_servers: &[McpServerConfig],
+        a2a_peers: &[A2aPeerConfig],
+    ) {
+        for server in mcp_servers {
+            let server_name = server.name.trim();
+            if server_name.is_empty() {
+                continue;
+            }
+            for raw_tool in &server.require_approval_tools {
+                let trimmed = raw_tool.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let qualified = qualify_external_tool_name(server_name, trimmed);
+                self.approval_gated_tools.insert(qualified.clone());
+                self.side_effect_tools.insert(qualified);
+            }
+            for (raw_key, schema) in &server.tool_output_schemas {
+                let trimmed = raw_key.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let qualified = qualify_external_tool_name(server_name, trimmed);
+                self.tool_output_schemas.insert(qualified, schema.clone());
+            }
+        }
+
+        for peer in a2a_peers {
+            let peer_name = peer.name.trim();
+            if peer_name.is_empty() {
+                continue;
+            }
+            let send_task = format!("{peer_name}.send_task");
+            let get_task = format!("{peer_name}.get_task");
+            let cancel_task = format!("{peer_name}.cancel_task");
+
+            self.registered_tools.insert(send_task.clone());
+            self.registered_tools.insert(get_task);
+            self.registered_tools.insert(cancel_task.clone());
+
+            self.side_effect_tools.insert(send_task);
+            self.side_effect_tools.insert(cancel_task);
+
+            for raw_skill in &peer.side_effect_skills {
+                insert_a2a_skill_variants(&mut self.side_effect_tools, peer_name, raw_skill);
+            }
+            for raw_skill in &peer.require_approval_skills {
+                insert_a2a_skill_variants(&mut self.approval_gated_tools, peer_name, raw_skill);
+                insert_a2a_skill_variants(&mut self.side_effect_tools, peer_name, raw_skill);
+            }
+        }
+    }
+
     pub(crate) fn apply_dynamic_overlay(&mut self, overlay: &DynamicToolOverlay) {
         for tool in &overlay.tools {
             self.registered_tools.insert(tool.name.clone());

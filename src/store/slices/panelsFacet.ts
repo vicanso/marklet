@@ -44,7 +44,7 @@ export interface PanelsFacetDeps {
   getWorkflowLiveTraceId: () => string | null;
   isWindowVisible: () => boolean;
   onNavigateRun: (traceId: string) => void;
-  onNavigateWorkflow: (workflowName: string) => void;
+  onNavigateWorkflow: (workflowName: string, workspaceId?: string) => void;
 }
 
 export function isPanelCapableSection(section: AppSection): boolean {
@@ -133,21 +133,39 @@ export function createPanelsFacet(deps: PanelsFacetDeps) {
     });
   };
 
-  const applyNavCommands = (commands?: readonly PanelNavCommand[]) => {
+  const applyNavCommands = (commands?: readonly PanelNavCommand[], wsId?: string) => {
     if (!commands || commands.length === 0) return;
     for (const cmd of commands) {
       if (cmd.kind === "open_run" && cmd.trace_id) {
         deps.onNavigateRun(cmd.trace_id);
       } else if (cmd.kind === "open_workflow" && cmd.workflow_name) {
-        deps.onNavigateWorkflow(cmd.workflow_name);
+        deps.onNavigateWorkflow(cmd.workflow_name, wsId);
+      } else if (cmd.kind === "open_url" && cmd.url && /^https?:\/\//i.test(cmd.url)) {
+        deps.host.openExternalUrl(cmd.url);
       }
     }
   };
 
-  const storeSnapshot = (key: string, snap: PanelStateSnapshot, runNav = true) => {
-    snapshots.update((prev) => ({ ...prev, [key]: snap }));
+  const storeSnapshot = (
+    key: string,
+    snap: PanelStateSnapshot,
+    wsId: string,
+    runNav = true,
+  ) => {
+    const prev = untracked(snapshots)[key];
+    if (prev) {
+      const prevEpoch = prev.epoch ?? 0;
+      const snapEpoch = snap.epoch ?? 0;
+      if (
+        prevEpoch > snapEpoch ||
+        (prevEpoch === snapEpoch && prev.revision > snap.revision)
+      ) {
+        return;
+      }
+    }
+    snapshots.update((prevMap) => ({ ...prevMap, [key]: snap }));
     if (runNav) {
-      applyNavCommands(snap.nav_commands);
+      applyNavCommands(snap.nav_commands, wsId);
     }
   };
 
@@ -253,7 +271,7 @@ export function createPanelsFacet(deps: PanelsFacetDeps) {
           buildKeepPanelsPayload([{ workspace_id: wsId, panel_name: panelName }]),
         ),
       });
-      storeSnapshot(k, res.snapshot, false);
+      storeSnapshot(k, res.snapshot, wsId, false);
       return res.snapshot;
     } finally {
       inFlightMounts.delete(k);
@@ -282,7 +300,7 @@ export function createPanelsFacet(deps: PanelsFacetDeps) {
           buildKeepPanelsPayload([{ workspace_id: wsId, panel_name: panelName }]),
         ),
       });
-      storeSnapshot(k, res.snapshot, false);
+      storeSnapshot(k, res.snapshot, wsId, false);
       return res.snapshot;
     } finally {
       inFlightReloads.delete(k);
@@ -324,9 +342,15 @@ export function createPanelsFacet(deps: PanelsFacetDeps) {
     }
 
     if (opts?.reloadAffectedSnapshots) {
-      const mountedKeys = untracked(buildKeepPanelsPayload).filter(
-        (kp) => kp.workspace_id === wsId && validNames.has(kp.panel_name),
-      );
+      const entryByName = new Map(list.map((p) => [p.name, p]));
+      const curSnaps = untracked(snapshots);
+      const mountedKeys = untracked(buildKeepPanelsPayload).filter((kp) => {
+        if (kp.workspace_id !== wsId) return false;
+        const entry = entryByName.get(kp.panel_name);
+        if (!entry) return false;
+        const hasSnapshot = Boolean(curSnaps[makePanelKey(wsId, kp.panel_name)]);
+        return !entry.mounted || !hasSnapshot;
+      });
       await Promise.allSettled(mountedKeys.map((kp) => reload(kp.panel_name, kp.workspace_id)));
     } else if (wsId === untracked(deps.getActiveWorkspaceId)) {
       const visible = untracked(isRightPanelVisible);
@@ -344,7 +368,7 @@ export function createPanelsFacet(deps: PanelsFacetDeps) {
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ): Promise<PanelStateSnapshot> => {
     const res = await deps.daemon.call("panels.snapshot", { workspaceId: wsId, panelName });
-    storeSnapshot(makePanelKey(wsId, panelName), res.snapshot, false);
+    storeSnapshot(makePanelKey(wsId, panelName), res.snapshot, wsId, true);
     return res.snapshot;
   };
 
@@ -367,7 +391,7 @@ export function createPanelsFacet(deps: PanelsFacetDeps) {
             handlerId,
             value,
           });
-          storeSnapshot(k, res.snapshot, true);
+          storeSnapshot(k, res.snapshot, wsId, true);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           pushToast({
@@ -401,7 +425,7 @@ export function createPanelsFacet(deps: PanelsFacetDeps) {
       if (!snap?.mounted) return;
       void deps.daemon
         .call("panels.viewport", { workspaceId: wsId, panelName, viewport })
-        .then((res) => storeSnapshot(k, res.snapshot, false))
+        .then((res) => storeSnapshot(k, res.snapshot, wsId, false))
         .catch(() => {});
     }, 150);
     panelViewportTimers.set(k, timer);
@@ -571,7 +595,7 @@ export function createPanelsFacet(deps: PanelsFacetDeps) {
     panelViewports.set(k, viewport);
     await deps.daemon
       .call("panels.viewport", { workspaceId: wsId, panelName, viewport })
-      .then((res) => storeSnapshot(k, res.snapshot, false))
+      .then((res) => storeSnapshot(k, res.snapshot, wsId, false))
       .catch(() => {});
   };
 
@@ -823,10 +847,12 @@ export function createPanelsFacet(deps: PanelsFacetDeps) {
     const cur = untracked(snapshots)[k];
     if (cur && cur.revision >= revision) return;
     if (
-      untracked(isDetached.bind(null, panelName, workspaceId)) ||
-      (workspaceId === untracked(deps.getActiveWorkspaceId) && untracked(isRightPanelVisible))
+      untracked(() => isDetached(panelName, workspaceId)) ||
+      (untracked(deps.isWindowVisible) &&
+        workspaceId === untracked(deps.getActiveWorkspaceId) &&
+        untracked(isRightPanelVisible))
     ) {
-      void reload(panelName, workspaceId);
+      void fetchSnapshot(panelName, workspaceId).catch(() => {});
     }
   };
 

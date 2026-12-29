@@ -11,7 +11,7 @@ use crate::config::models::validate_default_model_is_chat;
 use crate::config::networks::GLOBAL_NETWORKS_REL_PATH;
 use crate::config::schedules::check_deprecated_scheduled_jobs;
 use crate::config::tools::{
-    validate_tools_diagnostics_with_connections, ToolConfig, ToolType, TsRuntime,
+    load_tools_file, validate_tools_diagnostics_with_connections, ToolConfig, ToolType, TsRuntime,
 };
 use crate::config::workflow::{
     parse_workflow_markdown, validate_workflow_with_options, workflow_can_pause_for_operator,
@@ -23,7 +23,7 @@ use crate::panels::{discover_workspace_panels, PanelMeta};
 use crate::registry::ts::{check_sandbox_bundle_syntax, detect_ts_host_runtime, load_ts_source};
 use crate::registry::ts_modules::{resolve_sandbox_bundle, SandboxBundle, TsEntry};
 use crate::testing::{
-    collect_affected_workflows, discover_workspace_test_files, validate_test_file_with_context,
+    collect_affected_workflows, discover_workspace_test_files, validate_test_file_with_a2a_peers,
     TestValidationContext,
 };
 
@@ -623,7 +623,7 @@ pub(crate) fn run_full_check(
 
     let test_ctx = snap.test_validation_context();
     for tf in discover_workspace_test_files(&snap.workspace_dir) {
-        for d in validate_test_file_with_context(&tf, &test_ctx) {
+        for d in validate_test_file_with_a2a_peers(&tf, &test_ctx, &snap.configured_a2a_peers) {
             report.push_simple(
                 d.file_name.clone(),
                 Some(d.file_name),
@@ -712,7 +712,33 @@ pub(crate) fn run_candidate_check(
             );
         }
         Ok(local_tools) => {
-            for d in validate_tools_diagnostics_with_connections(local_tools, &snap.connections_file)
+            let mut check_tools = local_tools.clone();
+            if let Some(home) = snap.marklet_home.as_deref() {
+                let extra_hosts: Option<Vec<String>> = if snap.tools_error.is_none() {
+                    Some(snap.tools_file.sandbox_network.allowed_hosts.clone())
+                } else {
+                    let same_dir = match (home.canonicalize(), snap.workspace_dir.canonicalize()) {
+                        (Ok(a), Ok(b)) => a == b,
+                        _ => home == snap.workspace_dir,
+                    };
+                    if same_dir {
+                        None
+                    } else {
+                        load_tools_file(home)
+                            .ok()
+                            .map(|g| g.sandbox_network.allowed_hosts)
+                    }
+                };
+                if let Some(hosts) = extra_hosts {
+                    for host in hosts {
+                        if !check_tools.sandbox_network.allowed_hosts.contains(&host) {
+                            check_tools.sandbox_network.allowed_hosts.push(host);
+                        }
+                    }
+                }
+            }
+            for d in
+                validate_tools_diagnostics_with_connections(&check_tools, &snap.connections_file)
             {
                 report.push_simple(
                     "config/tools.yaml",
@@ -869,7 +895,7 @@ pub(crate) fn run_candidate_check(
             || affected_set.contains(tf.stem.as_str())
             || modified_set.contains(test_rel.as_str())
         {
-            for d in validate_test_file_with_context(&tf, &test_ctx) {
+            for d in validate_test_file_with_a2a_peers(&tf, &test_ctx, &snap.configured_a2a_peers) {
                 report.push_simple(
                     d.file_name.clone(),
                     Some(d.file_name),
@@ -1008,7 +1034,9 @@ pub(crate) fn run_draft_check(
                     || tf.stem == stem
                     || tf.target_workflow == stem
                 {
-                    for d in validate_test_file_with_context(&tf, &tctx) {
+                    for d in
+                        validate_test_file_with_a2a_peers(&tf, &tctx, &snap.configured_a2a_peers)
+                    {
                         diagnostics.push(d.into_workflow_diagnostic());
                     }
                 }

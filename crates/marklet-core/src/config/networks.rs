@@ -627,21 +627,47 @@ pub fn discover_advertisable_lan_urls(lan_port: u16, exclude_vpn_lan: bool) -> V
     discover_advertisable_lan_urls_from_interfaces(&ifaces, lan_port, exclude_vpn_lan)
 }
 
+fn is_disallowed_non_same_egress_ipv4(v4: Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || is_rfc1918_ipv4(v4)
+}
+
+fn is_disallowed_non_same_egress_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_disallowed_non_same_egress_ipv4(mapped);
+    }
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (v6.segments()[0] & 0xffc0) == 0xfe80
+        || (v6.segments()[0] & 0xfe00) == 0xfc00
+}
+
 /// Filters a peer's advertised `lan_url` against `egress_hash` equivalence:
-/// skips RFC1918 addresses when `same_egress` is `false` while keeping overlay (`100.64.0.0/10`) URLs.
+/// keeps valid `http`/`https` URLs when `same_egress` is `true`; when `same_egress` is `false`,
+/// allows only routable public/TEST-NET or CGNAT (`100.64.0.0/10`) IP literals (rejecting
+/// loopback, link-local, unspecified, multicast, broadcast, RFC1918, IPv6 ULA, and domain names).
 pub fn is_lan_url_allowed_for_egress(raw_url: &str, same_egress: bool) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host() else {
+        return false;
+    };
     if same_egress {
         return true;
     }
-    let Ok(parsed) = Url::parse(raw_url) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    match host.parse::<Ipv4Addr>() {
-        Ok(v4) => is_cgnat_overlay_ipv4(v4) || !is_rfc1918_ipv4(v4),
-        Err(_) => true,
+    match host {
+        url::Host::Ipv4(v4) => !is_disallowed_non_same_egress_ipv4(v4),
+        url::Host::Ipv6(v6) => !is_disallowed_non_same_egress_ipv6(v6),
+        url::Host::Domain(_) => false,
     }
 }
 
@@ -841,6 +867,111 @@ fn lookup_outbound_source_ip(remote: SocketAddr) -> std::io::Result<IpAddr> {
     Ok(udp.local_addr()?.ip())
 }
 
+async fn resolve_and_validate_non_vpn_addrs(
+    parsed: &Url,
+    port: u16,
+    timeout: Duration,
+    interfaces: &[LocalNetInterface],
+    started: Instant,
+) -> Result<(Vec<SocketAddr>, IpAddr), SingleProbeOutcome> {
+    let elapsed_ms = |t: Instant| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let resolved: Vec<SocketAddr> = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => vec![SocketAddr::new(IpAddr::V4(v4), port)],
+        Some(url::Host::Ipv6(v6)) => vec![SocketAddr::new(IpAddr::V6(v6), port)],
+        Some(url::Host::Domain(domain)) => {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(SingleProbeOutcome {
+                    ok: false,
+                    status_code: None,
+                    latency_ms: elapsed_ms(started),
+                    detail: format!("DNS lookup timed out after {}ms", timeout.as_millis()),
+                    outbound_ip: None,
+                });
+            }
+            match tokio::time::timeout(remaining, tokio::net::lookup_host((domain, port))).await {
+                Err(_) => {
+                    return Err(SingleProbeOutcome {
+                        ok: false,
+                        status_code: None,
+                        latency_ms: elapsed_ms(started),
+                        detail: format!("DNS lookup timed out after {}ms", timeout.as_millis()),
+                        outbound_ip: None,
+                    });
+                }
+                Ok(Err(err)) => {
+                    return Err(SingleProbeOutcome {
+                        ok: false,
+                        status_code: None,
+                        latency_ms: elapsed_ms(started),
+                        detail: format!("DNS lookup failed: {err}"),
+                        outbound_ip: None,
+                    });
+                }
+                Ok(Ok(addrs)) => addrs.collect(),
+            }
+        }
+        None => {
+            return Err(SingleProbeOutcome {
+                ok: false,
+                status_code: None,
+                latency_ms: elapsed_ms(started),
+                detail: "missing host".to_string(),
+                outbound_ip: None,
+            });
+        }
+    };
+
+    if resolved.is_empty() {
+        return Err(SingleProbeOutcome {
+            ok: false,
+            status_code: None,
+            latency_ms: elapsed_ms(started),
+            detail: "DNS resolved no addresses".to_string(),
+            outbound_ip: None,
+        });
+    }
+
+    let mut validated_addrs = Vec::new();
+    let mut first_allowed_ip: Option<IpAddr> = None;
+    let mut first_lookup_err: Option<String> = None;
+    for addr in resolved {
+        match lookup_outbound_source_ip(addr) {
+            Ok(src_ip) => {
+                if let Err(reason) = check_local_ip_allowed_for_non_vpn(src_ip, interfaces) {
+                    return Err(SingleProbeOutcome {
+                        ok: false,
+                        status_code: None,
+                        latency_ms: elapsed_ms(started),
+                        detail: reason,
+                        outbound_ip: Some(src_ip),
+                    });
+                }
+                if first_allowed_ip.is_none() {
+                    first_allowed_ip = Some(src_ip);
+                }
+                validated_addrs.push(addr);
+            }
+            Err(err) => {
+                if first_lookup_err.is_none() {
+                    first_lookup_err = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    match first_allowed_ip {
+        Some(ip) if !validated_addrs.is_empty() => Ok((validated_addrs, ip)),
+        _ => Err(SingleProbeOutcome {
+            ok: false,
+            status_code: None,
+            latency_ms: elapsed_ms(started),
+            detail: first_lookup_err.unwrap_or_else(|| "vpn_excluded_route".to_string()),
+            outbound_ip: None,
+        }),
+    }
+}
+
 async fn run_single_probe_outcome(
     target: &str,
     timeout: Duration,
@@ -880,11 +1011,56 @@ async fn run_single_probe_outcome(
                 };
             };
 
-            let connect_res = tokio::time::timeout(
-                timeout,
-                tokio::net::TcpStream::connect((host, port)),
-            )
-            .await;
+            let connect_res = if let Some(interfaces) = allowed_non_vpn_interfaces {
+                let validated_addrs = match resolve_and_validate_non_vpn_addrs(
+                    &parsed,
+                    port,
+                    timeout,
+                    interfaces,
+                    started,
+                )
+                .await
+                {
+                    Ok((addrs, _)) => addrs,
+                    Err(outcome) => return outcome,
+                };
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return SingleProbeOutcome {
+                        ok: false,
+                        status_code: None,
+                        latency_ms: elapsed_ms(started),
+                        detail: format!("timed out after {}ms", timeout.as_millis()),
+                        outbound_ip: None,
+                    };
+                }
+                tokio::time::timeout(
+                    remaining,
+                    tokio::net::TcpStream::connect(validated_addrs.as_slice()),
+                )
+                .await
+            } else {
+                match parsed.host() {
+                    Some(url::Host::Ipv4(v4)) => {
+                        tokio::time::timeout(
+                            timeout,
+                            tokio::net::TcpStream::connect(SocketAddr::new(IpAddr::V4(v4), port)),
+                        )
+                        .await
+                    }
+                    Some(url::Host::Ipv6(v6)) => {
+                        tokio::time::timeout(
+                            timeout,
+                            tokio::net::TcpStream::connect(SocketAddr::new(IpAddr::V6(v6), port)),
+                        )
+                        .await
+                    }
+                    _ => {
+                        tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port)))
+                            .await
+                    }
+                }
+            };
 
             match connect_res {
                 Err(_) => SingleProbeOutcome {
@@ -917,6 +1093,17 @@ async fn run_single_probe_outcome(
                             None
                         }
                     };
+                    if let (Some(interfaces), Some(ip)) = (allowed_non_vpn_interfaces, outbound_ip)
+                        && let Err(reason) = check_local_ip_allowed_for_non_vpn(ip, interfaces)
+                    {
+                        return SingleProbeOutcome {
+                            ok: false,
+                            status_code: None,
+                            latency_ms: elapsed_ms(started),
+                            detail: reason,
+                            outbound_ip: Some(ip),
+                        };
+                    }
                     SingleProbeOutcome {
                         ok: true,
                         status_code: None,
@@ -928,7 +1115,7 @@ async fn run_single_probe_outcome(
             }
         }
         "http" | "https" => {
-            let Some(host) = parsed.host_str() else {
+            if parsed.host_str().is_none() {
                 return SingleProbeOutcome {
                     ok: false,
                     status_code: None,
@@ -936,7 +1123,7 @@ async fn run_single_probe_outcome(
                     detail: "missing host".to_string(),
                     outbound_ip: None,
                 };
-            };
+            }
             let Some(port) = parsed.port_or_known_default() else {
                 return SingleProbeOutcome {
                     ok: false,
@@ -948,81 +1135,62 @@ async fn run_single_probe_outcome(
             };
 
             let mut resolved_outbound_ip: Option<IpAddr> = None;
+            let mut pinned_addrs: Option<Vec<SocketAddr>> = None;
             if let Some(interfaces) = allowed_non_vpn_interfaces {
-                match tokio::time::timeout(timeout, tokio::net::lookup_host((host, port))).await {
-                    Err(_) => {
-                        return SingleProbeOutcome {
-                            ok: false,
-                            status_code: None,
-                            latency_ms: elapsed_ms(started),
-                            detail: format!("DNS lookup timed out after {}ms", timeout.as_millis()),
-                            outbound_ip: None,
-                        };
+                match resolve_and_validate_non_vpn_addrs(
+                    &parsed,
+                    port,
+                    timeout,
+                    interfaces,
+                    started,
+                )
+                .await
+                {
+                    Ok((addrs, src_ip)) => {
+                        resolved_outbound_ip = Some(src_ip);
+                        pinned_addrs = Some(addrs);
                     }
-                    Ok(Err(err)) => {
-                        return SingleProbeOutcome {
-                            ok: false,
-                            status_code: None,
-                            latency_ms: elapsed_ms(started),
-                            detail: format!("DNS lookup failed: {err}"),
-                            outbound_ip: None,
-                        };
-                    }
-                    Ok(Ok(addrs)) => {
-                        let resolved: Vec<SocketAddr> = addrs.collect();
-                        if resolved.is_empty() {
-                            return SingleProbeOutcome {
-                                ok: false,
-                                status_code: None,
-                                latency_ms: elapsed_ms(started),
-                                detail: "DNS resolved no addresses".to_string(),
-                                outbound_ip: None,
-                            };
-                        }
-                        let mut first_err: Option<String> = None;
-                        let mut first_rejected_ip: Option<IpAddr> = None;
-                        let mut any_allowed = false;
-                        for addr in resolved {
-                            match lookup_outbound_source_ip(addr) {
-                                Ok(src_ip) => {
-                                    match check_local_ip_allowed_for_non_vpn(src_ip, interfaces) {
-                                        Ok(()) => {
-                                            resolved_outbound_ip = Some(src_ip);
-                                            any_allowed = true;
-                                            break;
-                                        }
-                                        Err(e) => {
-                                            if first_err.is_none() {
-                                                first_err = Some(e);
-                                                first_rejected_ip = Some(src_ip);
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    if first_err.is_none() {
-                                        first_err = Some(e.to_string());
-                                    }
-                                }
-                            }
-                        }
-                        if !any_allowed {
-                            return SingleProbeOutcome {
-                                ok: false,
-                                status_code: None,
-                                latency_ms: elapsed_ms(started),
-                                detail: first_err
-                                    .unwrap_or_else(|| "vpn_excluded_route".to_string()),
-                                outbound_ip: first_rejected_ip,
-                            };
-                        }
-                    }
+                    Err(outcome) => return outcome,
                 }
             }
 
-            let client = crate::registry::ts_http::shared_no_proxy_http_client();
+            let client = if let (Some(url::Host::Domain(domain)), Some(addrs)) =
+                (parsed.host(), pinned_addrs.as_deref())
+            {
+                crate::ensure_tls_provider();
+                match reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve_to_addrs(domain, addrs)
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return SingleProbeOutcome {
+                            ok: false,
+                            status_code: None,
+                            latency_ms: elapsed_ms(started),
+                            detail: format!("failed to construct pinned HTTP probe client: {err}"),
+                            outbound_ip: resolved_outbound_ip,
+                        };
+                    }
+                }
+            } else {
+                crate::registry::ts_http::shared_no_proxy_http_client()
+            };
 
-            match client.get(target).timeout(timeout).send().await {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return SingleProbeOutcome {
+                    ok: false,
+                    status_code: None,
+                    latency_ms: elapsed_ms(started),
+                    detail: format!("timed out after {}ms", timeout.as_millis()),
+                    outbound_ip: resolved_outbound_ip,
+                };
+            }
+
+            match client.get(target).timeout(remaining).send().await {
                 Ok(resp) => {
                     let code = resp.status().as_u16();
                     let ok = code < 500;
@@ -1141,14 +1309,23 @@ pub async fn evaluate_network_profile_with_probe(
     let non_vpn_hint = norm.exclude_vpn.then_some(interfaces);
     for target in &norm.probes {
         let mut outcome = probe.probe_target(target, timeout, non_vpn_hint).await;
-        if norm.exclude_vpn
-            && outcome.ok
-            && let Some(local_ip) = outcome.outbound_ip
-            && let Err(reason) = check_local_ip_allowed_for_non_vpn(local_ip, interfaces)
-        {
-            outcome.ok = false;
-            outcome.status_code = None;
-            outcome.detail = reason;
+        if norm.exclude_vpn && outcome.ok {
+            match outcome.outbound_ip {
+                None => {
+                    outcome.ok = false;
+                    outcome.status_code = None;
+                    outcome.detail =
+                        "vpn_excluded_route: outbound source IP unknown while exclude_vpn=true"
+                            .to_string();
+                }
+                Some(local_ip) => {
+                    if let Err(reason) = check_local_ip_allowed_for_non_vpn(local_ip, interfaces) {
+                        outcome.ok = false;
+                        outcome.status_code = None;
+                        outcome.detail = reason;
+                    }
+                }
+            }
         }
         let ok = outcome.ok;
         probe_results.push(ProbeCheckDetail {

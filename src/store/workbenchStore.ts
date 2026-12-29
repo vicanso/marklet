@@ -58,6 +58,12 @@ import type {
 
 const MEMORY_RECLAIM_DELAY_MS = 15_000;
 const APPROVAL_DECIDE_MAX_ATTEMPTS = 2;
+const suppressedToastStores = new Set<symbol>();
+
+/** Returns whether any live `WorkbenchStore` instance is currently suppressing toasts while hidden. */
+export function isToastSuppressedByStore(): boolean {
+  return suppressedToastStores.size > 0;
+}
 
 export interface WorkbenchStoreOptions {
   daemon?: DaemonPort;
@@ -129,6 +135,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
   let unsubHost: (() => void) | null = null;
   let memoryReclaimTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
+  const toastSuppressionToken = Symbol("workbenchStore");
 
   const getActiveWorkspaceId = () => activeWorkspaceId();
 
@@ -274,10 +281,20 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
     getWorkflowLiveTraceId: workflowLiveTraceId,
     isWindowVisible,
     onNavigateRun: (traceId) => {
+      if (!untracked(isWindowVisible)) {
+        revealMainWindow();
+      } else {
+        host.focusWindow("main");
+      }
       void openRunDetail(traceId);
     },
-    onNavigateWorkflow: (workflowName) => {
-      void openWorkflowEditor(workflowName);
+    onNavigateWorkflow: (workflowName, workspaceId) => {
+      if (!untracked(isWindowVisible)) {
+        revealMainWindow();
+      } else {
+        host.focusWindow("main");
+      }
+      void openWorkflowEditor(workflowName, workspaceId);
     },
   });
 
@@ -605,6 +622,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
   // ── Deep Projections & Needs-Me Facet ──
   const runObserverRegistry = new RunObserverRegistry({
     daemon,
+    getActiveWorkspaceId,
     getCachedDetail: (traceId) => detailsByTrace()[traceId] ?? null,
     onDetailLoaded: (detail) => {
       detailsByTrace.update((prev) => ({ ...prev, [detail.run.trace_id]: detail }));
@@ -893,6 +911,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
 
   const hideMainWindowToTray = () => {
     markOverviewVisitedIfActive();
+    suppressedToastStores.add(toastSuppressionToken);
     setToastSuppressed(true);
     isWindowVisible.set(false);
     daemon.setUiVisible(false);
@@ -913,20 +932,35 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
     const tasks: Promise<unknown>[] = [];
 
     if (dirty.workspaceAll && wsId) {
-      tasks.push(invalidationBus.invalidateWorkspaceBundle({ reason: "select_workspace", workspaceId: wsId }));
-    } else if (wsId) {
-      if (dirty.workflows) tasks.push(wqe.refreshWorkflows(wsId));
-      if (dirty.tools) tasks.push(catalog.refreshTools(wsId));
-      if (dirty.knowledgeGaps) tasks.push(wqe.refreshKnowledgeGaps(wsId));
-      if (dirty.services) tasks.push(catalog.refreshServices(wsId));
+      tasks.push(
+        invalidationBus.invalidateWorkspaceBundle({ reason: "workspace_changed", workspaceId: wsId }),
+        catalog.refreshModels(wsId),
+        catalog.refreshSecrets(wsId),
+      );
+    } else {
+      if (wsId) {
+        if (dirty.workflows) tasks.push(wqe.refreshWorkflows(wsId));
+        if (dirty.tools) tasks.push(catalog.refreshTools(wsId));
+        if (dirty.knowledgeGaps) tasks.push(wqe.refreshKnowledgeGaps(wsId));
+        if (dirty.services) tasks.push(catalog.refreshServices(wsId));
+        if (dirty.workflows || dirty.tools) {
+          tasks.push(wqe.refreshActiveWorkflowDiagnostics(wsId));
+        }
+        if (untracked(panels.isRightPanelVisible)) {
+          const activePanel = untracked(panels.activePanelName);
+          if (activePanel && !untracked(() => panels.panelSnapshot(activePanel, wsId))) {
+            tasks.push(panels.mount(activePanel, wsId));
+          }
+        }
+      }
+      if (dirty.stats) tasks.push(catalog.refreshStats());
+      if (dirty.schedules) tasks.push(catalog.refreshSchedules(wsId));
+      if (dirty.overviewProblems) tasks.push(catalog.refreshOverviewProblems());
     }
     if (dirty.approvals) tasks.push(refreshApprovals());
     if (dirty.humanInputs) tasks.push(refreshHumanInputs());
     if (dirty.sessions) tasks.push(refreshSessions());
     if (dirty.health) tasks.push(catalog.refreshHealth());
-    if (dirty.stats) tasks.push(catalog.refreshStats());
-    if (dirty.schedules) tasks.push(catalog.refreshSchedules(wsId));
-    if (dirty.overviewProblems) tasks.push(catalog.refreshOverviewProblems());
     if (dirty.overviewSince) tasks.push(catalog.refreshOverviewSince());
 
     if (dirty.watchedTrace) {
@@ -943,7 +977,8 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
 
   const revealMainWindow = () => {
     cancelPendingMemoryReclaim();
-    setToastSuppressed(false);
+    suppressedToastStores.delete(toastSuppressionToken);
+    setToastSuppressed(suppressedToastStores.size > 0);
     const wasHidden = !untracked(isWindowVisible);
     isWindowVisible.set(true);
     daemon.setUiVisible(true);
@@ -1274,6 +1309,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
   });
 
   const disposePrefsSaver = setPreferencesFileSaver(async (payload) => {
+    if (disposed) return;
     await daemon.call("system.preferencesSave", payload);
   });
 
@@ -1469,6 +1505,9 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    if (suppressedToastStores.delete(toastSuppressionToken)) {
+      setToastSuppressed(suppressedToastStores.size > 0);
+    }
     cancelPendingMemoryReclaim();
     unsubDaemon?.();
     unsubDaemon = null;

@@ -1,6 +1,5 @@
 import { batch, computed, linkedSignal, reduceMotion, Text, untracked, View } from "nsh";
 import { L } from "../../../lib/i18n";
-import type { EditableWorkflowDoc } from "../../../lib/workflowDocument";
 import type {
   StepDefinition,
   UnifiedToolInfo,
@@ -41,7 +40,12 @@ import {
   rowsToCases,
   toolSchemaProperties,
 } from "../helpers";
-import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "../../../lib/workflowDocument";
+import {
+  type DiagnosticQuickFix,
+  type EditableWorkflowDoc,
+  type FieldDiagnosticSummary,
+  mergeFieldDiagnosticSummaries,
+} from "../../../lib/workflowDocument";
 import { InlineFieldDiagnosticCallout } from "./InlineFieldDiagnosticCallout";
 
 export interface ToolBasicSectionProps {
@@ -578,6 +582,17 @@ export function CaseMapDispatchSection(props: CaseMapDispatchSectionProps) {
   const isDynamic = () =>
     Boolean(props.step.on || Object.keys(props.step.cases ?? {}).length > 0);
 
+  const updateDynamicDispatch = (patch: {
+    on?: string;
+    cases?: Record<string, string>;
+  }) => {
+    props.onUpdateStep((s) => ({
+      ...s,
+      ...(props.mode === "tool" ? { tool: undefined } : { workflow: undefined }),
+      ...patch,
+    }));
+  };
+
   return (
     <View style={{ gap: 10 }}>
       <Field label={L("Dispatch mode", "调度模式")}>
@@ -666,14 +681,16 @@ export function CaseMapDispatchSection(props: CaseMapDispatchSectionProps) {
             }
           >
             <Input
-              testID={props.mode === "tool" ? "wf-tool-case-on-input" : undefined}
+              testID={
+                props.mode === "tool" ? "wf-tool-case-on-input" : "wf-workflow-case-on-input"
+              }
               value={props.step.on ?? ""}
               placeholder={
                 props.mode === "tool"
                   ? "{{input.channel}}"
                   : "{{steps.classify_intent.output.intent}}"
               }
-              onChange={(val) => props.onUpdateStep((s) => ({ ...s, on: val }))}
+              onChange={(val) => updateDynamicDispatch({ on: val })}
             />
             <InlineFieldDiagnosticCallout
               summary={props.fieldDiagnostics?.on}
@@ -720,7 +737,7 @@ export function CaseMapDispatchSection(props: CaseMapDispatchSectionProps) {
                     },
                   ];
                   caseRows.set(next);
-                  props.onUpdateStep((s) => ({ ...s, cases: rowsToCases(next) }));
+                  updateDynamicDispatch({ cases: rowsToCases(next) });
                 }}
               />
             </View>
@@ -736,7 +753,7 @@ export function CaseMapDispatchSection(props: CaseMapDispatchSectionProps) {
                           r.rowId === row().rowId ? { ...r, key: val } : r,
                         );
                         caseRows.set(next);
-                        props.onUpdateStep((s) => ({ ...s, cases: rowsToCases(next) }));
+                        updateDynamicDispatch({ cases: rowsToCases(next) });
                       }}
                     />
                   </View>
@@ -753,7 +770,7 @@ export function CaseMapDispatchSection(props: CaseMapDispatchSectionProps) {
                               r.rowId === row().rowId ? { ...r, target: val } : r,
                             );
                             caseRows.set(next);
-                            props.onUpdateStep((s) => ({ ...s, cases: rowsToCases(next) }));
+                            updateDynamicDispatch({ cases: rowsToCases(next) });
                           }}
                         />
                       }
@@ -769,7 +786,7 @@ export function CaseMapDispatchSection(props: CaseMapDispatchSectionProps) {
                             r.rowId === row().rowId ? { ...r, target: val } : r,
                           );
                           caseRows.set(next);
-                          props.onUpdateStep((s) => ({ ...s, cases: rowsToCases(next) }));
+                          updateDynamicDispatch({ cases: rowsToCases(next) });
                         }}
                       />
                     </If>
@@ -781,7 +798,7 @@ export function CaseMapDispatchSection(props: CaseMapDispatchSectionProps) {
                     onPress={() => {
                       const next = caseRows().filter((r) => r.rowId !== row().rowId);
                       caseRows.set(next);
-                      props.onUpdateStep((s) => ({ ...s, cases: rowsToCases(next) }));
+                      updateDynamicDispatch({ cases: rowsToCases(next) });
                     }}
                   />
                 </View>
@@ -790,8 +807,12 @@ export function CaseMapDispatchSection(props: CaseMapDispatchSectionProps) {
           </View>
           <InlineFieldDiagnosticCallout
             summary={
-              props.fieldDiagnostics?.cases ??
-              (props.mode === "tool" ? props.fieldDiagnostics?.tool : props.fieldDiagnostics?.workflow)
+              mergeFieldDiagnosticSummaries(
+                props.fieldDiagnostics?.cases,
+                props.mode === "tool"
+                  ? props.fieldDiagnostics?.tool
+                  : props.fieldDiagnostics?.workflow,
+              ) ?? undefined
             }
             onApplyQuickFix={props.onApplyQuickFix}
             testIDPrefix="wf-diag-step-casemap-cases"

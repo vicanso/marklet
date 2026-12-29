@@ -87,12 +87,30 @@ impl SupervisorConfig {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct EvolutionForwarderConfig {
     pub workspace_id: String,
     pub candidate_id: Option<String>,
     pub is_query: bool,
     pub notify_chat: Option<ChatNotifyTarget>,
     pub suppress_run_started: bool,
+}
+
+pub(crate) struct ActiveCancelGuard {
+    sup: Arc<RunSupervisor>,
+    trace_id: String,
+}
+
+impl ActiveCancelGuard {
+    pub(crate) fn new(sup: Arc<RunSupervisor>, trace_id: String) -> Self {
+        Self { sup, trace_id }
+    }
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        self.sup.unregister_active_cancel(&self.trace_id);
+    }
 }
 
 pub(crate) struct SpawnRequest {
@@ -120,14 +138,14 @@ pub struct RunSupervisor {
     approval_broker: Arc<ApprovalBroker>,
     active_cancels: StdMutex<HashMap<String, CancellationToken>>,
     shutdown_done: AtomicBool,
-    lease_renew_stop: StdMutex<Option<oneshot::Sender<()>>>,
+    lease_renew_task: StdMutex<Option<(oneshot::Sender<()>, JoinHandle<()>)>>,
 }
 
 impl Drop for RunSupervisor {
     fn drop(&mut self) {
         self.shutdown_done.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.lease_renew_stop.lock()
-            && let Some(stop_tx) = guard.take()
+        if let Ok(mut guard) = self.lease_renew_task.lock()
+            && let Some((stop_tx, _handle)) = guard.take()
         {
             let _ = stop_tx.send(());
         }
@@ -168,7 +186,7 @@ impl RunSupervisor {
             approval_broker,
             active_cancels: StdMutex::new(HashMap::new()),
             shutdown_done: AtomicBool::new(false),
-            lease_renew_stop: StdMutex::new(None),
+            lease_renew_task: StdMutex::new(None),
         });
 
         sup.start_lease_renewer_if_needed();
@@ -186,21 +204,15 @@ impl RunSupervisor {
             return;
         };
         let (stop_tx, mut stop_rx) = oneshot::channel();
-        if let Ok(mut guard) = self.lease_renew_stop.lock() {
-            if let Some(prev) = guard.take() {
-                let _ = prev.send(());
-            }
-            *guard = Some(stop_tx);
-        }
-
         let sup_weak = Arc::downgrade(self);
         let interval_ms = effective_lease_renew_interval_ms(lease_ttl_ms);
-        handle.spawn(async move {
+        let join_handle = handle.spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
             loop {
                 tokio::select! {
+                    biased;
                     _ = &mut stop_rx => break,
                     _ = ticker.tick() => {
                         let Some(sup) = sup_weak.upgrade() else {
@@ -219,6 +231,14 @@ impl RunSupervisor {
                 }
             }
         });
+        if let Ok(mut guard) = self.lease_renew_task.lock() {
+            if let Some((prev_tx, _prev_h)) = guard.take() {
+                let _ = prev_tx.send(());
+            }
+            *guard = Some((stop_tx, join_handle));
+        } else {
+            let _ = stop_tx.send(());
+        }
     }
 
     pub fn store(&self) -> &Arc<TursoStore> {
@@ -287,10 +307,14 @@ impl RunSupervisor {
     /// Does NOT cancel waiting runs or approvals.
     pub async fn shutdown(&self) {
         self.shutdown_done.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.lease_renew_stop.lock()
-            && let Some(stop_tx) = guard.take()
-        {
+        let renew_task = self
+            .lease_renew_task
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some((stop_tx, handle)) = renew_task {
             let _ = stop_tx.send(());
+            let _ = handle.await;
         }
         if let Some(exec_id) = self.host.lease_policy().executor_id() {
             let now = Utc::now().to_rfc3339();
@@ -321,6 +345,15 @@ impl RunSupervisor {
                             | RunStatus::WaitingInput
                     )
                 {
+                    if run.status == RunStatus::Cancelled {
+                        maybe_discard_unpromoted_candidate(
+                            &self.store,
+                            &self.cfg.marklet_home,
+                            &run.workspace_id,
+                            &run.input_json,
+                        )
+                        .await;
+                    }
                     return Ok(Some(run));
                 }
             }
@@ -489,18 +522,101 @@ pub(crate) async fn maybe_discard_unpromoted_candidate(
     }
 }
 
+async fn run_evolution_terminal_hooks(
+    sup: &Arc<RunSupervisor>,
+    cfg: &EvolutionForwarderConfig,
+    run: &RunRecord,
+) {
+    if cfg.is_query {
+        if let Some(ref target) = cfg.notify_chat
+            && let Ok(snap) = sup.host().load_workspace_snapshot(&cfg.workspace_id).await
+        {
+            let msg = format_workspace_query_finished_chat_message(
+                run,
+                Some(target.label_workflow.as_str()).filter(|s| !s.trim().is_empty()),
+            );
+            let _ = send_evolve_chat_notification(
+                &snap.registry,
+                &snap.resolver,
+                &snap.redactor,
+                &target.notify_tool,
+                target.notify_args.as_ref(),
+                &msg,
+            )
+            .await;
+        }
+        return;
+    }
+
+    let Some(ref cand_id) = cfg.candidate_id else {
+        return;
+    };
+
+    let mut detail = get_candidate(
+        sup.store(),
+        sup.marklet_home(),
+        &cfg.workspace_id,
+        cand_id,
+    )
+    .await
+    .ok();
+    let promoted = detail
+        .as_ref()
+        .is_some_and(|c| c.status == CandidateStatus::Promoted);
+
+    if promoted {
+        sup.host().on_candidate_promoted(&cfg.workspace_id).await;
+    } else if matches!(
+        run.status,
+        RunStatus::Cancelled | RunStatus::Rejected | RunStatus::Failed
+    ) && let Some(ref det) = detail
+        && !matches!(
+            det.status,
+            CandidateStatus::Promoted | CandidateStatus::Discarded
+        )
+    {
+        let _ = discard_candidate(sup.store(), sup.marklet_home(), &cfg.workspace_id, cand_id).await;
+        detail = get_candidate(sup.store(), sup.marklet_home(), &cfg.workspace_id, cand_id)
+            .await
+            .ok();
+    }
+
+    if let Some(ref target) = cfg.notify_chat
+        && let Ok(snap) = sup.host().load_workspace_snapshot(&cfg.workspace_id).await
+    {
+        let msg = format_evolve_finished_chat_message(
+            run,
+            detail.as_ref(),
+            Some(&target.label_workflow),
+        );
+        let _ = send_evolve_chat_notification(
+            &snap.registry,
+            &snap.resolver,
+            &snap.redactor,
+            &target.notify_tool,
+            target.notify_args.as_ref(),
+            &msg,
+        )
+        .await;
+    }
+}
+
 pub(crate) fn spawn_evolution_event_forwarder(
     sup: &Arc<RunSupervisor>,
     expected_trace_id: String,
     cfg: EvolutionForwarderConfig,
-) -> (broadcast::Sender<RunEvent>, JoinHandle<()>) {
-    let (inner_tx, mut inner_rx) = broadcast::channel::<RunEvent>(128);
+) -> (broadcast::Sender<RunEvent>, JoinHandle<()>, Arc<AtomicBool>) {
+    let (inner_tx, mut inner_rx) = broadcast::channel::<RunEvent>(4096);
     let sup_fwd = sup.clone();
+    let terminal_handled = Arc::new(AtomicBool::new(false));
+    let terminal_handled_c = terminal_handled.clone();
     let handle = tokio::spawn(async move {
         loop {
             match inner_rx.recv().await {
                 Ok(evt) => match &evt {
-                    RunEvent::RunStarted { run } if cfg.suppress_run_started && run.trace_id == expected_trace_id => {
+                    RunEvent::RunStarted { run }
+                        if cfg.suppress_run_started && run.trace_id == expected_trace_id =>
+                    {
                         continue;
                     }
                     RunEvent::ApprovalRequested { approval, rearmed }
@@ -511,34 +627,37 @@ pub(crate) fn spawn_evolution_event_forwarder(
                             && let Some(ref target) = cfg.notify_chat
                             && let Some(ref cand_id) = cfg.candidate_id
                         {
-                            let detail = get_candidate(
-                                sup_fwd.store(),
-                                sup_fwd.marklet_home(),
-                                &cfg.workspace_id,
-                                cand_id,
-                            )
-                            .await
-                            .ok();
-                            let msg = format_evolve_approval_chat_message(
-                                approval,
-                                detail.as_ref(),
-                                Some(&target.label_workflow),
-                            );
-                            if let Ok(snap) = sup_fwd
-                                .host()
-                                .load_workspace_snapshot(&cfg.workspace_id)
-                                .await
-                            {
-                                let _ = send_evolve_chat_notification(
-                                    &snap.registry,
-                                    &snap.resolver,
-                                    &snap.redactor,
-                                    &target.notify_tool,
-                                    target.notify_args.as_ref(),
-                                    &msg,
+                            let sup_n = sup_fwd.clone();
+                            let ws_id = cfg.workspace_id.clone();
+                            let cand_id_c = cand_id.clone();
+                            let target_c = target.clone();
+                            let approval_c = approval.clone();
+                            tokio::spawn(async move {
+                                let detail = get_candidate(
+                                    sup_n.store(),
+                                    sup_n.marklet_home(),
+                                    &ws_id,
+                                    &cand_id_c,
                                 )
-                                .await;
-                            }
+                                .await
+                                .ok();
+                                let msg = format_evolve_approval_chat_message(
+                                    &approval_c,
+                                    detail.as_ref(),
+                                    Some(&target_c.label_workflow),
+                                );
+                                if let Ok(snap) = sup_n.host().load_workspace_snapshot(&ws_id).await {
+                                    let _ = send_evolve_chat_notification(
+                                        &snap.registry,
+                                        &snap.resolver,
+                                        &snap.redactor,
+                                        &target_c.notify_tool,
+                                        target_c.notify_args.as_ref(),
+                                        &msg,
+                                    )
+                                    .await;
+                                }
+                            });
                         }
                         let _ = sup_fwd.events_sender().send(evt);
                     }
@@ -549,125 +668,55 @@ pub(crate) fn spawn_evolution_event_forwarder(
                         prompt,
                         rearmed,
                         ..
-                    } if trace_id == &expected_trace_id => {
+                    } if trace_id == &expected_trace_id =>
+                    {
                         if !rearmed
                             && let Some(ref target) = cfg.notify_chat
                             && let Some(ref cand_id) = cfg.candidate_id
                         {
-                            let detail = get_candidate(
-                                sup_fwd.store(),
-                                sup_fwd.marklet_home(),
-                                &cfg.workspace_id,
-                                cand_id,
-                            )
-                            .await
-                            .ok();
-                            let msg = format_evolve_human_input_chat_message(
-                                request_id,
-                                trace_id,
-                                step_id,
-                                prompt.as_deref(),
-                                detail.as_ref(),
-                                Some(&target.label_workflow),
-                            );
-                            if let Ok(snap) = sup_fwd
-                                .host()
-                                .load_workspace_snapshot(&cfg.workspace_id)
-                                .await
-                            {
-                                let _ = send_evolve_chat_notification(
-                                    &snap.registry,
-                                    &snap.resolver,
-                                    &snap.redactor,
-                                    &target.notify_tool,
-                                    target.notify_args.as_ref(),
-                                    &msg,
+                            let sup_n = sup_fwd.clone();
+                            let ws_id = cfg.workspace_id.clone();
+                            let cand_id_c = cand_id.clone();
+                            let target_c = target.clone();
+                            let req_id = request_id.clone();
+                            let tid = trace_id.clone();
+                            let sid = step_id.clone();
+                            let prompt_c = prompt.clone();
+                            tokio::spawn(async move {
+                                let detail = get_candidate(
+                                    sup_n.store(),
+                                    sup_n.marklet_home(),
+                                    &ws_id,
+                                    &cand_id_c,
                                 )
-                                .await;
-                            }
+                                .await
+                                .ok();
+                                let msg = format_evolve_human_input_chat_message(
+                                    &req_id,
+                                    &tid,
+                                    &sid,
+                                    prompt_c.as_deref(),
+                                    detail.as_ref(),
+                                    Some(&target_c.label_workflow),
+                                );
+                                if let Ok(snap) = sup_n.host().load_workspace_snapshot(&ws_id).await {
+                                    let _ = send_evolve_chat_notification(
+                                        &snap.registry,
+                                        &snap.resolver,
+                                        &snap.redactor,
+                                        &target_c.notify_tool,
+                                        target_c.notify_args.as_ref(),
+                                        &msg,
+                                    )
+                                    .await;
+                                }
+                            });
                         }
                         let _ = sup_fwd.events_sender().send(evt);
                     }
                     RunEvent::RunFinished { run, .. } if run.trace_id == expected_trace_id => {
-                        if cfg.is_query {
-                            if let Some(ref target) = cfg.notify_chat
-                                && let Ok(snap) = sup_fwd
-                                    .host()
-                                    .load_workspace_snapshot(&cfg.workspace_id)
-                                    .await
-                            {
-                                let msg = format_workspace_query_finished_chat_message(
-                                    run,
-                                    Some(target.label_workflow.as_str())
-                                        .filter(|s| !s.trim().is_empty()),
-                                );
-                                let _ = send_evolve_chat_notification(
-                                    &snap.registry,
-                                    &snap.resolver,
-                                    &snap.redactor,
-                                    &target.notify_tool,
-                                    target.notify_args.as_ref(),
-                                    &msg,
-                                )
-                                .await;
-                            }
-                        } else if let Some(ref cand_id) = cfg.candidate_id {
-                            if matches!(run.status, RunStatus::Cancelled | RunStatus::Rejected)
-                                && let Ok(det) = get_candidate(
-                                    sup_fwd.store(),
-                                    sup_fwd.marklet_home(),
-                                    &cfg.workspace_id,
-                                    cand_id,
-                                )
-                                .await
-                                && !matches!(
-                                    det.status,
-                                    CandidateStatus::Promoted | CandidateStatus::Discarded
-                                )
-                            {
-                                let _ = discard_candidate(
-                                    sup_fwd.store(),
-                                    sup_fwd.marklet_home(),
-                                    &cfg.workspace_id,
-                                    cand_id,
-                                )
-                                .await;
-                            }
-                            let detail = get_candidate(
-                                sup_fwd.store(),
-                                sup_fwd.marklet_home(),
-                                &cfg.workspace_id,
-                                cand_id,
-                            )
-                            .await
-                            .ok();
-                            let promoted = detail
-                                .as_ref()
-                                .is_some_and(|c| c.status == CandidateStatus::Promoted);
-                            if run.status == RunStatus::Completed && promoted {
-                                sup_fwd.host().on_candidate_promoted(&cfg.workspace_id).await;
-                            }
-                            if let Some(ref target) = cfg.notify_chat
-                                && let Ok(snap) = sup_fwd
-                                    .host()
-                                    .load_workspace_snapshot(&cfg.workspace_id)
-                                    .await
-                            {
-                                let msg = format_evolve_finished_chat_message(
-                                    run,
-                                    detail.as_ref(),
-                                    Some(&target.label_workflow),
-                                );
-                                let _ = send_evolve_chat_notification(
-                                    &snap.registry,
-                                    &snap.resolver,
-                                    &snap.redactor,
-                                    &target.notify_tool,
-                                    target.notify_args.as_ref(),
-                                    &msg,
-                                )
-                                .await;
-                            }
+                        if !terminal_handled_c.swap(true, Ordering::SeqCst) {
+                            run_evolution_terminal_hooks(&sup_fwd, &cfg, run).await;
                         }
                         let _ = sup_fwd.events_sender().send(evt);
                     }
@@ -680,7 +729,116 @@ pub(crate) fn spawn_evolution_event_forwarder(
             }
         }
     });
-    (inner_tx, handle)
+    (inner_tx, handle, terminal_handled)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn finalize_supervised_run_task(
+    sup: &Arc<RunSupervisor>,
+    trace_id: &str,
+    fallback_workspace_id: &str,
+    fallback_input_json: &Value,
+    fwd_bundle: Option<(EvolutionForwarderConfig, JoinHandle<()>, Arc<AtomicBool>)>,
+    exec_res: Result<RunRecord, String>,
+) -> Result<RunRecord, SupervisorError> {
+    let fwd_info = match fwd_bundle {
+        Some((cfg, handle, handled)) => {
+            let _ = handle.await;
+            Some((cfg, handled))
+        }
+        None => None,
+    };
+
+    match exec_res {
+        Ok(finished) => {
+            if let Some((ref cfg, ref handled)) = fwd_info
+                && !handled.swap(true, Ordering::SeqCst)
+            {
+                run_evolution_terminal_hooks(sup, cfg, &finished).await;
+                let _ = sup.events_sender().send(RunEvent::RunFinished {
+                    run: finished.clone(),
+                    autorun_streak: None,
+                });
+            }
+            sup.host().on_run_finished(&finished).await;
+            Ok(finished)
+        }
+        Err(err) => {
+            let now_rfc = Utc::now().to_rfc3339();
+            let failed_opt = sup
+                .store()
+                .fail_run_tree_interrupted(trace_id, &err, "system:error", &now_rfc)
+                .await
+                .ok()
+                .flatten();
+
+            if let Some(failed_rec) = failed_opt {
+                if let Some((ref cfg, ref handled)) = fwd_info {
+                    if !handled.swap(true, Ordering::SeqCst) {
+                        run_evolution_terminal_hooks(sup, cfg, &failed_rec).await;
+                    }
+                } else {
+                    maybe_discard_unpromoted_candidate(
+                        sup.store(),
+                        sup.marklet_home(),
+                        &failed_rec.workspace_id,
+                        &failed_rec.input_json,
+                    )
+                    .await;
+                }
+                let autorun_outcome = sup
+                    .store()
+                    .apply_run_terminal_autorun_transition(&failed_rec)
+                    .await
+                    .unwrap_or_default();
+                sup.host().on_run_finished(&failed_rec).await;
+                let _ = sup.events_sender().send(RunEvent::RunFinished {
+                    run: failed_rec.clone(),
+                    autorun_streak: autorun_outcome.streak_transition,
+                });
+                if let Some(state) = autorun_outcome.state_changed {
+                    let _ = sup.events_sender().send(RunEvent::AutorunStateChanged {
+                        workspace_id: failed_rec.workspace_id,
+                        workflow_name: failed_rec.workflow_name,
+                        state,
+                    });
+                }
+            } else if let Some((ref cfg, ref handled)) = fwd_info {
+                if !handled.swap(true, Ordering::SeqCst)
+                    && !cfg.is_query
+                    && let Some(ref cand_id) = cfg.candidate_id
+                    && let Ok(det) = get_candidate(
+                        sup.store(),
+                        sup.marklet_home(),
+                        &cfg.workspace_id,
+                        cand_id,
+                    )
+                    .await
+                {
+                    if det.status == CandidateStatus::Promoted {
+                        sup.host().on_candidate_promoted(&cfg.workspace_id).await;
+                    } else if det.status != CandidateStatus::Discarded {
+                        let _ = discard_candidate(
+                            sup.store(),
+                            sup.marklet_home(),
+                            &cfg.workspace_id,
+                            cand_id,
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                maybe_discard_unpromoted_candidate(
+                    sup.store(),
+                    sup.marklet_home(),
+                    fallback_workspace_id,
+                    fallback_input_json,
+                )
+                .await;
+            }
+            Err(SupervisorError::Internal(err))
+        }
+    }
 }
 
 pub(crate) async fn execute_prepared_spawn(
@@ -739,6 +897,8 @@ pub(crate) async fn execute_prepared_spawn(
         }
     }
 
+    let reference_now_utc = req.preflight_at;
+    let effective_now = reference_now_utc.unwrap_or_else(Utc::now);
     if req.preflight_check
         && let Some((budget, _)) = resolve_effective_token_budget(
             &req.params.workflow,
@@ -752,7 +912,7 @@ pub(crate) async fn execute_prepared_spawn(
             budget,
             None,
             0,
-            req.preflight_at.unwrap_or_else(Utc::now),
+            effective_now,
         )
         .await
         .map_err(SupervisorError::BadRequest)?;
@@ -797,7 +957,11 @@ pub(crate) async fn execute_prepared_spawn(
     let queued = queued_ticket
         .as_ref()
         .is_some_and(|qt| qt.ticket.is_queued());
-    let started_at = Utc::now().to_rfc3339();
+    let started_at = req
+        .recovery
+        .as_ref()
+        .map(|r| r.started_at.clone())
+        .unwrap_or_else(|| effective_now.to_rfc3339());
     let initial_status = if queued {
         RunStatus::Queued
     } else {
@@ -875,11 +1039,11 @@ pub(crate) async fn execute_prepared_spawn(
         started_at: Some(started_at.clone()),
     });
 
-    let fwd_handle = if let Some(fwd_cfg) = req.evolution_forwarder {
-        let (inner_tx, handle) =
-            spawn_evolution_event_forwarder(sup, req.params.trace_id.clone(), fwd_cfg);
+    let fwd_bundle = if let Some(fwd_cfg) = req.evolution_forwarder {
+        let (inner_tx, handle, terminal_handled) =
+            spawn_evolution_event_forwarder(sup, req.params.trace_id.clone(), fwd_cfg.clone());
         req.params.events_tx = inner_tx;
-        Some(handle)
+        Some((fwd_cfg, handle, terminal_handled))
     } else {
         None
     };
@@ -901,24 +1065,30 @@ pub(crate) async fn execute_prepared_spawn(
         supervisor: Some(Arc::downgrade(sup)),
         llm_factory: Some(sup.llm_factory().clone()),
         parent_inheritance: None,
+        reference_now_utc,
+        persisted_started_at: Some(started_at),
     };
 
     let (done_tx, done_rx) = oneshot::channel();
     let sup_c = sup.clone();
     let trace_c = req.params.trace_id.clone();
+    let fallback_ws_id = req.snapshot.workspace.id.clone();
+    let fallback_input = initial_preview.input_json.clone();
     let params = req.params;
     tokio::spawn(async move {
+        let _cancel_guard = ActiveCancelGuard::new(sup_c.clone(), trace_c.clone());
         let res =
             execute_workflow_run_with_options(params, Some(origin), final_queued_ticket, exec_opts)
                 .await;
-        if let Some(h) = fwd_handle {
-            let _ = h.await;
-        }
-        if let Ok(ref finished) = res {
-            sup_c.host().on_run_finished(finished).await;
-        }
-        sup_c.unregister_active_cancel(&trace_c);
-        let mapped = res.map_err(SupervisorError::Internal);
+        let mapped = finalize_supervised_run_task(
+            &sup_c,
+            &trace_c,
+            &fallback_ws_id,
+            &fallback_input,
+            fwd_bundle,
+            res,
+        )
+        .await;
         let _ = done_tx.send(mapped);
     });
 

@@ -364,29 +364,28 @@ export function indexWorkflowDiagnostics(
   };
 }
 
-/** Merge all field diagnostics for a step (errors first, unique messages & fixes) into one summary. */
-export function mergeAllFieldDiagnostics(
-  fieldMap: Readonly<Record<string, FieldDiagnosticSummary>> | undefined,
-): FieldDiagnosticSummary | undefined {
-  if (!fieldMap) return undefined;
-  const entries = Object.values(fieldMap);
-  if (entries.length === 0) return undefined;
+/** Combine multiple field diagnostic summaries, keeping `"error"` over `"warning"` and deduplicating messages/fixes. */
+export function mergeFieldDiagnosticSummaries(
+  ...items: Array<FieldDiagnosticSummary | null | undefined>
+): FieldDiagnosticSummary | null {
+  const valid = items.filter(
+    (item): item is FieldDiagnosticSummary => Boolean(item && item.messages.length > 0),
+  );
+  if (valid.length === 0) return null;
 
   const ordered = [
-    ...entries.filter((e) => e.severity === "error"),
-    ...entries.filter((e) => e.severity !== "error"),
+    ...valid.filter((e) => e.severity === "error"),
+    ...valid.filter((e) => e.severity === "warning"),
+    ...valid.filter((e) => e.severity !== "error" && e.severity !== "warning"),
   ];
 
   const messages: string[] = [];
   const quickFixes: DiagnosticQuickFix[] = [];
   const seenMessages = new Set<string>();
   const seenFixes = new Set<string>();
-  let severity: "error" | "warning" = "warning";
+  const severity: DiagnosticSeverity = ordered[0].severity;
 
   for (const entry of ordered) {
-    if (entry.severity === "error") {
-      severity = "error";
-    }
     for (const msg of entry.messages) {
       if (!seenMessages.has(msg)) {
         seenMessages.add(msg);
@@ -402,7 +401,15 @@ export function mergeAllFieldDiagnostics(
     }
   }
 
-  return messages.length > 0 ? { severity, messages, quickFixes } : undefined;
+  return messages.length > 0 ? { severity, messages, quickFixes } : null;
+}
+
+/** Merge all field diagnostics for a step (errors first, unique messages & fixes) into one summary. */
+export function mergeAllFieldDiagnostics(
+  fieldMap: Readonly<Record<string, FieldDiagnosticSummary>> | undefined,
+): FieldDiagnosticSummary | undefined {
+  if (!fieldMap) return undefined;
+  return mergeFieldDiagnosticSummaries(...Object.values(fieldMap)) ?? undefined;
 }
 
 export function hasFieldErrors(

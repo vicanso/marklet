@@ -15,6 +15,7 @@ import {
   hasFieldErrors,
   indexWorkflowDiagnostics,
   mergeAllFieldDiagnostics,
+  mergeFieldDiagnosticSummaries,
 } from "./workflow-document/diagnostics";
 import {
   createWorkflowDraftSync,
@@ -81,6 +82,7 @@ import {
   createUniqueStepId,
   deriveWorkflowSlug,
   type EditableWorkflowDoc,
+  type ErroredFrontmatterField,
   extractOutputSchemaFields,
   generateStepId,
   type InputFieldSchemaRow,
@@ -117,6 +119,7 @@ export type {
   DiagnosticQuickFix,
   DraftSyncOutcome,
   EditableWorkflowDoc,
+  ErroredFrontmatterField,
   FieldDiagnosticSummary,
   FlowBranchArmOutcome,
   FlowEdge,
@@ -176,6 +179,7 @@ export {
   isMultiRuleSchedule,
   mergeAllFieldDiagnostics,
   mergeBranchCasesByTarget,
+  mergeFieldDiagnosticSummaries,
   normalizeScheduleNetworkList,
   pickPreferredStarterTool,
   resolveBranchCaseTail,
@@ -304,6 +308,34 @@ function resolveStepId(
   return null;
 }
 
+const PROTECTED_FRONTMATTER_FIELDS: readonly ErroredFrontmatterField[] = [
+  "timeout",
+  "schedule",
+  "token_budget",
+  "conversation",
+];
+
+function clearChangedPreservedBlocks(
+  prev: WorkflowDocument,
+  next: WorkflowDocument,
+): WorkflowDocument {
+  const blocks = next.preserved_frontmatter_blocks;
+  if (!blocks) return next;
+  let remaining: Partial<Record<ErroredFrontmatterField, string>> | null = null;
+  for (const field of PROTECTED_FRONTMATTER_FIELDS) {
+    if (prev[field] !== next[field] && blocks[field] !== undefined) {
+      if (!remaining) remaining = { ...blocks };
+      delete remaining[field];
+    }
+  }
+  if (!remaining) return next;
+  return {
+    ...next,
+    preserved_frontmatter_blocks:
+      Object.keys(remaining).length > 0 ? remaining : undefined,
+  };
+}
+
 function applySingleCommand(
   doc: WorkflowDocument,
   cmd: WorkflowCommand,
@@ -319,7 +351,7 @@ function applySingleCommand(
   | { ok: false; error: string } {
   switch (cmd.kind) {
     case "patch": {
-      const next = cmd.update(doc);
+      const next = clearChangedPreservedBlocks(doc, cmd.update(doc));
       return {
         ok: true,
         doc: next,
@@ -351,15 +383,16 @@ function applySingleCommand(
           nextSchedule = scheduleApiToModel(cmd.schedule, true);
         }
       }
+      const nextDoc = clearChangedPreservedBlocks(doc, {
+        ...doc,
+        name: nextName,
+        title: nextTitle,
+        model: nextModel,
+        schedule: nextSchedule,
+      });
       return {
         ok: true,
-        doc: {
-          ...doc,
-          name: nextName,
-          title: nextTitle,
-          model: nextModel,
-          schedule: nextSchedule,
-        },
+        doc: nextDoc,
       };
     }
 
@@ -368,7 +401,7 @@ function applySingleCommand(
         ok: true,
         doc: {
           ...doc,
-          input_schema: rowsToInputSchema(cmd.rows),
+          input_schema: rowsToInputSchema(cmd.rows, doc.input_schema),
         },
       };
     }
@@ -398,7 +431,7 @@ function applySingleCommand(
         ok: true,
         doc: {
           ...doc,
-          input_schema: rowsToInputSchema([...existing, ...added]),
+          input_schema: rowsToInputSchema([...existing, ...added], doc.input_schema),
         },
       };
     }

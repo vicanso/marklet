@@ -144,6 +144,8 @@ pub enum HubServerFrame {
         auth_header: String,
         payload: String,
         enqueued_at: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<String>,
         /// Populated ONLY when Hub verified a Hub-local static `RelayCallerToken`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verified_actor: Option<Actor>,

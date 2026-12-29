@@ -130,7 +130,7 @@ pub(super) async fn cmd_serve(
         let conn_cfg = marklet_daemon::RelayConnectorConfig {
             relay_url: h_url.clone(),
             relay_token: resolved_tok,
-            agent_id: Some(eff_agent_id.clone()),
+            agent_id,
             peer_id: hub_cfg
                 .peer_id
                 .clone()

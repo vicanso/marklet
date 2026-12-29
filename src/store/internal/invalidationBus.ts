@@ -182,9 +182,12 @@ export class InvalidationBus {
     if (this.mcpRefreshTimer) clearTimeout(this.mcpRefreshTimer);
     this.mcpRefreshTimer = setTimeout(() => {
       this.mcpRefreshTimer = null;
+      if (!this.h.isConnected()) return;
       if (!untracked(this.h.isWindowVisible)) {
-        this.backgroundDirty.tools = true;
-        this.backgroundDirty.workflows = true;
+        if (untracked(this.h.getActiveWorkspaceId) === workspaceId) {
+          this.backgroundDirty.tools = true;
+          this.backgroundDirty.workflows = true;
+        }
         this.backgroundDirty.health = true;
         return;
       }
@@ -203,12 +206,15 @@ export class InvalidationBus {
       this.workspaceChangedTimers.delete(workspaceId);
       if (!this.h.isConnected()) return;
       if (!untracked(this.h.isWindowVisible)) {
-        this.backgroundDirty.workflows = true;
-        this.backgroundDirty.tools = true;
-        this.backgroundDirty.schedules = true;
-        this.backgroundDirty.stats = true;
-        this.backgroundDirty.overviewProblems = true;
-        this.backgroundDirty.knowledgeGaps = true;
+        if (this.h.hasDetachedPanelsInWorkspace(workspaceId)) {
+          void this.h.refreshPanels(workspaceId, { reloadAffectedSnapshots: true });
+        }
+        if (workspaceId === untracked(this.h.getActiveWorkspaceId)) {
+          this.backgroundDirty.workspaceAll = true;
+        } else {
+          this.backgroundDirty.stats = true;
+          this.backgroundDirty.overviewProblems = true;
+        }
         return;
       }
       void this.invalidateWorkspaceBundle({ reason: "workspace_changed", workspaceId });
@@ -255,18 +261,24 @@ export class InvalidationBus {
     }
 
     if (reason === "candidate_promoted") {
-      await Promise.allSettled([
-        this.h.refreshWorkflows(workspaceId),
-        this.h.refreshTools(workspaceId),
-        this.h.refreshConnections(workspaceId),
-        this.h.refreshWorkspaceTests(workspaceId),
-        this.h.refreshWorkspaceEvals(workspaceId),
-        this.h.refreshSchedules(workspaceId),
-        this.h.refreshOverviewProblems(),
-        this.h.refreshRevisions(workspaceId),
-      ]);
       if (isActive) {
+        await Promise.allSettled([
+          this.h.refreshWorkflows(workspaceId),
+          this.h.refreshTools(workspaceId),
+          this.h.refreshConnections(workspaceId),
+          this.h.refreshWorkspaceTests(workspaceId),
+          this.h.refreshWorkspaceEvals(workspaceId),
+          this.h.refreshSchedules(workspaceId),
+          this.h.refreshOverviewProblems(),
+          this.h.refreshStats(),
+          this.h.refreshRevisions(workspaceId),
+        ]);
         await this.h.syncAfterPromotionOpenEditor(workspaceId);
+      } else {
+        await Promise.allSettled([
+          this.h.refreshOverviewProblems(),
+          this.h.refreshStats(),
+        ]);
       }
       return;
     }

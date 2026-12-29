@@ -291,7 +291,7 @@ pub fn compact_text_preserving_anchors(raw: &str, max_chars: usize, label: &str)
                 } else {
                     format!("{acc}\n{part}")
                 };
-                if candidate.chars().count() + 1 <= anchors_budget {
+                if candidate.chars().count() < anchors_budget {
                     acc = candidate;
                 } else if acc.is_empty() {
                     acc = clip_chars(&candidate, anchors_budget.saturating_sub(1));

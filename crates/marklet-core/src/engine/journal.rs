@@ -250,6 +250,8 @@ pub struct JournalSubworkflowPayload {
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    #[serde(default)]
+    pub sources: Vec<SourceRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

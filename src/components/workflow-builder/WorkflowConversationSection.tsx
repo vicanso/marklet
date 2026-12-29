@@ -1,7 +1,7 @@
 import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowDocument";
-import { colors, Field, Input, NumberField, Switch } from "../../ui";
+import { Button, colors, Field, Input, NumberField, Switch } from "../../ui";
 
 export interface WorkflowConversationSectionProps {
   doc: EditableWorkflowDoc;
@@ -54,19 +54,43 @@ export function WorkflowConversationSection(props: WorkflowConversationSectionPr
             )}
           </Text>
         </View>
-        <Switch
-          testID="wf-setting-conversation-enabled"
-          label={L("Enable multi-turn conversation", "启用多轮对话历史")}
-          checked={isEnabled()}
-          onChange={(next) => {
-            props.onUpdateDoc((prev) => ({
-              ...prev,
-              conversation: next
-                ? prev.conversation ?? { max_turns: 10, ttl: "24h", max_chars: 8000 }
-                : null,
-            }));
-          }}
-        />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <If when={!isEnabled() && Boolean(props.doc.preserved_frontmatter_blocks?.conversation)}>
+            <Button
+              size="sm"
+              variant="ghost"
+              testID="wf-conversation-clear-btn"
+              label={L("Clear", "移除")}
+              onPress={() =>
+                props.onUpdateDoc((prev) => {
+                  const nextBlocks = prev.preserved_frontmatter_blocks
+                    ? { ...prev.preserved_frontmatter_blocks }
+                    : undefined;
+                  if (nextBlocks) delete nextBlocks.conversation;
+                  return {
+                    ...prev,
+                    conversation: null,
+                    preserved_frontmatter_blocks:
+                      nextBlocks && Object.keys(nextBlocks).length > 0 ? nextBlocks : undefined,
+                  };
+                })
+              }
+            />
+          </If>
+          <Switch
+            testID="wf-setting-conversation-enabled"
+            label={L("Enable multi-turn conversation", "启用多轮对话历史")}
+            checked={isEnabled()}
+            onChange={(next) => {
+              props.onUpdateDoc((prev) => ({
+                ...prev,
+                conversation: next
+                  ? prev.conversation ?? { max_turns: 10, ttl: "24h", max_chars: 8000 }
+                  : null,
+              }));
+            }}
+          />
+        </View>
       </View>
 
       <If when={isEnabled()}>

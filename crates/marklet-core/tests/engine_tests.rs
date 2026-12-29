@@ -17718,3 +17718,665 @@ mocks:
     assert_eq!(child_detail.steps[0].citations.len(), 1);
     assert!(child_detail.steps[0].citations[0].valid);
 }
+
+#[tokio::test]
+async fn tool_step_ts_abort_grace_honors_step_timeout_and_skips_bogus_journal_completion() {
+    use marklet_core::store::turso::tool_kv::KvScope;
+    use marklet_core::supervisor::TestWorkspaceBuilder;
+
+    let tw = TestWorkspaceBuilder::new()
+        .with_lease_policy(LeasePolicy::Recoverable {
+            executor_id: "exec-ts-tool".to_string(),
+            lease_ttl_ms: 5_000,
+        })
+        .with_file(
+            "config/tools.yaml",
+            r#"tools:
+  - name: graceful_ts
+    type: ts
+    description: TypeScript tool performing async cleanup on abort
+    timeout_ms: 5000
+    code: |
+      export default async function (_input, ctx) {
+        return await new Promise((resolve) => {
+          ctx.signal.addEventListener("abort", async () => {
+            await ctx.kv.set("tool_step_grace", { aborted: true, runId: ctx.run.runId }, { ttl: "10m", scope: "workspace" });
+            resolve({ graceful: true });
+          });
+        });
+      }
+"#,
+        )
+        .with_workflow(
+            "ts_tool_step_timeout",
+            r#"---
+name: ts_tool_step_timeout
+steps:
+  - id: run_ts
+    type: tool
+    tool: graceful_ts
+    timeout: 120ms
+    max_attempts: 1
+    on_error: pause_check
+  - id: pause_check
+    type: tool
+    tool: gated_echo
+    terminal: true
+---
+"#,
+        )
+        .build()
+        .await
+        .unwrap();
+
+    // Also add gated_echo so step 2 pauses before deleting run_journal, letting us inspect run_journal.
+    std::fs::write(
+        tw.ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: graceful_ts
+    type: ts
+    description: TypeScript tool performing async cleanup on abort
+    timeout_ms: 5000
+    code: |
+      export default async function (_input, ctx) {
+        return await new Promise((resolve) => {
+          ctx.signal.addEventListener("abort", async () => {
+            await ctx.kv.set("tool_step_grace", { aborted: true, runId: ctx.run.runId }, { ttl: "10m", scope: "workspace" });
+            resolve({ graceful: true });
+          });
+        });
+      }
+  - name: gated_echo
+    type: bash
+    require_approval: true
+    description: Approval gated echo
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' 'ok'"]
+"#,
+    )
+    .unwrap();
+    let tools_file = load_tools_file(&tw.ws_dir).unwrap();
+    tw.registry
+        .reload(&tw.ws_dir, &tools_file, &tw.resolver, &tw.redactor)
+        .await;
+
+    let mut rx = tw.supervisor.subscribe_events();
+    let trace_id = "trc_ts_tool_step_timeout".to_string();
+    let handle = tw
+        .supervisor
+        .run(&tw.workspace.id, "ts_tool_step_timeout")
+        .trace_id(&trace_id)
+        .session_id("sess_ts_tool_step_timeout")
+        .input(json!({}))
+        .source("test")
+        .spawn()
+        .await
+        .unwrap();
+
+    let mut apr_id = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(RunEvent::ApprovalRequested { approval, .. })) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            && approval.trace_id == trace_id
+        {
+            apr_id = Some(approval.approval_id);
+            break;
+        }
+    }
+    let apr_id = apr_id.expect("on_error pause_check should reach WaitingApproval after step_timeout");
+
+    // Journal must NOT contain a bogus `completed` entry for the timed-out TS tool call.
+    let entries = tw.store.list_journal_entries(&trace_id).await.unwrap();
+    let ts_entry = entries
+        .iter()
+        .find(|e| e.position_key == "s:run_ts#v1/a:1/tool")
+        .expect("started journal entry exists");
+    assert_ne!(
+        ts_entry.status, "completed",
+        "timed-out TS tool must not journal completion: {ts_entry:?}"
+    );
+
+    tw.supervisor
+        .approval_broker()
+        .decide(
+            &apr_id,
+            ApprovalDecision {
+                approved: true,
+                reason: None,
+                decided_by: "tester".to_string(),
+                edited_args: None,
+            },
+        )
+        .await
+        .unwrap();
+    let run = handle.wait().await.unwrap();
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
+    let detail = tw.store.get_run_detail(&trace_id).await.unwrap().unwrap();
+    let first_step = detail.steps.iter().find(|s| s.step_id == "run_ts").unwrap();
+    assert_eq!(first_step.status, RunStatus::Failed);
+    assert!(
+        first_step.error.as_deref().unwrap_or("").contains("step_timeout:"),
+        "Tool Step must honor step_timeout instead of bypassing via grace completion: {:?}",
+        first_step.error
+    );
+    let marker = tw
+        .store
+        .kv_get_scoped(
+            &tw.workspace.id,
+            "graceful_ts",
+            KvScope::Workspace,
+            "tool_step_grace",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        marker,
+        Some(json!({ "aborted": true, "runId": trace_id }))
+    );
+}
+
+#[tokio::test]
+async fn bash_and_ts_host_grandchild_pipe_drain_does_not_hang_and_cancel_differs_from_timeout() {
+    use marklet_core::config::tools::{ToolConfig, ToolType, TsRuntime};
+    use marklet_core::registry::bash::ToolExecOutcome;
+    use marklet_core::registry::ports::ToolCallContext;
+    use marklet_core::registry::ts::detect_ts_host_runtime;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let resolver = SecretResolver::new(home.path().to_path_buf(), Some(dir.path()));
+    let redactor = SecretRedactor::new();
+
+    // 1. Bash tool spawning background grandchild inheriting stdout/stderr pipe FDs completes promptly.
+    let bash_cfg = ToolConfig {
+        name: "grandchild_bash".to_string(),
+        display_name: None,
+        tool_type: ToolType::Bash,
+        description: "bash with grandchild".to_string(),
+        command: Some("/bin/sh".to_string()),
+        args: vec![
+            "-c".to_string(),
+            "sleep 5 & printf '%s' 'bash_ok'".to_string(),
+        ],
+        timeout_ms: 4_000,
+        max_output_chars: 4096,
+        ..Default::default()
+    };
+    let t0 = std::time::Instant::now();
+    let bash_out = execute_bash_tool(&bash_cfg, &json!({}), dir.path(), &resolver, &redactor).await;
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "bash grandchild pipe drain hung: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(bash_out, ToolExecOutcome::Success("bash_ok".to_string()));
+
+    // 2. Host TypeScript tool (when node/bun available): grandchild pipe drain + Cancelled vs TimedOut.
+    if detect_ts_host_runtime().is_ok() {
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(
+            dir.path().join("config/tools.yaml"),
+            r#"tools:
+  - name: host_grandchild
+    type: ts
+    runtime: host
+    description: Host TS spawning grandchild pipe holder
+    timeout_ms: 4000
+    code: |
+      import { spawn } from "node:child_process";
+      export default async function () {
+        const child = spawn("sleep", ["5"], { stdio: "inherit", detached: true });
+        child.unref();
+        return { ok: true };
+      }
+  - name: host_stubborn_cancel
+    type: ts
+    runtime: host
+    description: Host TS ignoring SIGTERM until SIGKILL
+    timeout_ms: 5000
+    code: |
+      export default async function () {
+        process.on("SIGTERM", () => {});
+        await new Promise((r) => setTimeout(r, 10000));
+        return { ok: true };
+      }
+"#,
+        )
+        .unwrap();
+        let registry = ToolRegistry::builder(dir.path().to_path_buf())
+            .marklet_home(home.path().to_path_buf())
+            .build();
+        let tf = load_tools_file(dir.path()).unwrap();
+        registry.reload(dir.path(), &tf, &resolver, &redactor).await;
+
+        let t_gc = std::time::Instant::now();
+        let res_gc = registry
+            .call("host_grandchild", &json!({}), &resolver, &redactor)
+            .detailed()
+            .await;
+        assert!(
+            t_gc.elapsed() < std::time::Duration::from_secs(2),
+            "ts_host grandchild pipe drain hung: {:?}",
+            t_gc.elapsed()
+        );
+        assert!(
+            matches!(res_gc.outcome, ToolExecOutcome::Success(ref s) if s.contains("\"ok\":true")),
+            "expected success from host_grandchild, got {:?}",
+            res_gc.outcome
+        );
+
+        let cancel_tok = CancellationToken::new();
+        let tok_c = cancel_tok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tok_c.cancel();
+        });
+        let res_cancel = registry
+            .call("host_stubborn_cancel", &json!({}), &resolver, &redactor)
+            .with_context(ToolCallContext {
+                cancel_token: Some(cancel_tok),
+                ..ToolCallContext::standalone()
+            })
+            .detailed()
+            .await;
+        match &res_cancel.outcome {
+            ToolExecOutcome::Error(msg) => {
+                assert!(
+                    msg.contains("cancelled") && !msg.contains("timed out"),
+                    "expected cancellation error distinct from timeout, got: {msg}"
+                );
+            }
+            other => panic!("expected Error for cancelled ts_host, got {other:?}"),
+        }
+        let _ = TsRuntime::Host;
+    }
+}
+
+#[tokio::test]
+async fn parallel_group_step_timeout_cancels_only_own_approval_gate_and_preserves_sibling() {
+    use marklet_core::llm::{FunctionCallSpec, ScriptedTurn, ToolCallRequest};
+    use marklet_core::supervisor::TestWorkspaceBuilder;
+
+    // 1. Direct per-gate cancellation on ApprovalBroker isolates sibling approvals on the same trace.
+    let store_direct = Arc::new(TursoStore::open_in_memory().await.unwrap());
+    let (tx_direct, _) = broadcast::channel(32);
+    let broker_direct = Arc::new(ApprovalBroker::new(tx_direct, store_direct.clone()));
+    let b1 = broker_direct.clone();
+    let f1 = tokio::spawn(async move {
+        b1.request_approval_with_position(
+            "trc_per_gate",
+            "sess_pg",
+            "ws_pg",
+            "wf_pg",
+            "step_a",
+            "tool_a",
+            json!({}),
+            None,
+            Some("pg:g/s:step_a#v1/a:1/approval"),
+            10_000,
+        )
+        .await
+    });
+    let b2 = broker_direct.clone();
+    let f2 = tokio::spawn(async move {
+        b2.request_approval_with_position(
+            "trc_per_gate",
+            "sess_pg",
+            "ws_pg",
+            "wf_pg",
+            "step_b",
+            "tool_b",
+            json!({}),
+            None,
+            Some("pg:g/s:step_b#v1/a:1/approval"),
+            10_000,
+        )
+        .await
+    });
+    let mut pending_rows = Vec::new();
+    for _ in 0..50 {
+        pending_rows = store_direct
+            .list_pending_approvals_with_position_for_trace("trc_per_gate")
+            .await
+            .unwrap();
+        if pending_rows.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(pending_rows.len(), 2);
+    let id_b = pending_rows
+        .iter()
+        .find(|(_, p)| p.as_deref() == Some("pg:g/s:step_b#v1/a:1/approval"))
+        .unwrap()
+        .0
+        .approval_id
+        .clone();
+
+    broker_direct
+        .cancel_for_trace_position("trc_per_gate", "pg:g/s:step_a#v1/a:1/approval")
+        .await;
+    let (_, dec_a) = f1.await.unwrap();
+    assert_eq!(dec_a.decided_by, "system:cancelled");
+
+    let row_b = store_direct.get_approval(&id_b).await.unwrap().unwrap();
+    assert_eq!(row_b.status, ApprovalStatus::Pending);
+    broker_direct
+        .decide(
+            &id_b,
+            ApprovalDecision {
+                approved: true,
+                reason: None,
+                decided_by: "tester".to_string(),
+                edited_args: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (_, dec_b) = f2.await.unwrap();
+    assert!(dec_b.approved);
+
+    // 2. Live Parallel Group: fast_llm hits attempt_cancel step_timeout while sibling wait_b is in WaitingApproval.
+    // llm_exec must NOT call cancel_for_trace(&run.trace_id) for attempt_cancel when run-wide cancel_token is uncancelled.
+    let mut scripted_cfg = builtin_mock_model();
+    scripted_cfg.name = "scripted".to_string();
+    let tw = TestWorkspaceBuilder::new()
+        .with_model("scripted", scripted_cfg)
+        .with_default_model("scripted")
+        .with_approval_timeout_ms(10_000)
+        .with_file(
+            "config/tools.yaml",
+            r#"tools:
+  - name: slow_bash
+    type: bash
+    description: Slow bash tool
+    timeout_ms: 5000
+    command: "/bin/sh"
+    args: ["-c", "sleep 2; printf '%s' 'slow_done'"]
+  - name: gated_b
+    type: bash
+    require_approval: true
+    description: Gated B
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' 'b'"]
+"#,
+        )
+        .with_workflow(
+            "pg_per_gate_cancel",
+            r#"---
+name: pg_per_gate_cancel
+model: scripted
+steps:
+  - id: fast_llm
+    type: llm
+    tools: ["slow_bash"]
+    parallel: pg
+    timeout: 150ms
+    max_attempts: 1
+    on_error: done
+  - id: wait_b
+    type: tool
+    tool: gated_b
+    parallel: pg
+  - id: done
+    type: end
+---
+## fast_llm
+Call slow_bash.
+## done
+done_ok
+"#,
+        )
+        .with_scripted_llm(vec![ScriptedTurn::ToolCalls(vec![ToolCallRequest {
+            id: "call_pg_a".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCallSpec {
+                name: "slow_bash".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }])])
+        .build()
+        .await
+        .unwrap();
+
+    let mut rx = tw.supervisor.subscribe_events();
+    let trace_id = "trc_pg_per_gate_cancel".to_string();
+    let handle = tw
+        .supervisor
+        .run(&tw.workspace.id, "pg_per_gate_cancel")
+        .trace_id(&trace_id)
+        .session_id("sess_pg_per_gate_cancel")
+        .input(json!({}))
+        .source("test")
+        .spawn()
+        .await
+        .unwrap();
+
+    let mut apr_b: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(RunEvent::ApprovalRequested { approval, .. })) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            && approval.trace_id == trace_id
+            && approval.tool_name == "gated_b"
+        {
+            apr_b = Some(approval.approval_id);
+            break;
+        }
+    }
+    let apr_b = apr_b.expect("gated_b approval should be created");
+
+    // Wait long enough for fast_llm's 150ms step_timeout to fire and finish its retry loop.
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+
+    // Sibling approval apr_b MUST still be Pending and approvable!
+    let b_row = tw.store.get_approval(&apr_b).await.unwrap().unwrap();
+    assert_eq!(
+        b_row.status,
+        ApprovalStatus::Pending,
+        "sibling approval must NOT be cancelled by fast_llm attempt timeout: {b_row:?}"
+    );
+
+    tw.supervisor
+        .approval_broker()
+        .decide(
+            &apr_b,
+            ApprovalDecision {
+                approved: true,
+                reason: None,
+                decided_by: "tester".to_string(),
+                edited_args: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let run = handle.wait().await.unwrap();
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
+}
+
+#[tokio::test]
+async fn registry_honors_workspace_allowed_hosts_override_and_preflight_at_controls_started_at_and_mid_run_budget() {
+    use chrono::TimeZone;
+    use marklet_core::registry::bash::ToolExecOutcome;
+    use marklet_core::registry::ports::ToolCallContext;
+    use marklet_core::supervisor::TestWorkspaceBuilder;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tw = TestWorkspaceBuilder::new()
+        .with_file(
+            "config/tools.yaml",
+            r#"tools:
+  - name: fetch_check
+    type: ts
+    runtime: sandbox
+    description: Fetch check
+    code: |
+      export default async function (input) {
+        const res = await fetch(input.url);
+        return { status: res.status };
+      }
+"#,
+        )
+        .build()
+        .await
+        .unwrap();
+
+    let target_url = format!("http://{addr}/ping");
+    let blocked = tw
+        .registry
+        .call("fetch_check", &json!({ "url": target_url }), &tw.resolver, &tw.redactor)
+        .detailed()
+        .await;
+    assert!(
+        matches!(blocked.outcome, ToolExecOutcome::Error(_)),
+        "expected sandbox fetch without allowed_hosts to fail, got {:?}",
+        blocked.outcome
+    );
+
+    let allowed = tw
+        .registry
+        .call("fetch_check", &json!({ "url": target_url }), &tw.resolver, &tw.redactor)
+        .with_context(ToolCallContext {
+            workspace_allowed_hosts_override: Some(HashSet::from([addr.to_string()])),
+            ..ToolCallContext::standalone()
+        })
+        .detailed()
+        .await;
+    assert!(
+        matches!(allowed.outcome, ToolExecOutcome::Success(ref s) if s.contains("200")),
+        "expected workspace_allowed_hosts_override to permit fetch, got {:?}",
+        allowed.outcome
+    );
+
+    // Verify preflight_at sets persisted started_at and evaluates mid-run token budgets deterministically.
+    let mut scripted_cfg = builtin_mock_model();
+    scripted_cfg.name = "scripted".to_string();
+    let fixed_now = chrono::Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+    let tw_budget = TestWorkspaceBuilder::new()
+        .with_model("scripted", scripted_cfg)
+        .with_default_model("scripted")
+        .with_file(
+            "config/tools.yaml",
+            r#"tools:
+  - name: ping_tool
+    type: bash
+    description: ping
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' 'pong'"]
+"#,
+        )
+        .with_workflow(
+            "manual_clock_budget",
+            r#"---
+name: manual_clock_budget
+model: scripted
+token_budget:
+  window: 1h
+  max_tokens: 100
+steps:
+  - id: step1
+    type: llm
+    tools: ["ping_tool"]
+    terminal: true
+---
+## step1
+Call ping_tool then answer.
+"#,
+        )
+        .with_scripted_llm(vec![
+            marklet_core::llm::ScriptedTurn::ToolCalls(vec![marklet_core::llm::ToolCallRequest {
+                id: "c1".to_string(),
+                call_type: "function".to_string(),
+                function: marklet_core::llm::FunctionCallSpec {
+                    name: "ping_tool".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }]),
+            marklet_core::llm::ScriptedTurn::Text("should not reach".to_string()),
+        ])
+        .build()
+        .await
+        .unwrap();
+
+    // Seed a prior run 30m before `fixed_now` with 150 tokens? No: 150 >= 100 would fail preflight!
+    // Seed 90 tokens at `fixed_now - 30m`, and let turn 0 use >10 tokens (ScriptedLlmAdapter uses 15 tokens per turn),
+    // so turn 0 passes preflight (90 < 100) and turn 1 mid-run budget fails (90 + 15 = 105 >= 100) against `fixed_now`!
+    let prior_ts = (fixed_now - chrono::Duration::minutes(30)).to_rfc3339();
+    tw_budget
+        .store
+        .insert_run(&marklet_core::engine::events::RunRecord {
+            trace_id: "trc_prior_clock_budget".to_string(),
+            session_id: "sess_prior".to_string(),
+            workspace_id: tw_budget.workspace.id.clone(),
+            workspace_name: tw_budget.workspace.name.clone(),
+            workflow_name: "manual_clock_budget".to_string(),
+            source: "manual".to_string(),
+            origin: marklet_core::engine::events::RunOrigin::new("manual", None),
+            actor: marklet_core::config::actors::Actor::default_for_origin("manual", None),
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Completed,
+            input_json: json!({}),
+            final_output: Some("ok".to_string()),
+            error: None,
+            total_tokens: marklet_core::llm::TokenUsage {
+                prompt_tokens: 50,
+                completion_tokens: 40,
+                total_tokens: 90,
+                ..Default::default()
+            },
+            latency_ms: 10,
+            started_at: prior_ts,
+            finished_at: Some(fixed_now.to_rfc3339()),
+            recovery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let budget_run = tw_budget
+        .supervisor
+        .run(&tw_budget.workspace.id, "manual_clock_budget")
+        .trace_id("trc_clock_budget_midrun")
+        .session_id("sess_clock_budget")
+        .input(json!({}))
+        .source("manual")
+        .preflight_at(fixed_now)
+        .await
+        .unwrap();
+    assert_eq!(budget_run.started_at, fixed_now.to_rfc3339());
+    assert_eq!(budget_run.status, RunStatus::Failed);
+    assert!(
+        budget_run
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Token budget exceeded"),
+        "expected mid-run token budget exceeded using preflight_at reference clock, got: {:?}",
+        budget_run.error
+    );
+}

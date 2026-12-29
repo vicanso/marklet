@@ -256,19 +256,96 @@ fn suffix_prefix_len(text: &str, marker: &str) -> usize {
     0
 }
 
-pub(crate) async fn read_pipe_streaming<R: tokio::io::AsyncRead + Unpin>(
+pub(crate) const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
+
+pub(crate) struct PipeReaderTask {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl PipeReaderTask {
+    pub(crate) fn spawn<R>(
+        pipe: Option<R>,
+        redactor: Option<SecretRedactor>,
+        sink: Option<Arc<dyn ToolStreamSink>>,
+        suppress_marker: Option<&'static str>,
+    ) -> Self
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let buf_c = buf.clone();
+        let handle = pipe.map(|reader| {
+            tokio::spawn(async move {
+                read_pipe_streaming_into(reader, redactor, sink, suppress_marker, &buf_c).await;
+            })
+        });
+        Self { handle, buf }
+    }
+
+    pub(crate) fn abort(&mut self) {
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+
+    async fn drain_bounded(mut self, timeout: Duration) -> Vec<u8> {
+        if let Some(ref mut h) = self.handle {
+            match tokio::time::timeout(timeout, h).await {
+                Ok(_) => {
+                    self.handle.take();
+                }
+                Err(_) => {
+                    self.abort();
+                }
+            }
+        }
+        self.buf
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for PipeReaderTask {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+pub(crate) async fn drain_pipe_readers(
+    stdout_task: PipeReaderTask,
+    stderr_task: PipeReaderTask,
+    timeout: Duration,
+) -> (Vec<u8>, Vec<u8>) {
+    tokio::join!(
+        stdout_task.drain_bounded(timeout),
+        stderr_task.drain_bounded(timeout),
+    )
+}
+
+async fn read_pipe_streaming_into<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     redactor: Option<SecretRedactor>,
     sink: Option<Arc<dyn ToolStreamSink>>,
     suppress_marker: Option<&'static str>,
-) -> Vec<u8> {
+    shared_buf: &std::sync::Mutex<Vec<u8>>,
+) {
     use tokio::io::AsyncReadExt;
 
-    let mut raw_all = Vec::new();
     let mut buf = [0u8; 4096];
     let Some(sink) = sink else {
-        let _ = reader.read_to_end(&mut raw_all).await;
-        return raw_all;
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut g) = shared_buf.lock() {
+                        g.extend_from_slice(&buf[..n]);
+                    }
+                }
+            }
+        }
+        return;
     };
 
     let mut utf8_pending = Vec::new();
@@ -280,7 +357,9 @@ pub(crate) async fn read_pipe_streaming<R: tokio::io::AsyncRead + Unpin>(
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                raw_all.extend_from_slice(&buf[..n]);
+                if let Ok(mut g) = shared_buf.lock() {
+                    g.extend_from_slice(&buf[..n]);
+                }
                 utf8_pending.extend_from_slice(&buf[..n]);
                 loop {
                     match std::str::from_utf8(&utf8_pending) {
@@ -366,7 +445,18 @@ pub(crate) async fn read_pipe_streaming<R: tokio::io::AsyncRead + Unpin>(
             &mut secret_pending,
         );
     }
-    raw_all
+}
+
+#[cfg(test)]
+pub(crate) async fn read_pipe_streaming<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    redactor: Option<SecretRedactor>,
+    sink: Option<Arc<dyn ToolStreamSink>>,
+    suppress_marker: Option<&'static str>,
+) -> Vec<u8> {
+    let shared_buf = std::sync::Mutex::new(Vec::new());
+    read_pipe_streaming_into(reader, redactor, sink, suppress_marker, &shared_buf).await;
+    shared_buf.into_inner().unwrap_or_default()
 }
 
 pub async fn execute_bash_tool(
@@ -540,22 +630,8 @@ pub(crate) async fn execute_bash_tool_with_stream(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let redactor_out = redactor.clone();
-    let sink_out = stream_sink.clone();
-    let stdout_task = tokio::spawn(async move {
-        match stdout_pipe {
-            Some(p) => read_pipe_streaming(p, Some(redactor_out), sink_out, None).await,
-            None => Vec::new(),
-        }
-    });
-    let redactor_err = redactor.clone();
-    let sink_err = stream_sink;
-    let stderr_task = tokio::spawn(async move {
-        match stderr_pipe {
-            Some(p) => read_pipe_streaming(p, Some(redactor_err), sink_err, None).await,
-            None => Vec::new(),
-        }
-    });
+    let stdout_task = PipeReaderTask::spawn(stdout_pipe, Some(redactor.clone()), stream_sink.clone(), None);
+    let stderr_task = PipeReaderTask::spawn(stderr_pipe, Some(redactor.clone()), stream_sink, None);
 
     let timeout_dur = Duration::from_millis(config.timeout_ms.max(100));
     let timeout_sleep = tokio::time::sleep(timeout_dur);
@@ -584,8 +660,7 @@ pub(crate) async fn execute_bash_tool_with_stream(
         BashWaitReason::TimedOut => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            stdout_task.abort();
-            stderr_task.abort();
+            let _ = drain_pipe_readers(stdout_task, stderr_task, PIPE_DRAIN_TIMEOUT).await;
             ToolExecOutcome::Error(format!(
                 "command `{}` timed out after {}ms",
                 config.name, config.timeout_ms
@@ -594,13 +669,12 @@ pub(crate) async fn execute_bash_tool_with_stream(
         BashWaitReason::Cancelled => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            stdout_task.abort();
-            stderr_task.abort();
+            let _ = drain_pipe_readers(stdout_task, stderr_task, PIPE_DRAIN_TIMEOUT).await;
             ToolExecOutcome::Error(format!("command `{}` was cancelled", config.name))
         }
         BashWaitReason::Exited(Err(err)) => {
-            stdout_task.abort();
-            stderr_task.abort();
+            drop(stdout_task);
+            drop(stderr_task);
             ToolExecOutcome::Error(format!(
                 "failed to wait on `{}` ({}): {err}",
                 config.name,
@@ -608,8 +682,8 @@ pub(crate) async fn execute_bash_tool_with_stream(
             ))
         }
         BashWaitReason::Exited(Ok(status)) => {
-            let stdout_bytes = stdout_task.await.unwrap_or_default();
-            let stderr_bytes = stderr_task.await.unwrap_or_default();
+            let (stdout_bytes, stderr_bytes) =
+                drain_pipe_readers(stdout_task, stderr_task, PIPE_DRAIN_TIMEOUT).await;
             let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
             let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
             if status.success() {
@@ -780,7 +854,7 @@ pub async fn execute_scheduled_bash_script(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
             return ToolExecOutcome::Error(format!(
@@ -789,38 +863,59 @@ pub async fn execute_scheduled_bash_script(
         }
     };
 
+    let stdout_task = PipeReaderTask::spawn(child.stdout.take(), None, None, None);
+    let stderr_task = PipeReaderTask::spawn(child.stderr.take(), None, None, None);
     let timeout_dur = Duration::from_millis(timeout_ms.max(100));
-    let output_res = if let Some(tok) = cancel_token {
-        tokio::select! {
-            _ = tok.cancelled() => {
-                return ToolExecOutcome::Error(format!("scheduled job `{job_id}` was cancelled"));
-            }
-            _ = tokio::time::sleep(timeout_dur) => {
-                return ToolExecOutcome::Error(format!(
-                    "scheduled job `{job_id}` timed out after {timeout_ms}ms"
-                ));
-            }
-            res = child.wait_with_output() => res,
-        }
-    } else {
-        tokio::select! {
-            _ = tokio::time::sleep(timeout_dur) => {
-                return ToolExecOutcome::Error(format!(
-                    "scheduled job `{job_id}` timed out after {timeout_ms}ms"
-                ));
-            }
-            res = child.wait_with_output() => res,
+    let timeout_sleep = tokio::time::sleep(timeout_dur);
+    tokio::pin!(timeout_sleep);
+    let cancel_fut = async {
+        match cancel_token {
+            Some(tok) => tok.cancelled().await,
+            None => std::future::pending::<()>().await,
         }
     };
+    tokio::pin!(cancel_fut);
 
-    match output_res {
-        Err(err) => ToolExecOutcome::Error(format!(
-            "failed waiting for scheduled job `{job_id}`: {err}"
-        )),
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if output.status.success() {
+    enum SchedWaitReason {
+        Exited(Result<std::process::ExitStatus, std::io::Error>),
+        TimedOut,
+        Cancelled,
+    }
+
+    let wait_reason = tokio::select! {
+        res = child.wait() => SchedWaitReason::Exited(res),
+        _ = &mut timeout_sleep => SchedWaitReason::TimedOut,
+        _ = &mut cancel_fut => SchedWaitReason::Cancelled,
+    };
+
+    match wait_reason {
+        SchedWaitReason::Cancelled => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = drain_pipe_readers(stdout_task, stderr_task, PIPE_DRAIN_TIMEOUT).await;
+            ToolExecOutcome::Error(format!("scheduled job `{job_id}` was cancelled"))
+        }
+        SchedWaitReason::TimedOut => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = drain_pipe_readers(stdout_task, stderr_task, PIPE_DRAIN_TIMEOUT).await;
+            ToolExecOutcome::Error(format!(
+                "scheduled job `{job_id}` timed out after {timeout_ms}ms"
+            ))
+        }
+        SchedWaitReason::Exited(Err(err)) => {
+            drop(stdout_task);
+            drop(stderr_task);
+            ToolExecOutcome::Error(format!(
+                "failed waiting for scheduled job `{job_id}`: {err}"
+            ))
+        }
+        SchedWaitReason::Exited(Ok(status)) => {
+            let (stdout_bytes, stderr_bytes) =
+                drain_pipe_readers(stdout_task, stderr_task, PIPE_DRAIN_TIMEOUT).await;
+            let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+            if status.success() {
                 let text = match (stdout.is_empty(), stderr.is_empty()) {
                     (false, false) => format!("{stdout}\n--- stderr ---\n{stderr}"),
                     (false, true) => stdout,
@@ -830,7 +925,7 @@ pub async fn execute_scheduled_bash_script(
                 let redacted = redactor.redact_str(&text);
                 ToolExecOutcome::Success(truncate_chars(&redacted, max_output_chars))
             } else {
-                let code = output.status.code().unwrap_or(-1);
+                let code = status.code().unwrap_or(-1);
                 let detail = match (stdout.is_empty(), stderr.is_empty()) {
                     (false, false) => format!("{stderr}\n--- stdout ---\n{stdout}"),
                     (_, false) => stderr,

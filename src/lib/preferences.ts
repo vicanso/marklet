@@ -188,14 +188,29 @@ export function setPreferencesResetListener(fn: (() => void) | null): () => void
   };
 }
 
+const preferencesSaverStack: Array<(payload: PreferencesFilePayload) => Promise<void>> = [];
+
 /** Inject the persistence saver (wired by `WorkbenchStore` to `daemon.call("system.preferencesSave", ...)`). */
 export function setPreferencesFileSaver(
   saver: ((payload: PreferencesFilePayload) => Promise<void>) | null,
 ): () => void {
+  if (!saver) {
+    preferencesSaverStack.length = 0;
+    preferencesFileSaver = null;
+    return () => {};
+  }
+  preferencesSaverStack.push(saver);
   preferencesFileSaver = saver;
+  let released = false;
   return () => {
+    if (released) return;
+    released = true;
+    const idx = preferencesSaverStack.lastIndexOf(saver);
+    if (idx >= 0) {
+      preferencesSaverStack.splice(idx, 1);
+    }
     if (preferencesFileSaver === saver) {
-      preferencesFileSaver = null;
+      preferencesFileSaver = preferencesSaverStack[preferencesSaverStack.length - 1] ?? null;
     }
   };
 }

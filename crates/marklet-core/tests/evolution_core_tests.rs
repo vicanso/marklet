@@ -4678,4 +4678,578 @@ steps:
         let c3 = get_candidate(&store, &home, &ws_rec.id, &cand_cli).await.unwrap();
         assert_eq!(c3.status, CandidateStatus::Discarded);
     }
+
+    #[tokio::test]
+    async fn recovery_reloads_promoted_candidate_in_flight_handles_removed_conversation_and_supervisor_lifecycle_guards() {
+        use marklet_core::config::workflow::BUILTIN_REVERT_WORKFLOW_NAME;
+        use marklet_core::engine::approval::ApprovalDecision;
+        use marklet_core::engine::events::RunEvent;
+        use marklet_core::llm::{LiveLlmAdapter, ScriptedLlmAdapter, ScriptedTurn};
+        use marklet_core::supervisor::{
+            HostWorkspaceSnapshot, LeasePolicy, RunSupervisor, SnapshotSupervisorHost,
+            SupervisorConfig, SupervisorError, SupervisorHost, WorkflowPrepareMode, WorkflowTarget,
+        };
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use tokio::sync::broadcast;
+
+        struct RecordingHost {
+            inner: SnapshotSupervisorHost,
+            promoted_calls: Arc<Mutex<Vec<String>>>,
+            order_log: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl SupervisorHost for RecordingHost {
+            fn lease_policy(&self) -> &LeasePolicy {
+                self.inner.lease_policy()
+            }
+
+            fn load_workspace_snapshot<'a>(
+                &'a self,
+                workspace_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<HostWorkspaceSnapshot, SupervisorError>> + Send + 'a>> {
+                self.inner.load_workspace_snapshot(workspace_id)
+            }
+
+            fn prepare_workflow<'a>(
+                &'a self,
+                workspace_id: &'a str,
+                workflow_name: &'a str,
+                mode: WorkflowPrepareMode,
+            ) -> Pin<Box<dyn Future<Output = Result<marklet_core::config::workflow::ParsedWorkflow, SupervisorError>> + Send + 'a>> {
+                self.inner.prepare_workflow(workspace_id, workflow_name, mode)
+            }
+
+            fn on_candidate_promoted<'a>(
+                &'a self,
+                workspace_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+                let calls = self.promoted_calls.clone();
+                let log = self.order_log.clone();
+                let ws_id = workspace_id.to_string();
+                Box::pin(async move {
+                    calls.lock().unwrap().push(ws_id.clone());
+                    log.lock().unwrap().push(format!("promoted:{ws_id}"));
+                })
+            }
+
+            fn on_run_finished<'a>(
+                &'a self,
+                run: &'a RunRecord,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+                let log = self.order_log.clone();
+                let trace = run.trace_id.clone();
+                Box::pin(async move {
+                    log.lock().unwrap().push(format!("on_run_finished:{trace}"));
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        setup_pure_tool_workspace(&ws);
+
+        let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+        let ws_rec = make_ws_record("ws-rec-guards", &ws);
+        store.upsert_workspace(&ws_rec).await.unwrap();
+
+        let rev1 = create_manual_revision(&store, &ws_rec, Some("pure_tool_router"), "Baseline v1")
+            .await
+            .unwrap();
+        let cand_v2 = stage_candidate(&store, &home, &ws_rec, "pure_tool_router", "v2", None)
+            .await
+            .unwrap();
+        let mut files_v2 = BTreeMap::new();
+        files_v2.insert(
+            "scripts/parse_timeout.ts".to_string(),
+            "export default async function(input: { log: string }) { return { parsed: 'v2:' + input.log }; }\n"
+                .to_string(),
+        );
+        write_candidate_files(&store, &home, &ws_rec.id, &cand_v2.candidate_id, &files_v2)
+            .await
+            .unwrap();
+        let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
+        let redactor = Arc::new(SecretRedactor::new());
+        let rep = verify_candidate(
+            &store,
+            &home,
+            &ws_rec,
+            &mock_models_map(),
+            Some("mock-chat"),
+            &resolver,
+            &redactor,
+            &cand_v2.candidate_id,
+            VerifyCandidateOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(rep.passed, "{rep:?}");
+
+        // 1. In-flight candidate.promote where CandidateStatus::Promoted already committed triggers on_candidate_promoted on recovery.
+        promote_candidate(&store, &home, &ws_rec, &cand_v2.candidate_id, None)
+            .await
+            .unwrap();
+        let past = (Utc::now() - Duration::seconds(10)).to_rfc3339();
+        let promote_trace = "trc_inflight_promote";
+        store
+            .insert_run(&RunRecord {
+                trace_id: promote_trace.to_string(),
+                session_id: "sess_promote".to_string(),
+                workspace_id: ws_rec.id.clone(),
+                workspace_name: ws_rec.name.clone(),
+                workflow_name: BUILTIN_REVERT_WORKFLOW_NAME.to_string(),
+                source: "evolve-revert".to_string(),
+                origin: RunOrigin::new("manual", None),
+                actor: Actor::default_for_origin("manual", None),
+                parent_trace_id: None,
+                conversation_key: None,
+                conversation_owner: None,
+                status: RunStatus::Running,
+                input_json: json!({ "candidate_id": cand_v2.candidate_id }),
+                final_output: None,
+                error: None,
+                total_tokens: TokenUsage::default(),
+                latency_ms: 0,
+                started_at: past.clone(),
+                finished_at: None,
+                recovery_events: Vec::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .set_run_lease_and_meta(promote_trace, Some("exec-dead"), Some(&past), None)
+            .await
+            .unwrap();
+        store
+            .insert_journal_started(
+                promote_trace,
+                "s:promote#v1/a:1/tool",
+                "tool_call",
+                Some("candidate.promote"),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let registry = build_registry(&home, &ws).await;
+        let snapshot = HostWorkspaceSnapshot {
+            workspace: ws_rec.clone(),
+            workspace_config: Default::default(),
+            actors_file: Default::default(),
+            models: mock_models_map(),
+            default_model: Some("mock-chat".to_string()),
+            registry,
+            resolver: resolver.clone(),
+            redactor: redactor.clone(),
+        };
+        let promoted_calls = Arc::new(Mutex::new(Vec::new()));
+        let order_log = Arc::new(Mutex::new(Vec::new()));
+        let sup_rec = RunSupervisor::new(
+            SupervisorConfig::new(home.clone()),
+            store.clone(),
+            Arc::new(RecordingHost {
+                inner: SnapshotSupervisorHost::new(
+                    snapshot.clone(),
+                    LeasePolicy::Recoverable {
+                        executor_id: "exec-live".to_string(),
+                        lease_ttl_ms: 5_000,
+                    },
+                ),
+                promoted_calls: promoted_calls.clone(),
+                order_log: order_log.clone(),
+            }),
+            Arc::new(LiveLlmAdapter),
+        );
+        let sweep1 = sup_rec.adopt_expired_runs().await;
+        assert_eq!(sweep1.failed_interrupted, 1, "{sweep1:?}");
+        assert_eq!(
+            promoted_calls.lock().unwrap().as_slice(),
+            std::slice::from_ref(&ws_rec.id)
+        );
+        let log1 = order_log.lock().unwrap().clone();
+        assert_eq!(
+            log1,
+            vec![
+                format!("promoted:{}", ws_rec.id),
+                format!("on_run_finished:{promote_trace}")
+            ]
+        );
+        sup_rec.shutdown().await;
+
+        // 2. Queued run whose workflow had its `conversation:` block removed before restart recovers cleanly.
+        std::fs::write(
+            ws.join("workflows/conv_removed.md"),
+            r#"---
+name: conv_removed
+steps:
+  - id: finish
+    type: end
+---
+## finish
+recovered_ok
+"#,
+        )
+        .unwrap();
+        let conv_trace = "trc_conv_removed";
+        store
+            .insert_run(&RunRecord {
+                trace_id: conv_trace.to_string(),
+                session_id: "sess_conv_removed".to_string(),
+                workspace_id: ws_rec.id.clone(),
+                workspace_name: ws_rec.name.clone(),
+                workflow_name: "conv_removed".to_string(),
+                source: "manual".to_string(),
+                origin: RunOrigin::new("manual", None),
+                actor: Actor::default_for_origin("manual", None),
+                parent_trace_id: None,
+                conversation_key: Some("conv-old-key".to_string()),
+                conversation_owner: Some("conv_removed".to_string()),
+                status: RunStatus::Queued,
+                input_json: json!({}),
+                final_output: None,
+                error: None,
+                total_tokens: TokenUsage::default(),
+                latency_ms: 0,
+                started_at: past.clone(),
+                finished_at: None,
+                recovery_events: Vec::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .set_run_lease_and_meta(conv_trace, Some("exec-dead"), Some(&past), None)
+            .await
+            .unwrap();
+        let sup_conv = RunSupervisor::new(
+            SupervisorConfig::new(home.clone()),
+            store.clone(),
+            Arc::new(SnapshotSupervisorHost::new(
+                snapshot.clone(),
+                LeasePolicy::Recoverable {
+                    executor_id: "exec-conv".to_string(),
+                    lease_ttl_ms: 5_000,
+                },
+            )),
+            Arc::new(LiveLlmAdapter),
+        );
+        let mut rx_conv = sup_conv.subscribe_events();
+        let sweep2 = sup_conv.adopt_expired_runs().await;
+        assert_eq!(sweep2.adopted_queued, 1, "{sweep2:?}");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(RunEvent::RunFinished { run, .. })) =
+                tokio::time::timeout(std::time::Duration::from_millis(150), rx_conv.recv()).await
+                && run.trace_id == conv_trace
+            {
+                assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
+                assert_eq!(run.final_output.as_deref(), Some("recovered_ok"));
+                break;
+            }
+        }
+        let rec_conv = store.get_run_record(conv_trace).await.unwrap().unwrap();
+        assert_eq!(rec_conv.status, RunStatus::Completed, "{:?}", rec_conv.error);
+        sup_conv.shutdown().await;
+
+        // 3. cancel_run immediately discards unpromoted candidate before returning when polling observes Cancelled.
+        let sup_cancel = RunSupervisor::new(
+            SupervisorConfig::new(home.clone()),
+            store.clone(),
+            Arc::new(SnapshotSupervisorHost::new(
+                snapshot.clone(),
+                LeasePolicy::Recoverable {
+                    executor_id: "exec-cancel".to_string(),
+                    lease_ttl_ms: 5_000,
+                },
+            )),
+            Arc::new(LiveLlmAdapter),
+        );
+        let h_cancel = sup_cancel
+            .revert(&ws_rec.id, &rev1.revision.revision_id, RevertMode::RestoreSnapshot)
+            .spawn()
+            .await
+            .unwrap();
+        let cand_cancel = h_cancel.candidate_id.clone().unwrap();
+        let trace_cancel = h_cancel.initial.trace_id.clone();
+        for _ in 0..80 {
+            if let Ok(Some(det)) = store.get_run_detail(&trace_cancel).await
+                && det.run.status == RunStatus::WaitingApproval
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let cancelled_rec = sup_cancel.cancel_run(&trace_cancel).await.unwrap().unwrap();
+        assert_eq!(cancelled_rec.status, RunStatus::Cancelled);
+        let c_after_cancel = get_candidate(&store, &home, &ws_rec.id, &cand_cancel).await.unwrap();
+        assert_eq!(
+            c_after_cancel.status,
+            CandidateStatus::Discarded,
+            "cancel_run must discard unpromoted candidate before returning"
+        );
+        let _ = h_cancel.wait().await;
+        sup_cancel.shutdown().await;
+
+        // 4. Promoted candidate chat formatting reports 已上线 even if run status normalized to Cancelled.
+        let mut fake_cancelled = rec_conv.clone();
+        fake_cancelled.status = RunStatus::Cancelled;
+        let cand_det_promoted = get_candidate(&store, &home, &ws_rec.id, &cand_v2.candidate_id)
+            .await
+            .unwrap();
+        assert_eq!(cand_det_promoted.status, CandidateStatus::Promoted);
+        let msg = marklet_core::evolution::format_evolve_finished_chat_message(
+            &fake_cancelled,
+            Some(&cand_det_promoted),
+            Some("pure_tool_router"),
+        );
+        assert!(msg.contains("已上线"), "expected 已上线 even on racing cancel: {msg}");
+
+        // 5. verify_candidate L3 trial inherits ScriptedLlmAdapter when executed inside RunSupervisor scope.
+        std::fs::write(
+            ws.join("workflows/llm_trial_wf.md"),
+            r#"---
+name: llm_trial_wf
+model: mock-chat
+steps:
+  - id: ask
+    type: llm
+    terminal: true
+---
+## ask
+Say hello.
+"#,
+        )
+        .unwrap();
+        let cand_llm = stage_candidate(&store, &home, &ws_rec, "llm_trial_wf", "L3 scripted test", None)
+            .await
+            .unwrap();
+        let mut llm_files = BTreeMap::new();
+        llm_files.insert(
+            "workflows/llm_trial_wf.md".to_string(),
+            r#"---
+name: llm_trial_wf
+model: mock-chat
+steps:
+  - id: ask
+    type: llm
+    terminal: true
+---
+## ask
+Say hello politely.
+"#
+            .to_string(),
+        );
+        write_candidate_files(&store, &home, &ws_rec.id, &cand_llm.candidate_id, &llm_files)
+            .await
+            .unwrap();
+        let (tx_ev, _) = broadcast::channel(32);
+        let broker_ev = Arc::new(ApprovalBroker::new(tx_ev.clone(), store.clone()));
+        let sup_scripted = RunSupervisor::for_test_snapshot_with(
+            SupervisorConfig::new(home.clone()).with_events_and_broker(tx_ev, broker_ev),
+            snapshot.clone(),
+            store.clone(),
+            Arc::new(ScriptedLlmAdapter::new(vec![
+                ScriptedTurn::ToolCalls(vec![marklet_core::llm::ToolCallRequest {
+                    id: "call_verify".to_string(),
+                    call_type: "function".to_string(),
+                    function: marklet_core::llm::FunctionCallSpec {
+                        name: "candidate.verify".to_string(),
+                        arguments: json!({
+                            "candidate_id": cand_llm.candidate_id,
+                            "target_workflow": "llm_trial_wf",
+                            "sample_input_json": "{}"
+                        })
+                        .to_string(),
+                    },
+                }]),
+                ScriptedTurn::Text("SCRIPTED_L3_OK".to_string()),
+                ScriptedTurn::Text("verified".to_string()),
+            ])),
+            LeasePolicy::Unleased,
+        );
+        let mut verify_wf = marklet_core::config::workflow::parse_workflow_markdown(
+            r#"---
+name: builtin.verify_test
+model: mock-chat
+steps:
+  - id: run_verify
+    type: llm
+    tools: ["candidate.verify"]
+    terminal: true
+---
+## run_verify
+Verify candidate.
+"#,
+        )
+        .unwrap();
+        verify_wf.is_builtin = true;
+        let verify_run = sup_scripted
+            .run(&ws_rec.id, WorkflowTarget::Parsed(verify_wf))
+            .input(json!({ "candidate_id": cand_llm.candidate_id }))
+            .source("manual")
+            .await
+            .unwrap();
+        assert_eq!(verify_run.status, RunStatus::Completed, "{:?}", verify_run.error);
+        let verified_cand = get_candidate(&store, &home, &ws_rec.id, &cand_llm.candidate_id)
+            .await
+            .unwrap();
+        let vrep = verified_cand.verification.unwrap();
+        assert!(vrep.l3_passed, "{vrep:?}");
+        assert_eq!(vrep.l3_trial_output.as_deref(), Some("SCRIPTED_L3_OK"));
+
+        // 6. Racing cancel after CandidateStatus::Promoted STILL invokes on_candidate_promoted before RunFinished!
+        // Add gated_after_promote to tools.yaml BEFORE staging cand_race so base_hashes match live workspace.
+        std::fs::write(
+            ws.join("config/tools.yaml"),
+            r#"tools:
+  - name: inspect_timeout_log
+    type: ts
+    runtime: sandbox
+    script: scripts/parse_timeout.ts
+    description: Parse timeout log
+    parameters:
+      type: object
+      required: [log]
+      properties:
+        log:
+          type: string
+  - name: gated_after_promote
+    type: bash
+    require_approval: true
+    description: Gated tool after promote
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' 'ok'"]
+"#,
+        )
+        .unwrap();
+        let tf_race = marklet_core::config::tools::load_tools_file(&ws).unwrap();
+        snapshot
+            .registry
+            .reload(&ws, &tf_race, &resolver, &redactor)
+            .await;
+
+        let cand_race = stage_candidate(&store, &home, &ws_rec, "pure_tool_router", "race promote", None)
+            .await
+            .unwrap();
+        let mut files_race = BTreeMap::new();
+        files_race.insert(
+            "scripts/parse_timeout.ts".to_string(),
+            "export default async function(input: { log: string }) { return { parsed: 'v3:' + input.log }; }\n"
+                .to_string(),
+        );
+        write_candidate_files(&store, &home, &ws_rec.id, &cand_race.candidate_id, &files_race)
+            .await
+            .unwrap();
+        let rep_race = verify_candidate(
+            &store,
+            &home,
+            &ws_rec,
+            &mock_models_map(),
+            Some("mock-chat"),
+            &resolver,
+            &redactor,
+            &cand_race.candidate_id,
+            VerifyCandidateOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(rep_race.passed, "{rep_race:?}");
+
+        let race_promoted_calls = Arc::new(Mutex::new(Vec::new()));
+        let race_order_log = Arc::new(Mutex::new(Vec::new()));
+        let sup_race = RunSupervisor::new(
+            SupervisorConfig::new(home.clone()),
+            store.clone(),
+            Arc::new(RecordingHost {
+                inner: SnapshotSupervisorHost::new(
+                    snapshot.clone(),
+                    LeasePolicy::Recoverable {
+                        executor_id: "exec-race".to_string(),
+                        lease_ttl_ms: 5_000,
+                    },
+                ),
+                promoted_calls: race_promoted_calls.clone(),
+                order_log: race_order_log.clone(),
+            }),
+            Arc::new(LiveLlmAdapter),
+        );
+        let mut race_wf = marklet_core::config::workflow::parse_workflow_markdown(
+            r#"---
+name: builtin.race_promote_test
+steps:
+  - id: do_promote
+    type: tool
+    tool: candidate.promote
+    args:
+      candidate_id: "{{input.candidate_id}}"
+      summary: "race promote"
+  - id: wait_after
+    type: tool
+    tool: gated_after_promote
+    terminal: true
+---
+"#,
+        )
+        .unwrap();
+        race_wf.is_builtin = true;
+
+        let mut rx_race = sup_race.subscribe_events();
+        let race_trace = "trc_race_promote_cancel".to_string();
+        let race_handle = sup_race
+            .run(&ws_rec.id, WorkflowTarget::Parsed(race_wf))
+            .trace_id(&race_trace)
+            .session_id("sess_race_promote")
+            .input(json!({ "candidate_id": cand_race.candidate_id }))
+            .source("manual")
+            .spawn()
+            .await
+            .unwrap();
+
+        let mut promote_apr = None;
+        let mut after_apr = None;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl {
+            if let Ok(Ok(RunEvent::ApprovalRequested { approval, .. })) =
+                tokio::time::timeout(std::time::Duration::from_millis(150), rx_race.recv()).await
+                && approval.trace_id == race_trace
+            {
+                if approval.tool_name == "candidate.promote" && promote_apr.is_none() {
+                    promote_apr = Some(approval.approval_id.clone());
+                    sup_race
+                        .approval_broker()
+                        .decide(
+                            &approval.approval_id,
+                            ApprovalDecision {
+                                approved: true,
+                                reason: None,
+                                decided_by: "tester".to_string(),
+                                edited_args: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                } else if approval.tool_name == "gated_after_promote" {
+                    after_apr = Some(approval.approval_id.clone());
+                    break;
+                }
+            }
+        }
+        assert!(promote_apr.is_some());
+        assert!(after_apr.is_some());
+
+        // Cancel run AFTER candidate.promote already committed: status becomes Cancelled, yet on_candidate_promoted MUST still run!
+        let cancelled = sup_race.cancel_run(&race_trace).await.unwrap().unwrap();
+        assert_eq!(cancelled.status, RunStatus::Cancelled);
+        let final_race = race_handle.wait().await.unwrap();
+        assert_eq!(final_race.status, RunStatus::Cancelled);
+        assert_eq!(
+            race_promoted_calls.lock().unwrap().as_slice(),
+            std::slice::from_ref(&ws_rec.id),
+            "on_candidate_promoted must trigger whenever CandidateStatus::Promoted even if run normalized to Cancelled"
+        );
+        sup_race.shutdown().await;
+    }
 }

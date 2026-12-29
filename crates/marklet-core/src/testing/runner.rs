@@ -260,11 +260,12 @@ async fn evaluate_and_run_case(
     let mut cfg = SupervisorConfig::new(resolver.marklet_home().to_path_buf())
         .with_events_and_broker(events_tx, approval_broker);
     cfg.approval_timeout_ms = 1_000;
+    let llm_factory = crate::llm::current_llm_factory().unwrap_or_else(|| Arc::new(LiveLlmAdapter));
     let sup = RunSupervisor::for_test_snapshot_with(
         cfg,
         snapshot,
         ephemeral_store.clone(),
-        Arc::new(LiveLlmAdapter),
+        llm_factory,
         LeasePolicy::Unleased,
     );
 

@@ -574,7 +574,7 @@ export function WorkflowsPage() {
           return;
         }
         const validated = await store.workflows
-          .validateDraft(customTpl.markdown, slug)
+          .validateDraft(customTpl.markdown, slug, undefined, { updateActiveState: false })
           .catch(() => null);
         content = editWorkflow(
           { kind: "draft", rawMarkdown: customTpl.markdown, parsed: validated?.parsed ?? null },

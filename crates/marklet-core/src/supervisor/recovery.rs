@@ -15,8 +15,8 @@ use crate::store::turso::ExpiredRunRecord;
 
 use super::host::{HostWorkspaceSnapshot, WorkflowPrepareMode};
 use super::{
-    build_execute_params, maybe_discard_unpromoted_candidate, spawn_evolution_event_forwarder,
-    EvolutionForwarderConfig, RunSupervisor,
+    build_execute_params, finalize_supervised_run_task, maybe_discard_unpromoted_candidate,
+    spawn_evolution_event_forwarder, ActiveCancelGuard, EvolutionForwarderConfig, RunSupervisor,
 };
 
 /// Summary counters returned by `RunSupervisor::adopt_expired_runs`.
@@ -137,6 +137,20 @@ async fn adopt_single_run(
         return AdoptDisposition::Skipped;
     }
     let was_queued = item.run.status == RunStatus::Queued;
+    let in_flight_side_effect = if !was_queued {
+        match check_tree_in_flight_side_effects(sup.store(), &trace_id).await {
+            Ok(found) => found,
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to inspect journal for interrupted run `{trace_id}`: {err}"
+                );
+                return AdoptDisposition::Skipped;
+            }
+        }
+    } else {
+        None
+    };
+
     let new_exp = (Utc::now() + ChronoDuration::milliseconds(lease_ttl_ms as i64)).to_rfc3339();
     let claimed = sup
         .store()
@@ -147,30 +161,41 @@ async fn adopt_single_run(
         return AdoptDisposition::Skipped;
     }
 
-    if !was_queued {
-        match check_tree_in_flight_side_effects(sup.store(), &trace_id).await {
-            Ok(Some((tool_name, pos_key))) => {
-                let err_msg = format!(
-                    "interrupted_side_effect_unknown: `{tool_name}` was running when the engine stopped (at {pos_key})"
-                );
-                return fail_recovered_run(
-                    sup,
-                    &trace_id,
-                    &err_msg,
-                    "system:interrupted",
-                    now_rfc3339,
-                    true,
-                )
+    if let Some((tool_name, pos_key)) = in_flight_side_effect {
+        if tool_name == "candidate.promote"
+            && crate::config::workflow::is_builtin_workflow_name(&item.run.workflow_name)
+            && let Some(cand_id) = item
+                .run
+                .input_json
+                .get("candidate_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Ok(det) = crate::evolution::get_candidate(
+                sup.store(),
+                sup.marklet_home(),
+                &item.run.workspace_id,
+                cand_id,
+            )
+            .await
+            && det.status == crate::evolution::CandidateStatus::Promoted
+        {
+            sup.host()
+                .on_candidate_promoted(&item.run.workspace_id)
                 .await;
-            }
-            Ok(None) => {}
-            Err(err) => {
-                tracing::warn!(
-                    "Failed to inspect journal for interrupted run `{trace_id}`: {err}"
-                );
-                return AdoptDisposition::Skipped;
-            }
         }
+        let err_msg = format!(
+            "interrupted_side_effect_unknown: `{tool_name}` was running when the engine stopped (at {pos_key})"
+        );
+        return fail_recovered_run(
+            sup,
+            &trace_id,
+            &err_msg,
+            "system:interrupted",
+            now_rfc3339,
+            true,
+        )
+        .await;
     }
 
     let snapshot = match sup
@@ -295,23 +320,29 @@ async fn adopt_single_run(
         None
     };
 
-    let (exec_events_tx, fwd_handle) = if workflow.is_builtin && candidate_id.is_some() {
-        let (tx, h) = spawn_evolution_event_forwarder(
-            sup,
-            trace_id.clone(),
-            EvolutionForwarderConfig {
-                workspace_id: snapshot.workspace.id.clone(),
-                candidate_id,
-                is_query: false,
-                notify_chat: None,
-                suppress_run_started: !was_queued,
-            },
-        );
-        (tx, Some(h))
+    let (exec_events_tx, fwd_bundle) = if workflow.is_builtin && candidate_id.is_some() {
+        let fwd_cfg = EvolutionForwarderConfig {
+            workspace_id: snapshot.workspace.id.clone(),
+            candidate_id,
+            is_query: false,
+            notify_chat: None,
+            suppress_run_started: !was_queued,
+        };
+        let (tx, h, handled) =
+            spawn_evolution_event_forwarder(sup, trace_id.clone(), fwd_cfg.clone());
+        (tx, Some((fwd_cfg, h, handled)))
     } else {
         (sup.events_sender().clone(), None)
     };
 
+    let conv_key_for_exec = if queued_ticket.is_some() {
+        item.run.conversation_key.clone()
+    } else {
+        None
+    };
+    let fallback_ws_id = item.run.workspace_id.clone();
+    let fallback_input = item.run.input_json.clone();
+    let persisted_started_at = Some(item.run.started_at.clone());
     let params = build_execute_params(
         sup,
         &snapshot,
@@ -319,7 +350,7 @@ async fn adopt_single_run(
         item.run.input_json,
         item.run.source,
         Some(item.run.actor),
-        item.run.conversation_key,
+        conv_key_for_exec,
         trace_id.clone(),
         item.run.session_id,
         None,
@@ -337,6 +368,8 @@ async fn adopt_single_run(
         supervisor: Some(Arc::downgrade(sup)),
         llm_factory: Some(sup.llm_factory().clone()),
         parent_inheritance: None,
+        reference_now_utc: None,
+        persisted_started_at,
     };
 
     let sup_c = sup.clone();
@@ -347,14 +380,17 @@ async fn adopt_single_run(
         catch_up: item.run.origin.catch_up,
     });
     tokio::spawn(async move {
+        let _cancel_guard = ActiveCancelGuard::new(sup_c.clone(), trace_c.clone());
         let res = execute_workflow_run_with_options(params, origin, queued_ticket, exec_opts).await;
-        if let Some(h) = fwd_handle {
-            let _ = h.await;
-        }
-        if let Ok(ref finished) = res {
-            sup_c.host().on_run_finished(finished).await;
-        }
-        sup_c.unregister_active_cancel(&trace_c);
+        let _ = finalize_supervised_run_task(
+            &sup_c,
+            &trace_c,
+            &fallback_ws_id,
+            &fallback_input,
+            fwd_bundle,
+            res,
+        )
+        .await;
     });
 
     if was_queued {

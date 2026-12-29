@@ -145,13 +145,26 @@ export function WorkflowTriggersSection(props: WorkflowTriggersSectionProps) {
             </If>
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <If when={Boolean(props.doc.schedule)}>
+            <If when={Boolean(props.doc.schedule || props.doc.preserved_frontmatter_blocks?.schedule)}>
               <Button
                 size="sm"
                 variant="ghost"
                 testID="wf-schedule-clear-btn"
                 label={L("Clear", "移除")}
-                onPress={() => props.onUpdateDoc((prev) => ({ ...prev, schedule: null }))}
+                onPress={() =>
+                  props.onUpdateDoc((prev) => {
+                    const nextBlocks = prev.preserved_frontmatter_blocks
+                      ? { ...prev.preserved_frontmatter_blocks }
+                      : undefined;
+                    if (nextBlocks) delete nextBlocks.schedule;
+                    return {
+                      ...prev,
+                      schedule: null,
+                      preserved_frontmatter_blocks:
+                        nextBlocks && Object.keys(nextBlocks).length > 0 ? nextBlocks : undefined,
+                    };
+                  })
+                }
               />
             </If>
             <Switch

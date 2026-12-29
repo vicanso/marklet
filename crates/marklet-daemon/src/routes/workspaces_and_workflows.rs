@@ -213,7 +213,12 @@ pub(super) async fn delete_workspace(
         let mut guard = state.self_panel_write_until.write().await;
         guard.retain(|(ws_id, _), _| ws_id != &id);
     }
-    state.autorun.refresh_watchers().await;
+    state
+        .autorun
+        .on_workflow_mutation(crate::WorkflowMutation::WorkspaceDeleted {
+            workspace_id: id.clone(),
+        })
+        .await;
     state.refresh_knowledge_watchers().await;
     Ok(Json(json!({ "deleted": id })))
 }

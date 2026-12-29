@@ -274,10 +274,18 @@ interface InternalRunWatchEntry {
   lastFeedbackFetchedKey: string;
   refresh(): Promise<void>;
   ensureFlowDoc(): void;
+  loadConversationAndFeedback(det: RunDetail | null, convRev: number): void;
+  dispose(): void;
+}
+
+interface InternalRunWatchEntryCreateResult {
+  entry: InternalRunWatchEntry;
+  dispose(): void;
 }
 
 export interface RunObserverRegistryDeps {
   daemon: DaemonPort;
+  getActiveWorkspaceId: () => string;
   getCachedDetail: (traceId: string) => RunDetail | null;
   onDetailLoaded: (detail: RunDetail) => void;
   getStreamingText: (traceId: string) => string;
@@ -387,8 +395,59 @@ export class RunObserverRegistry {
         const det = untracked(detailSig);
         if (!det || !entry.hydrateFlowDoc) return;
         const activeDetail = untracked(this.deps.getActiveWorkflowDetail);
-        if (activeDetail?.name === det.run.workflow_name && activeDetail.parsed) return;
+        if (
+          det.run.workspace_id === untracked(this.deps.getActiveWorkspaceId) &&
+          activeDetail?.name === det.run.workflow_name &&
+          activeDetail.parsed
+        ) {
+          return;
+        }
         this.scheduleWorkflowDocLoad(det.run.workspace_id, det.run.workflow_name);
+      },
+      loadConversationAndFeedback: (det: RunDetail | null, convRev: number) => {
+        if (!det || !active) return;
+        const run = det.run;
+        if (run.conversation_key) {
+          const convWf = run.conversation_owner || run.workflow_name;
+          const nextKey = `${run.workspace_id}:${convWf}:${run.conversation_key}:${convRev}`;
+          if (entry.lastTurnsKey !== nextKey) {
+            entry.lastTurnsKey = nextKey;
+            const seq = ++convSeq;
+            void depsRef.daemon
+              .call("conversations.get", {
+                workspaceId: run.workspace_id,
+                workflowName: convWf,
+                key: run.conversation_key,
+              })
+              .then((res) => {
+                if (!active || seq !== convSeq) return;
+                const turns = Array.isArray(res.turns) ? res.turns : [];
+                const filtered = turns.filter((t) => t.run_id !== run.trace_id);
+                priorTurnsSig.set(filtered);
+              })
+              .catch(() => {
+                if (!active || seq !== convSeq) return;
+                priorTurnsSig.set([]);
+              });
+          }
+        } else {
+          entry.lastTurnsKey = "";
+          convSeq += 1;
+          if (untracked(priorTurnsSig).length > 0) {
+            priorTurnsSig.set([]);
+          }
+        }
+
+        if (isTerminalRunStatus(run.status) && run.origin?.kind !== "eval") {
+          const fbKey = `${run.workspace_id}:${run.trace_id}:${run.status}`;
+          if (entry.lastFeedbackFetchedKey !== fbKey) {
+            entry.lastFeedbackFetchedKey = fbKey;
+            void depsRef.refreshRunFeedback(run.workspace_id, run.trace_id);
+          }
+        }
+      },
+      dispose: () => {
+        active = false;
       },
     };
     const depsRef = this.deps;
@@ -398,47 +457,6 @@ export class RunObserverRegistry {
     } else if (hydrateFlowDoc) {
       entry.ensureFlowDoc();
     }
-
-    // Reactive conversation turns & terminal feedback loader bound to this entry lifetime.
-    // Note: entry lives inside registry until ref count drops to 0 + grace TTL.
-    const loadConversationAndFeedback = (det: RunDetail | null, _convRev: number) => {
-      if (!det || !active) return;
-      const run = det.run;
-      if (run.conversation_key) {
-        const convWf = run.conversation_owner || run.workflow_name;
-        const nextKey = `${run.workspace_id}:${convWf}:${run.conversation_key}:${_convRev}`;
-        if (entry.lastTurnsKey !== nextKey) {
-          entry.lastTurnsKey = nextKey;
-          const seq = ++convSeq;
-          void depsRef.daemon
-            .call("conversations.get", {
-              workspaceId: run.workspace_id,
-              workflowName: convWf,
-              key: run.conversation_key,
-            })
-            .then((res) => {
-              if (!active || seq !== convSeq) return;
-              const turns = Array.isArray(res.turns) ? res.turns : [];
-              const filtered = turns.filter((t) => t.run_id !== run.trace_id);
-              priorTurnsSig.set(filtered);
-            })
-            .catch(() => {
-              if (!active || seq !== convSeq) return;
-              priorTurnsSig.set([]);
-            });
-        }
-      } else {
-        priorTurnsSig.set([]);
-      }
-
-      if (isTerminalRunStatus(run.status) && run.origin?.kind !== "eval") {
-        const fbKey = `${run.workspace_id}:${run.trace_id}:${run.status}`;
-        if (entry.lastFeedbackFetchedKey !== fbKey) {
-          entry.lastFeedbackFetchedKey = fbKey;
-          void depsRef.refreshRunFeedback(run.workspace_id, run.trace_id);
-        }
-      }
-    };
 
     return entry;
   }
@@ -485,7 +503,7 @@ export class RunObserverRegistry {
         const hydrate = shouldHydrateFlowDoc();
         const acquired = this.registry.acquire(tid, () => {
           const created = this.createEntry(tid, hydrate);
-          return { value: created, dispose: () => {} };
+          return { value: created, dispose: created.dispose };
         });
         if (hydrate && !acquired.value.hydrateFlowDoc) {
           acquired.value.hydrateFlowDoc = true;
@@ -504,6 +522,7 @@ export class RunObserverRegistry {
       const det = entry?.detail() ?? null;
       const convRev = this.deps.getConversationRevision();
       const hydrate = shouldHydrateFlowDoc();
+      this.deps.getActiveWorkspaceId();
       if (!entry || !det) return;
 
       if (hydrate) {
@@ -511,38 +530,7 @@ export class RunObserverRegistry {
         entry.ensureFlowDoc();
       }
 
-      const run = det.run;
-      if (run.conversation_key) {
-        const convWf = run.conversation_owner || run.workflow_name;
-        const nextKey = `${run.workspace_id}:${convWf}:${run.conversation_key}:${convRev}`;
-        if (entry.lastTurnsKey !== nextKey) {
-          entry.lastTurnsKey = nextKey;
-          void this.deps.daemon
-            .call("conversations.get", {
-              workspaceId: run.workspace_id,
-              workflowName: convWf,
-              key: run.conversation_key,
-            })
-            .then((res) => {
-              if (activeEntry() !== entry) return;
-              const turns = Array.isArray(res.turns) ? res.turns : [];
-              entry.priorTurns.set(turns.filter((t) => t.run_id !== run.trace_id));
-            })
-            .catch(() => {
-              if (activeEntry() === entry) entry.priorTurns.set([]);
-            });
-        }
-      } else if (untracked(entry.priorTurns).length > 0) {
-        entry.priorTurns.set([]);
-      }
-
-      if (isTerminalRunStatus(run.status) && run.origin?.kind !== "eval") {
-        const fbKey = `${run.workspace_id}:${run.trace_id}:${run.status}`;
-        if (entry.lastFeedbackFetchedKey !== fbKey) {
-          entry.lastFeedbackFetchedKey = fbKey;
-          void this.deps.refreshRunFeedback(run.workspace_id, run.trace_id);
-        }
-      }
+      entry.loadConversationAndFeedback(det, convRev);
     });
 
     const rawDetail = computed<RunDetail | null>(() => {
@@ -676,9 +664,14 @@ export class RunObserverRegistry {
       const d = rawDetail();
       if (!d) return null;
       const run = d.run;
+      const isActiveWs = run.workspace_id === this.deps.getActiveWorkspaceId();
       const activeDetail = this.deps.getActiveWorkflowDetail();
       let base: EditableWorkflowDoc | null = null;
-      if (activeDetail?.name === run.workflow_name && activeDetail.parsed) {
+      if (
+        isActiveWs &&
+        activeDetail?.name === run.workflow_name &&
+        activeDetail.parsed
+      ) {
         base = this.convertParsedCached(activeDetail.parsed, activeDetail.raw_markdown);
       } else {
         const key = `${run.workspace_id}:${run.workflow_name}`;
@@ -690,7 +683,7 @@ export class RunObserverRegistry {
       if (base) {
         return mergeRunStepsIntoWorkflowDoc(base, d);
       }
-      return buildFallbackWorkflowDoc(d, this.deps.getWorkflows());
+      return buildFallbackWorkflowDoc(d, isActiveWs ? this.deps.getWorkflows() : []);
     });
 
     const feedback = computed<FeedbackRecord[]>(() => {

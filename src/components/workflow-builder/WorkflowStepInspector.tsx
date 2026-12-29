@@ -63,6 +63,7 @@ const STEP_ADVANCED_DIAG_KEYS = [
   "tools",
   "workflows",
   "next",
+  "terminal",
   "on_error",
   "max_visits",
   "on_limit",
@@ -104,7 +105,12 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
     const map = diags();
     if (hasFieldErrors(map, STEP_ADVANCED_DIAG_KEYS)) return true;
     if (props.step.type === "tool" || props.step.type === "workflow") {
-      return hasFieldErrors(map, ["on", "cases"]);
+      const isDynamic =
+        Boolean(props.step.on) || Object.keys(props.step.cases ?? {}).length > 0;
+      return hasFieldErrors(
+        map,
+        isDynamic ? ["on", "cases", "tool", "workflow"] : ["on", "cases"],
+      );
     }
     return false;
   };

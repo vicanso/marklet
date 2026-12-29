@@ -486,3 +486,148 @@ steps:
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn agent_card_uses_public_url_unless_answering_lan_challenge_probe() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    let identity = load_or_init_identity(&home, Some("bob-proxy-agent")).unwrap();
+
+    std::fs::write(
+        gateway_file_path(&home),
+        r#"default_workspace: starter
+agent_id: "bob-proxy-agent"
+agent_name: "Bob Proxy"
+public_url: "https://proxy.example/bob"
+"#,
+    )
+    .unwrap();
+
+    let peer_dir = TempDir::new().unwrap();
+    let peer_alice = load_or_init_identity(peer_dir.path(), Some("peer-alice-probe")).unwrap();
+
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 30_000,
+    })
+    .await
+    .expect("daemon init");
+    state
+        .identity
+        .upsert_pki_entry(PkiAgentEntry {
+            agent_id: "peer-alice-probe".to_string(),
+            public_key: peer_alice.public_key_b64().to_string(),
+            status: PkiKeyStatus::Active,
+            display_name: None,
+            lan_urls: Vec::new(),
+            egress_hash: None,
+            updated_at: Some(Utc::now().timestamp_millis()),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    let (gw_addr, gw_handle) = start_gateway_server(state.clone(), "127.0.0.1", 0)
+        .await
+        .expect("gateway server");
+    let client = reqwest::Client::new();
+    let now = Utc::now().timestamp();
+
+    // Unprobed public cards must preserve the reverse-proxy `public_url` base.
+    let jwt1 =
+        sign_eddsa_jwt(&peer_alice, "bob-proxy-agent", b"", now, 30, Some("jti-pub-1")).unwrap();
+    let card_public: Value = client
+        .get(format!("http://{gw_addr}/.well-known/agent-card.json"))
+        .bearer_auth(&jwt1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(card_public["url"], json!("https://proxy.example/bob/a2a"));
+
+    let jwt2 =
+        sign_eddsa_jwt(&peer_alice, "bob-proxy-agent", b"", now, 30, Some("jti-pub-2")).unwrap();
+    let card_ws_public: Value = client
+        .get(format!(
+            "http://{gw_addr}/workspaces/starter/.well-known/agent-card.json"
+        ))
+        .bearer_auth(&jwt2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        card_ws_public["url"],
+        json!("https://proxy.example/bob/workspaces/starter/a2a")
+    );
+
+    // Direct LAN `?challenge=` probes must omit `public_url` so LAN peers get the direct `/a2a` path.
+    let jwt3 =
+        sign_eddsa_jwt(&peer_alice, "bob-proxy-agent", b"", now, 30, Some("jti-probe-1")).unwrap();
+    let probe_resp = client
+        .get(format!(
+            "http://{gw_addr}/.well-known/agent-card.json?challenge=lan-probe-1"
+        ))
+        .bearer_auth(&jwt3)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_resp.status(), 200);
+    let sig = probe_resp
+        .headers()
+        .get("x-marklet-probe-signature")
+        .expect("probe signature header")
+        .to_str()
+        .unwrap()
+        .to_string();
+    verify_probe_challenge(
+        identity.public_key_b64(),
+        "bob-proxy-agent",
+        "lan-probe-1",
+        &sig,
+    )
+    .expect("valid probe signature");
+    let card_probe: Value = probe_resp.json().await.unwrap();
+    assert_eq!(card_probe["url"], json!(format!("http://{gw_addr}/a2a")));
+
+    let jwt4 =
+        sign_eddsa_jwt(&peer_alice, "bob-proxy-agent", b"", now, 30, Some("jti-probe-2")).unwrap();
+    let ws_probe_resp = client
+        .get(format!(
+            "http://{gw_addr}/workspaces/starter/.well-known/agent-card.json?challenge=lan-probe-2"
+        ))
+        .bearer_auth(&jwt4)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_probe_resp.status(), 200);
+    let ws_sig = ws_probe_resp
+        .headers()
+        .get("x-marklet-probe-signature")
+        .expect("scoped probe signature header")
+        .to_str()
+        .unwrap()
+        .to_string();
+    verify_probe_challenge(
+        identity.public_key_b64(),
+        "bob-proxy-agent",
+        "lan-probe-2",
+        &ws_sig,
+    )
+    .expect("valid scoped probe signature");
+    let card_ws_probe: Value = ws_probe_resp.json().await.unwrap();
+    assert_eq!(
+        card_ws_probe["url"],
+        json!(format!("http://{gw_addr}/workspaces/starter/a2a"))
+    );
+
+    gw_handle.abort();
+    state.shutdown().await;
+}

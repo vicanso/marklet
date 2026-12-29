@@ -205,7 +205,7 @@ export function WorkflowTokenBudgetSection(props: WorkflowTokenBudgetSectionProp
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
             <If
-              when={Boolean(props.doc.token_budget)}
+              when={Boolean(props.doc.token_budget || props.doc.preserved_frontmatter_blocks?.token_budget)}
               else={
                 <If when={Boolean(props.budgetStatus?.inherited)}>
                   <Button
@@ -232,7 +232,20 @@ export function WorkflowTokenBudgetSection(props: WorkflowTokenBudgetSectionProp
                 variant="ghost"
                 testID="wf-token-budget-clear-btn"
                 label={L("Use default", "恢复工作区默认")}
-                onPress={() => props.onUpdateDoc((prev) => ({ ...prev, token_budget: null }))}
+                onPress={() =>
+                  props.onUpdateDoc((prev) => {
+                    const nextBlocks = prev.preserved_frontmatter_blocks
+                      ? { ...prev.preserved_frontmatter_blocks }
+                      : undefined;
+                    if (nextBlocks) delete nextBlocks.token_budget;
+                    return {
+                      ...prev,
+                      token_budget: null,
+                      preserved_frontmatter_blocks:
+                        nextBlocks && Object.keys(nextBlocks).length > 0 ? nextBlocks : undefined,
+                    };
+                  })
+                }
               />
             </If>
             <Switch

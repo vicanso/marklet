@@ -61,35 +61,44 @@ fn validate_branch_fallthrough(
                 }
                 break;
             }
+            let in_parallel = step
+                .parallel
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
             if cursor + 1 >= wf.steps.len() {
-                sink.step(step)
-                    .err(
-                        "next",
-                        "BRANCH_FALLTHROUGH_RISK",
-                        format!(
-                            "Branch step chain ending at `{}` must explicitly set `terminal: true` or `next: <step_id>`",
-                            step.id
-                        ),
-                    )
-                    .with_fix(DiagnosticQuickFix::SetTerminal {
+                let mut step_diag = sink.step(step);
+                let diag = step_diag.err(
+                    "next",
+                    "BRANCH_FALLTHROUGH_RISK",
+                    format!(
+                        "Branch step chain ending at `{}` must explicitly set `terminal: true` or `next: <step_id>`",
+                        step.id
+                    ),
+                );
+                if !in_parallel {
+                    diag.with_fix(DiagnosticQuickFix::SetTerminal {
                         step_id: step.id.clone(),
                     });
+                }
                 break;
             }
             let next_step = &wf.steps[cursor + 1];
             if branch_targets.contains(&next_step.id) {
-                sink.step(step)
-                    .err(
-                        "next",
-                        "BRANCH_FALLTHROUGH_RISK",
-                        format!(
-                            "Step `{}` in branch target `{target_id}` would fall through into sibling branch `{}`; add `terminal: true` or `next: <step_id>`",
-                            step.id, next_step.id
-                        ),
-                    )
-                    .with_fix(DiagnosticQuickFix::SetTerminal {
+                let mut step_diag = sink.step(step);
+                let diag = step_diag.err(
+                    "next",
+                    "BRANCH_FALLTHROUGH_RISK",
+                    format!(
+                        "Step `{}` in branch target `{target_id}` would fall through into sibling branch `{}`; add `terminal: true` or `next: <step_id>`",
+                        step.id, next_step.id
+                    ),
+                );
+                if !in_parallel {
+                    diag.with_fix(DiagnosticQuickFix::SetTerminal {
                         step_id: step.id.clone(),
                     });
+                }
                 break;
             }
             cursor += 1;

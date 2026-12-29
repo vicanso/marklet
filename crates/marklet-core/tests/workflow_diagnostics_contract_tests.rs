@@ -305,3 +305,54 @@ Check {{context.ghost_step}} before replying.
     assert_eq!(bad_ctx.field.as_deref(), Some("prompt"));
     assert_eq!(bad_ctx.line, expected_prompt_line);
 }
+
+#[test]
+fn parallel_branch_fallthrough_omits_invalid_set_terminal_quick_fix() {
+    let md = r#"---
+name: parallel_branch_fallthrough
+model: mock-smart
+steps:
+  - id: route
+    type: branch
+    on: "{{input.flag}}"
+    cases:
+      yes: par_a
+      default: fallback
+  - id: par_a
+    type: llm
+    parallel: grp
+  - id: par_b
+    type: llm
+    parallel: grp
+  - id: fallback
+    type: end
+---
+
+## par_a
+A
+
+## par_b
+B
+
+## fallback
+Done
+"#;
+    let wf = parse_workflow_markdown(md).expect("valid workflow syntax");
+    let mut reg_models = HashSet::new();
+    reg_models.insert("mock-smart".to_string());
+    let diags = WorkspaceSnapshot::in_memory()
+        .with_models(reg_models)
+        .check_workflow(&wf);
+
+    let fallthrough = assert_diag(&diags, "BRANCH_FALLTHROUGH_RISK");
+    assert_eq!(
+        fallthrough.target,
+        DiagnosticTarget::Step {
+            step_id: "par_b".to_string()
+        }
+    );
+    assert_eq!(
+        fallthrough.fix, None,
+        "parallel group member must not suggest SetTerminal quick fix"
+    );
+}

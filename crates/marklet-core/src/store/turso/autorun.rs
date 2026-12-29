@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -153,11 +153,12 @@ impl TursoStore {
         Ok(val.unwrap_or(0) != 0)
     }
 
-    /// Atomically evaluates and persists Auto-run failure streak / suspension transitions when a
-    /// non-sandbox top-level Run reaches a terminal status (ADR-0016).
-    pub async fn apply_run_terminal_autorun_transition(
+    /// Atomically evaluates and persists Auto-run failure streak / suspension transitions at `now_utc`
+    /// when a non-sandbox top-level Run reaches a terminal status (ADR-0016).
+    pub async fn apply_run_terminal_autorun_transition_at(
         &self,
         run: &RunRecord,
+        now_utc: DateTime<Utc>,
     ) -> Result<AutorunTerminalOutcome, String> {
         // Only top-level Runs affect Auto-run failure streak or suspension.
         if run.parent_trace_id.is_some() {
@@ -172,6 +173,7 @@ impl TursoStore {
             return Ok(AutorunTerminalOutcome::default());
         }
 
+        let now_utc_str = now_utc.to_rfc3339();
         let conn = self.conn.lock().await;
         let existing = query_optional(
             &conn,
@@ -195,8 +197,10 @@ impl TursoStore {
                     let newly_suspended =
                         !was_suspended && next_failures >= AUTO_RUN_SUSPENSION_THRESHOLD;
                     let next_suspended = was_suspended || newly_suspended;
-                    let now_utc = Utc::now().to_rfc3339();
-                    let failure_at = run.finished_at.clone().unwrap_or_else(|| now_utc.clone());
+                    let failure_at = run
+                        .finished_at
+                        .clone()
+                        .unwrap_or_else(|| now_utc_str.clone());
                     let next_suspended_at = if newly_suspended {
                         Some(failure_at.clone())
                     } else {
@@ -212,7 +216,7 @@ impl TursoStore {
                         last_failure_trace_id: Some(run.trace_id.clone()),
                         last_failure_error: run.error.clone(),
                         last_failure_at: Some(failure_at),
-                        updated_at: now_utc,
+                        updated_at: now_utc_str,
                     };
 
                     conn.execute(
@@ -254,105 +258,114 @@ impl TursoStore {
                 }
                 RunStatus::Completed => {
                     // Only reset an active (non-suspended) failure streak; an automatic Run never lifts suspension.
-                    if let Some(prev) = existing {
-                        if !prev.suspended && has_non_zero_failure_state(&prev) {
-                            let now_utc = Utc::now().to_rfc3339();
-                            let next_state = WorkflowAutorunState {
-                                workspace_id: run.workspace_id.clone(),
-                                workflow_name: run.workflow_name.clone(),
-                                consecutive_failures: 0,
-                                suspended: false,
-                                suspended_at: None,
-                                last_failure_trace_id: None,
-                                last_failure_error: None,
-                                last_failure_at: None,
-                                updated_at: now_utc,
-                            };
-                            conn.execute(
-                                "UPDATE workflow_autorun_state
-                                 SET consecutive_failures = 0,
-                                     last_failure_trace_id = NULL,
-                                     last_failure_error = NULL,
-                                     last_failure_at = NULL,
-                                     updated_at = ?3
-                                 WHERE workspace_id = ?1 AND workflow_name = ?2",
-                                params![
-                                    next_state.workspace_id.as_str(),
-                                    next_state.workflow_name.as_str(),
-                                    next_state.updated_at.as_str()
-                                ],
-                            )
-                            .await
-                            .map_err(|e| e.to_string())?;
-                            return Ok(AutorunTerminalOutcome {
-                                streak_transition: None,
-                                state_changed: Some(next_state),
-                            });
-                        }
+                    if let Some(prev) = existing
+                        && !prev.suspended
+                        && has_non_zero_failure_state(&prev)
+                    {
+                        let next_state = WorkflowAutorunState {
+                            workspace_id: run.workspace_id.clone(),
+                            workflow_name: run.workflow_name.clone(),
+                            consecutive_failures: 0,
+                            suspended: false,
+                            suspended_at: None,
+                            last_failure_trace_id: None,
+                            last_failure_error: None,
+                            last_failure_at: None,
+                            updated_at: now_utc_str,
+                        };
+                        conn.execute(
+                            "UPDATE workflow_autorun_state
+                             SET consecutive_failures = 0,
+                                 last_failure_trace_id = NULL,
+                                 last_failure_error = NULL,
+                                 last_failure_at = NULL,
+                                 updated_at = ?3
+                             WHERE workspace_id = ?1 AND workflow_name = ?2",
+                            params![
+                                next_state.workspace_id.as_str(),
+                                next_state.workflow_name.as_str(),
+                                next_state.updated_at.as_str()
+                            ],
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        return Ok(AutorunTerminalOutcome {
+                            streak_transition: None,
+                            state_changed: Some(next_state),
+                        });
                     }
                     return Ok(AutorunTerminalOutcome::default());
                 }
-                // Rejected (including Approval Gate expiry) and Cancelled never mutate failure streak.
-                RunStatus::Rejected | RunStatus::Cancelled | _ => {
+                // Rejected (including Approval Gate expiry), Cancelled, and non-terminal statuses never mutate failure streak.
+                _ => {
                     return Ok(AutorunTerminalOutcome::default());
                 }
             }
         }
 
         // Manual Run -> Completed lifts Auto-run Suspension and resets failure streak + schedule clocks.
-        if is_manual && run.status == RunStatus::Completed {
-            if let Some(prev) = existing {
-                if prev.suspended || has_non_zero_failure_state(&prev) {
-                    let now_utc = Utc::now().to_rfc3339();
-                    let next_state = WorkflowAutorunState {
-                        workspace_id: run.workspace_id.clone(),
-                        workflow_name: run.workflow_name.clone(),
-                        consecutive_failures: 0,
-                        suspended: false,
-                        suspended_at: None,
-                        last_failure_trace_id: None,
-                        last_failure_error: None,
-                        last_failure_at: None,
-                        updated_at: now_utc,
-                    };
-                    conn.execute(
-                        "UPDATE workflow_autorun_state
-                         SET consecutive_failures = 0,
-                             suspended = 0,
-                             suspended_at = NULL,
-                             last_failure_trace_id = NULL,
-                             last_failure_error = NULL,
-                             last_failure_at = NULL,
-                             updated_at = ?3
-                         WHERE workspace_id = ?1 AND workflow_name = ?2",
-                        params![
-                            next_state.workspace_id.as_str(),
-                            next_state.workflow_name.as_str(),
-                            next_state.updated_at.as_str()
-                        ],
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    if prev.suspended {
-                        conn.execute(
-                            "DELETE FROM schedule_rule_state WHERE workspace_id = ?1 AND workflow_name = ?2",
-                            params![
-                                next_state.workspace_id.as_str(),
-                                next_state.workflow_name.as_str()
-                            ],
-                        )
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    }
-                    return Ok(AutorunTerminalOutcome {
-                        streak_transition: None,
-                        state_changed: Some(next_state),
-                    });
-                }
+        if is_manual
+            && run.status == RunStatus::Completed
+            && let Some(prev) = existing
+            && (prev.suspended || has_non_zero_failure_state(&prev))
+        {
+            let next_state = WorkflowAutorunState {
+                workspace_id: run.workspace_id.clone(),
+                workflow_name: run.workflow_name.clone(),
+                consecutive_failures: 0,
+                suspended: false,
+                suspended_at: None,
+                last_failure_trace_id: None,
+                last_failure_error: None,
+                last_failure_at: None,
+                updated_at: now_utc_str,
+            };
+            conn.execute(
+                "UPDATE workflow_autorun_state
+                 SET consecutive_failures = 0,
+                     suspended = 0,
+                     suspended_at = NULL,
+                     last_failure_trace_id = NULL,
+                     last_failure_error = NULL,
+                     last_failure_at = NULL,
+                     updated_at = ?3
+                 WHERE workspace_id = ?1 AND workflow_name = ?2",
+                params![
+                    next_state.workspace_id.as_str(),
+                    next_state.workflow_name.as_str(),
+                    next_state.updated_at.as_str()
+                ],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            if prev.suspended {
+                conn.execute(
+                    "DELETE FROM schedule_rule_state WHERE workspace_id = ?1 AND workflow_name = ?2",
+                    params![
+                        next_state.workspace_id.as_str(),
+                        next_state.workflow_name.as_str()
+                    ],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
             }
+            return Ok(AutorunTerminalOutcome {
+                streak_transition: None,
+                state_changed: Some(next_state),
+            });
         }
 
         Ok(AutorunTerminalOutcome::default())
+    }
+
+    /// Atomically evaluates and persists Auto-run failure streak / suspension transitions when a
+    /// non-sandbox top-level Run reaches a terminal status (ADR-0016).
+    pub async fn apply_run_terminal_autorun_transition(
+        &self,
+        run: &RunRecord,
+    ) -> Result<AutorunTerminalOutcome, String> {
+        self.apply_run_terminal_autorun_transition_at(run, Utc::now())
+            .await
     }
 
     /// Explicitly lifts Auto-run Suspension, resets failure counters, and clears `schedule_rule_state`
@@ -433,6 +446,77 @@ impl TursoStore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Deletes all persisted schedule rule clocks, Auto-run state, and skip logs for `workspace_id`.
+    pub async fn delete_workspace_autorun_state(&self, workspace_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "DELETE FROM schedule_rule_state WHERE workspace_id = ?1",
+            params![workspace_id],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM workflow_autorun_state WHERE workspace_id = ?1",
+            params![workspace_id],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM trigger_skip_events WHERE workspace_id = ?1",
+            params![workspace_id],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Prunes persisted schedule rule clocks, Auto-run state, and skip logs for workflows in
+    /// `workspace_id` that are absent from `keep_names`.
+    pub async fn prune_workspace_missing_workflows(
+        &self,
+        workspace_id: &str,
+        keep_names: &HashSet<String>,
+    ) -> Result<(), String> {
+        if keep_names.is_empty() {
+            return self.delete_workspace_autorun_state(workspace_id).await;
+        }
+        let conn = self.conn.lock().await;
+        let existing_wfs = query_all(
+            &conn,
+            "SELECT DISTINCT workflow_name FROM schedule_rule_state WHERE workspace_id = ?1
+             UNION
+             SELECT DISTINCT workflow_name FROM workflow_autorun_state WHERE workspace_id = ?1
+             UNION
+             SELECT DISTINCT workflow_name FROM trigger_skip_events WHERE workspace_id = ?1",
+            params![workspace_id],
+            |row| row_str(row, 0),
+        )
+        .await?;
+        for wf in existing_wfs {
+            if !keep_names.contains(&wf) {
+                conn.execute(
+                    "DELETE FROM schedule_rule_state WHERE workspace_id = ?1 AND workflow_name = ?2",
+                    params![workspace_id, wf.as_str()],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "DELETE FROM workflow_autorun_state WHERE workspace_id = ?1 AND workflow_name = ?2",
+                    params![workspace_id, wf.as_str()],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "DELETE FROM trigger_skip_events WHERE workspace_id = ?1 AND workflow_name = ?2",
+                    params![workspace_id, wf.as_str()],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+        }
         Ok(())
     }
 

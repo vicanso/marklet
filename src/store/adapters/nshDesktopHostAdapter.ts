@@ -1,4 +1,4 @@
-import { type ImageAsset, Notifications, UrlScheme } from "nsh";
+import { type ImageAsset, Notifications, openUrl, UrlScheme } from "nsh";
 import {
   Application,
   FileDialog,
@@ -144,6 +144,10 @@ export function createNshDesktopHostAdapter(opts?: NshDesktopHostOptions): Deskt
     setWindowAlwaysOnTop(windowId: string, alwaysOnTop: boolean): void {
       if (!desktopAvailable) return;
       Window.get(windowId)?.set({ level: alwaysOnTop ? "floating" : "normal" });
+    },
+
+    openExternalUrl(url: string): void {
+      void openUrl(url).catch(() => {});
     },
 
     async pickWorkspaceDirectory(title?: string): Promise<string | null> {

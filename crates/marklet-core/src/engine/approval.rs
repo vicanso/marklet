@@ -867,22 +867,13 @@ impl ApprovalBroker {
         Ok(updated)
     }
 
-    pub async fn cancel_for_trace(&self, trace_id: &str) {
-        self.human_inputs.cancel_for_trace(trace_id).await;
-
-        let Ok(pending_rows) = self.store.list_pending_approvals().await else {
-            return;
-        };
-        let matching: Vec<ApprovalRequestRecord> = pending_rows
-            .into_iter()
-            .filter(|row| row.trace_id == trace_id)
-            .collect();
-        if matching.is_empty() {
+    async fn expire_cancelled_approvals(&self, rows: Vec<ApprovalRequestRecord>) {
+        if rows.is_empty() {
             return;
         }
         let decided_at = Utc::now().to_rfc3339();
         let reason = "Run cancelled".to_string();
-        for mut row in matching {
+        for mut row in rows {
             let entry = {
                 let mut guard = self.pending.lock().expect("approval mutex");
                 guard.remove(&row.approval_id)
@@ -914,5 +905,47 @@ impl ApprovalBroker {
                 .events_tx
                 .send(RunEvent::ApprovalResolved { approval: row });
         }
+    }
+
+    /// Cancels a single pending approval gate by `approval_id` without disturbing sibling gates.
+    pub async fn cancel_approval_id(&self, approval_id: &str) {
+        let Ok(Some(row)) = self.store.get_approval(approval_id).await else {
+            return;
+        };
+        if row.status == ApprovalStatus::Pending {
+            self.expire_cancelled_approvals(vec![row]).await;
+        }
+    }
+
+    /// Cancels pending approval gate(s) matching `(trace_id, call_position)` without disturbing
+    /// concurrent sibling gates on the same trace.
+    pub async fn cancel_for_trace_position(&self, trace_id: &str, call_position: &str) {
+        let Ok(pending_rows) = self
+            .store
+            .list_pending_approvals_with_position_for_trace(trace_id)
+            .await
+        else {
+            return;
+        };
+        let matching: Vec<ApprovalRequestRecord> = pending_rows
+            .into_iter()
+            .filter_map(|(row, pos_opt)| {
+                (pos_opt.as_deref() == Some(call_position)).then_some(row)
+            })
+            .collect();
+        self.expire_cancelled_approvals(matching).await;
+    }
+
+    pub async fn cancel_for_trace(&self, trace_id: &str) {
+        self.human_inputs.cancel_for_trace(trace_id).await;
+
+        let Ok(pending_rows) = self.store.list_pending_approvals().await else {
+            return;
+        };
+        let matching: Vec<ApprovalRequestRecord> = pending_rows
+            .into_iter()
+            .filter(|row| row.trace_id == trace_id)
+            .collect();
+        self.expire_cancelled_approvals(matching).await;
     }
 }

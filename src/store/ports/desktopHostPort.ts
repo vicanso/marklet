@@ -29,6 +29,7 @@ export interface DesktopHostPort {
   closeNotification(id: string): void;
   focusWindow(windowId: string): void;
   setWindowAlwaysOnTop(windowId: string, alwaysOnTop: boolean): void;
+  openExternalUrl(url: string): void;
   pickWorkspaceDirectory(title?: string): Promise<string | null>;
   setGlobalShortcut(shortcut: string | null, onTrigger: () => void): () => void;
   quitApp(): void;

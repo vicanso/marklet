@@ -911,6 +911,9 @@ pub(super) fn rewrite_tool_calls_sources(
     for tc in calls {
         tc.output_summary = rewrite_source_ids_in_str(&tc.output_summary, replacements);
         rewrite_source_ids_in_value(&mut tc.arguments, replacements);
+        if let Some(rp) = &mut tc.result_preview {
+            rewrite_source_ids_in_value(rp, replacements);
+        }
         for src in &mut tc.sources {
             src.id = rewrite_source_ids_in_str(&src.id, replacements);
         }
@@ -938,5 +941,9 @@ pub(super) fn rewrite_action_outcome_sources(
     }
     if let Some(lo) = &mut out.last_output {
         *lo = rewrite_source_ids_in_str(lo, replacements);
+    }
+    for c in &mut out.citations {
+        c.id = rewrite_source_ids_in_str(&c.id, replacements);
+        c.source.id = rewrite_source_ids_in_str(&c.source.id, replacements);
     }
 }

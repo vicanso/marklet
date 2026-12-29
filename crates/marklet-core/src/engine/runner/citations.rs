@@ -14,13 +14,15 @@ pub(super) const CITATION_SYSTEM_PROMPT: &str =
 
 fn citation_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\[S(\d+)\]").expect("valid citation regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"\[(S\d+|__MARKLET_SRC_\d+_\d+__)\]").expect("valid citation regex")
+    })
 }
 
 fn scan_text_markers(text: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
     for cap in citation_regex().captures_iter(text) {
-        if let Some(digits) = cap.get(1) {
-            let id = format!("S{}", digits.as_str());
+        if let Some(id_match) = cap.get(1) {
+            let id = id_match.as_str().to_string();
             if seen.insert(id.clone()) {
                 out.push(id);
             }
@@ -76,6 +78,9 @@ pub(super) fn verify_step_citations(
     let mut known: HashMap<String, SourceRecord> = HashMap::new();
     for src in source_session.recorded_sources() {
         known.insert(src.id.clone(), src);
+    }
+    for src in source_session.pending_buffered_sources() {
+        known.entry(src.id.clone()).or_insert(src);
     }
     for tc in local_tool_calls {
         for src in &tc.sources {

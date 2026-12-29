@@ -83,15 +83,18 @@ impl AutorunEngine {
         )
         .await;
 
-        let checked_mono = self.clock.now_mono();
-        let mut cache = self.network_eval_cache.write().await;
-        if cache.last_interfaces.as_slice() != interfaces {
-            cache.entries.clear();
-            cache.last_interfaces = interfaces.to_vec();
+        let current_interfaces = self.probe.list_interfaces();
+        if current_interfaces.as_slice() == interfaces {
+            let checked_mono = self.clock.now_mono();
+            let mut cache = self.network_eval_cache.write().await;
+            if cache.last_interfaces.as_slice() != interfaces {
+                cache.entries.clear();
+                cache.last_interfaces = interfaces.to_vec();
+            }
+            cache
+                .entries
+                .insert(name.to_string(), (checked_mono, entry.clone(), result.clone()));
         }
-        cache
-            .entries
-            .insert(name.to_string(), (checked_mono, entry.clone(), result.clone()));
         (result, false)
     }
 
@@ -390,6 +393,7 @@ impl AutorunEngine {
 
         if cache_as_saved
             && let Some(key) = target_name
+            && self.probe.list_interfaces().as_slice() == interfaces.as_slice()
         {
             let checked_mono = self.clock.now_mono();
             let mut cache = self.network_eval_cache.write().await;

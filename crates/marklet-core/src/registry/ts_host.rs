@@ -13,7 +13,9 @@ use tokio_util::sync::CancellationToken;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::ToolConfig;
 
-use super::bash::{read_pipe_streaming, truncate_chars, ToolExecOutcome};
+use super::bash::{
+    drain_pipe_readers, truncate_chars, PipeReaderTask, ToolExecOutcome, PIPE_DRAIN_TIMEOUT,
+};
 use super::ts::{
     detect_ts_host_runtime, find_in_effective_path, format_output_value, load_ts_source,
     resolve_tool_env, resolve_ts_host_runtime, TsExecContext, TsExecResult,
@@ -462,24 +464,13 @@ pub(super) async fn execute_ts_host_detailed(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let redactor_out = redactor.clone();
-    let sink_out = stream_sink.clone();
-    let mut stdout_task = tokio::spawn(async move {
-        match stdout_pipe {
-            Some(p) => {
-                read_pipe_streaming(p, Some(redactor_out), sink_out, Some(RESULT_MARKER)).await
-            }
-            None => Vec::new(),
-        }
-    });
-    let redactor_err = redactor.clone();
-    let sink_err = stream_sink;
-    let mut stderr_task = tokio::spawn(async move {
-        match stderr_pipe {
-            Some(p) => read_pipe_streaming(p, Some(redactor_err), sink_err, None).await,
-            None => Vec::new(),
-        }
-    });
+    let stdout_task = PipeReaderTask::spawn(
+        stdout_pipe,
+        Some(redactor.clone()),
+        stream_sink.clone(),
+        Some(RESULT_MARKER),
+    );
+    let stderr_task = PipeReaderTask::spawn(stderr_pipe, Some(redactor.clone()), stream_sink, None);
 
     let timeout_dur = Duration::from_millis(config.timeout_ms.max(100));
     let timeout_sleep = tokio::time::sleep(timeout_dur);
@@ -505,49 +496,46 @@ pub(super) async fn execute_ts_host_detailed(
         _ = &mut cancel_fut => WaitReason::Cancelled,
     };
 
-    let mut timed_out_hard = false;
-    let status_res = match wait_reason {
-        WaitReason::Exited(res) => Some(res),
-        WaitReason::TimedOut | WaitReason::Cancelled => {
+    enum WaitOutcome {
+        Exited(Result<std::process::ExitStatus, std::io::Error>),
+        TimedOutGraceful(Result<std::process::ExitStatus, std::io::Error>),
+        TimedOutHard,
+        CancelledGraceful(Result<std::process::ExitStatus, std::io::Error>),
+        CancelledHard,
+    }
+
+    let wait_outcome = match wait_reason {
+        WaitReason::Exited(res) => WaitOutcome::Exited(res),
+        WaitReason::TimedOut => {
             if let Some(pid) = child.id() {
                 send_sigterm(pid);
             }
             match tokio::time::timeout(Duration::from_millis(200), child.wait()).await {
-                Ok(res) => Some(res),
+                Ok(res) => WaitOutcome::TimedOutGraceful(res),
                 Err(_) => {
-                    timed_out_hard = true;
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    None
+                    WaitOutcome::TimedOutHard
+                }
+            }
+        }
+        WaitReason::Cancelled => {
+            if let Some(pid) = child.id() {
+                send_sigterm(pid);
+            }
+            match tokio::time::timeout(Duration::from_millis(200), child.wait()).await {
+                Ok(res) => WaitOutcome::CancelledGraceful(res),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    WaitOutcome::CancelledHard
                 }
             }
         }
     };
 
-    let (stdout_bytes, stderr_bytes) = if timed_out_hard {
-        let out = tokio::time::timeout(Duration::from_millis(200), &mut stdout_task)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_else(|| {
-                stdout_task.abort();
-                Vec::new()
-            });
-        let err = tokio::time::timeout(Duration::from_millis(200), &mut stderr_task)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_else(|| {
-                stderr_task.abort();
-                Vec::new()
-            });
-        (out, err)
-    } else {
-        (
-            stdout_task.await.unwrap_or_default(),
-            stderr_task.await.unwrap_or_default(),
-        )
-    };
+    let (stdout_bytes, stderr_bytes) =
+        drain_pipe_readers(stdout_task, stderr_task, PIPE_DRAIN_TIMEOUT).await;
     let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
     let logs: Vec<String> = stderr
@@ -556,7 +544,7 @@ pub(super) async fn execute_ts_host_detailed(
         .filter(|l| !l.is_empty())
         .collect();
 
-    if timed_out_hard {
+    if matches!(wait_outcome, WaitOutcome::TimedOutHard) {
         return finish(
             ToolExecOutcome::Error(format!(
                 "ts host tool `{}` timed out after {}ms",
@@ -566,7 +554,21 @@ pub(super) async fn execute_ts_host_detailed(
         );
     }
 
-    if let Some(Err(e)) = status_res {
+    if matches!(wait_outcome, WaitOutcome::CancelledHard) {
+        return finish(
+            ToolExecOutcome::Error(format!("ts host tool `{}` was cancelled", config.name)),
+            logs,
+        );
+    }
+
+    let (status_res, was_timed_out, was_cancelled) = match wait_outcome {
+        WaitOutcome::Exited(res) => (res, false, false),
+        WaitOutcome::TimedOutGraceful(res) => (res, true, false),
+        WaitOutcome::CancelledGraceful(res) => (res, false, true),
+        WaitOutcome::TimedOutHard | WaitOutcome::CancelledHard => unreachable!(),
+    };
+
+    if let Err(e) = &status_res {
         return finish(
             ToolExecOutcome::Error(format!("ts host tool `{}` failed: {e}", config.name)),
             logs,
@@ -593,11 +595,27 @@ pub(super) async fn execute_ts_host_detailed(
         }
     }
 
+    if was_timed_out {
+        return finish(
+            ToolExecOutcome::Error(format!(
+                "ts host tool `{}` timed out after {}ms",
+                config.name, config.timeout_ms
+            )),
+            logs,
+        );
+    }
+    if was_cancelled {
+        return finish(
+            ToolExecOutcome::Error(format!("ts host tool `{}` was cancelled", config.name)),
+            logs,
+        );
+    }
+
     let detail = if !stderr.trim().is_empty() {
         stderr.trim().to_string()
     } else if !stdout.trim().is_empty() {
         stdout.trim().to_string()
-    } else if let Some(Ok(status)) = status_res {
+    } else if let Ok(status) = status_res {
         format!("exited with status {status}")
     } else {
         "ts host tool exited without output".to_string()

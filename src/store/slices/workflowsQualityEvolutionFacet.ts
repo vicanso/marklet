@@ -96,6 +96,7 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
   let evolveSeq = 0;
   let revisionsSeq = 0;
   let workflowOpenSeq = 0;
+  let validateSeq = 0;
   let draftRevision = 0;
   const editorLocal = createWorkflowEditorLocalState();
   const fetchedTriggersByKey = signal<Record<string, TriggerConfig[]>>({});
@@ -104,6 +105,7 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
   const refreshWorkflows = async (wsId: string = untracked(deps.getActiveWorkspaceId)) => {
     if (!wsId) return [];
     const res = await deps.daemon.call("workflows.list", { workspaceId: wsId });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return res.workflows ?? [];
     workflows.set(res.workflows ?? []);
     return res.workflows ?? [];
   };
@@ -117,6 +119,7 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
       untracked(selectedWorkflowName) !== name || untracked(deps.getActiveWorkspaceId) !== wsId;
     const revAtStart = draftRevision;
     const seq = ++workflowOpenSeq;
+    validateSeq += 1;
     selectedWorkflowName.set(name);
     const res = await deps.daemon.call("workflows.get", { workspaceId: wsId, name });
     if (seq !== workflowOpenSeq) return res.workflow;
@@ -138,6 +141,8 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
   };
 
   const closeWorkflowEditor = () => {
+    workflowOpenSeq += 1;
+    validateSeq += 1;
     batch(() => {
       selectedWorkflowName.set(null);
       selectedWorkflow.set(null);
@@ -151,20 +156,26 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
     content: string,
     name?: string,
     wsId: string = untracked(deps.getActiveWorkspaceId),
+    opts?: { updateActiveState?: boolean },
   ): Promise<WorkflowDetail> => {
+    const updateActiveState = opts?.updateActiveState ?? true;
     const expectedName = name ?? untracked(selectedWorkflowName) ?? undefined;
+    const seq = updateActiveState ? ++validateSeq : validateSeq;
     const res = await deps.daemon.call("workflows.validate", {
       workspaceId: wsId,
       content,
       name: expectedName,
     });
-    batch(() => {
-      workflowDiagnostics.set(res.workflow.diagnostics ?? []);
-      if (
-        expectedName &&
-        untracked(selectedWorkflowName) === expectedName &&
-        wsId === untracked(deps.getActiveWorkspaceId)
-      ) {
+    if (!updateActiveState || seq !== validateSeq) {
+      return res.workflow;
+    }
+    if (
+      expectedName &&
+      untracked(selectedWorkflowName) === expectedName &&
+      wsId === untracked(deps.getActiveWorkspaceId)
+    ) {
+      batch(() => {
+        workflowDiagnostics.set(res.workflow.diagnostics ?? []);
         const prev = untracked(selectedWorkflow);
         selectedWorkflow.set({
           ...res.workflow,
@@ -173,8 +184,8 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
           token_budget_status: res.workflow.token_budget_status ?? prev?.token_budget_status,
           autorun_state: res.workflow.autorun_state ?? prev?.autorun_state,
         });
-      }
-    });
+      });
+    }
     return res.workflow;
   };
 
@@ -192,9 +203,17 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
       return;
     }
 
+    const openSeqAtStart = workflowOpenSeq;
+    const valSeqAtStart = validateSeq;
     try {
       const res = await deps.daemon.call("workflows.get", { workspaceId: wsId, name: curName });
-      if (wsId !== untracked(deps.getActiveWorkspaceId)) return;
+      if (
+        wsId !== untracked(deps.getActiveWorkspaceId) ||
+        workflowOpenSeq !== openSeqAtStart ||
+        validateSeq !== valSeqAtStart
+      ) {
+        return;
+      }
       const latest = untracked(selectedWorkflow);
       if (
         !latest ||
@@ -244,14 +263,17 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
       content,
     });
     await refreshWorkflows(wsId);
-    batch(() => {
-      chooserOpen.set(false);
-      selectedWorkflowName.set(res.workflow.name);
-      selectedWorkflow.set(res.workflow);
-      workflowDraft.set(res.workflow.raw_markdown ?? "");
-      workflowDiagnostics.set(res.workflow.diagnostics ?? []);
-    });
-    void deps.refreshSchedules(wsId);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      validateSeq += 1;
+      batch(() => {
+        chooserOpen.set(false);
+        selectedWorkflowName.set(res.workflow.name);
+        selectedWorkflow.set(res.workflow);
+        workflowDraft.set(res.workflow.raw_markdown ?? "");
+        workflowDiagnostics.set(res.workflow.diagnostics ?? []);
+      });
+      void deps.refreshSchedules(wsId);
+    }
     pushToast({
       title: L(`Created ${res.workflow.file_name}`, `已创建 ${res.workflow.file_name}`),
       tone: "success",
@@ -269,14 +291,17 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
       name,
       content,
     });
-    batch(() => {
-      selectedWorkflowName.set(res.workflow.name);
-      selectedWorkflow.set(res.workflow);
-      workflowDraft.set(res.workflow.raw_markdown ?? content);
-      workflowDiagnostics.set(res.workflow.diagnostics ?? []);
-    });
-    await refreshWorkflows(wsId);
-    void deps.refreshSchedules(wsId);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      validateSeq += 1;
+      batch(() => {
+        selectedWorkflowName.set(res.workflow.name);
+        selectedWorkflow.set(res.workflow);
+        workflowDraft.set(res.workflow.raw_markdown ?? content);
+        workflowDiagnostics.set(res.workflow.diagnostics ?? []);
+      });
+      await refreshWorkflows(wsId);
+      void deps.refreshSchedules(wsId);
+    }
     pushToast({
       title: L(`Saved ${name}.md`, `已保存 ${name}.md`),
       tone: "success",
@@ -289,12 +314,14 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     await deps.daemon.call("workflows.remove", { workspaceId: wsId, name });
-    if (untracked(selectedWorkflowName) === name) {
-      closeWorkflowEditor();
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      if (untracked(selectedWorkflowName) === name) {
+        closeWorkflowEditor();
+      }
+      deps.onWorkflowDeleted?.(name);
+      await refreshWorkflows(wsId);
+      void deps.refreshSchedules(wsId);
     }
-    deps.onWorkflowDeleted?.(name);
-    await refreshWorkflows(wsId);
-    void deps.refreshSchedules(wsId);
     pushToast({
       title: L(`Deleted workflow ${name}`, `已删除工作流 ${name}`),
       tone: "info",
@@ -311,11 +338,13 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
       name,
       enabled,
     });
-    if (untracked(selectedWorkflowName) === name) {
-      selectedWorkflow.set(res.workflow);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      if (untracked(selectedWorkflowName) === name) {
+        selectedWorkflow.set(res.workflow);
+      }
+      await refreshWorkflows(wsId);
+      await deps.refreshSchedules(wsId);
     }
-    await refreshWorkflows(wsId);
-    await deps.refreshSchedules(wsId);
     pushToast({
       title: enabled
         ? L(`Enabled schedule for ${name}`, `已启用定时工作流 ${name}`)
@@ -333,14 +362,16 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
       workspaceId: wsId,
       name,
     });
-    workflows.update((prev) =>
-      prev.map((w) => (w.name === name ? { ...w, autorun_state: res.autorun_state } : w)),
-    );
-    const cur = untracked(selectedWorkflow);
-    if (cur?.name === name) {
-      selectedWorkflow.set({ ...cur, autorun_state: res.autorun_state });
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      workflows.update((prev) =>
+        prev.map((w) => (w.name === name ? { ...w, autorun_state: res.autorun_state } : w)),
+      );
+      const cur = untracked(selectedWorkflow);
+      if (cur?.name === name) {
+        selectedWorkflow.set({ ...cur, autorun_state: res.autorun_state });
+      }
+      void deps.refreshOverviewProblems();
     }
-    void deps.refreshOverviewProblems();
     return res.autorun_state;
   };
 
@@ -369,6 +400,7 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
       workflow: opts?.workflow,
       limit: opts?.limit,
     });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return res.skips ?? [];
     autorunSkips.set(res.skips ?? []);
     return res.skips ?? [];
   };
@@ -393,6 +425,7 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
           void deps.daemon
             .call("workflows.get", { workspaceId: wsId, name: wf.name })
             .then((res) => {
+              if (wsId !== untracked(deps.getActiveWorkspaceId)) return;
               const triggers = res.workflow?.parsed?.triggers ?? [];
               fetchedTriggersByKey.update((prev) => ({
                 ...prev,
@@ -400,6 +433,7 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
               }));
             })
             .catch(() => {
+              if (wsId !== untracked(deps.getActiveWorkspaceId)) return;
               fetchedTriggersByKey.update((prev) => ({
                 ...prev,
                 [mapKey]: prev[mapKey] ?? [],
@@ -415,6 +449,7 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
   const refreshWorkspaceTests = async (wsId: string = untracked(deps.getActiveWorkspaceId)) => {
     if (!wsId) return null;
     const res = await deps.daemon.call("tests.list", { workspaceId: wsId });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return res;
     batch(() => {
       testSuites.set(res.suites ?? []);
       testDiagnostics.set(res.diagnostics ?? []);
@@ -434,17 +469,19 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
         caseName: opts?.caseName,
         includeCallers: opts?.includeCallers,
       });
-      batch(() => {
-        lastTestRunSummary.set(res);
-        testDiagnostics.set(res.diagnostics ?? []);
-        testResultsByKey.update((prev) => {
-          const next = { ...prev };
-          for (const item of res.results ?? []) {
-            next[`${item.workflow}::${item.case}`] = item;
-          }
-          return next;
+      if (wsId === untracked(deps.getActiveWorkspaceId)) {
+        batch(() => {
+          lastTestRunSummary.set(res);
+          testDiagnostics.set(res.diagnostics ?? []);
+          testResultsByKey.update((prev) => {
+            const next = { ...prev };
+            for (const item of res.results ?? []) {
+              next[`${item.workflow}::${item.case}`] = item;
+            }
+            return next;
+          });
         });
-      });
+      }
       return res;
     } finally {
       testsRunning.set(false);
@@ -464,6 +501,7 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
   const refreshWorkspaceEvals = async (wsId: string = untracked(deps.getActiveWorkspaceId)) => {
     if (!wsId) return null;
     const res = await deps.daemon.call("evals.list", { workspaceId: wsId });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return res;
     batch(() => {
       evalSuites.set(res.suites ?? []);
       evalDiagnostics.set(res.diagnostics ?? []);
@@ -482,6 +520,7 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
       workflowName,
       limit,
     });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return res.runs ?? [];
     evalRunsByWorkflow.update((prev) => ({
       ...prev,
       [workflowName]: res.runs ?? [],
@@ -502,23 +541,25 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
         caseId: opts?.caseId,
         model: opts?.model,
       });
-      batch(() => {
-        evalDiagnostics.set(res.diagnostics ?? []);
-        if (Array.isArray(res.runs) && res.runs.length > 0) {
-          evalRunsByWorkflow.update((prev) => {
-            const existing = prev[workflowName] ?? [];
-            const incomingIds = new Set(res.runs.map((r) => r.id));
-            return {
-              ...prev,
-              [workflowName]: [
-                ...res.runs,
-                ...existing.filter((r) => !incomingIds.has(r.id)),
-              ],
-            };
-          });
-        }
-      });
-      void refreshWorkspaceEvals(wsId);
+      if (wsId === untracked(deps.getActiveWorkspaceId)) {
+        batch(() => {
+          evalDiagnostics.set(res.diagnostics ?? []);
+          if (Array.isArray(res.runs) && res.runs.length > 0) {
+            evalRunsByWorkflow.update((prev) => {
+              const existing = prev[workflowName] ?? [];
+              const incomingIds = new Set(res.runs.map((r) => r.id));
+              return {
+                ...prev,
+                [workflowName]: [
+                  ...res.runs,
+                  ...existing.filter((r) => !incomingIds.has(r.id)),
+                ],
+              };
+            });
+          }
+        });
+        void refreshWorkspaceEvals(wsId);
+      }
       pushToast({
         title: L(
           `Eval finished: ${res.passed} passed, ${res.failed} failed`,
@@ -616,6 +657,7 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
     knowledgeGapsLoading.set(true);
     try {
       const res = await deps.daemon.call("knowledgeGaps.list", { workspaceId: wsId, days });
+      if (wsId !== untracked(deps.getActiveWorkspaceId)) return res;
       knowledgeGaps.set(res);
       return res;
     } finally {
@@ -760,6 +802,12 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
         workflow: opts?.workflow,
         limit: opts?.limit,
       });
+      const matchesOpenDialog =
+        untracked(revisionsDialogOpen) &&
+        untracked(revisionsLaunchIntent)?.workspaceId === wsId;
+      if (wsId !== untracked(deps.getActiveWorkspaceId) && !matchesOpenDialog) {
+        return res.revisions ?? [];
+      }
       revisions.set(res.revisions ?? []);
       return res.revisions ?? [];
     } finally {
@@ -826,6 +874,8 @@ export function createWorkflowsQualityEvolutionFacet(deps: WorkflowsQualityEvolu
   };
 
   const resetWorkspaceScoped = () => {
+    workflowOpenSeq += 1;
+    validateSeq += 1;
     requestedTriggerKeys.clear();
     batch(() => {
       fetchedTriggersByKey.set({});

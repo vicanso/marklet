@@ -265,14 +265,29 @@ impl TursoStore {
         workflow_name: &str,
     ) -> Result<bool, String> {
         let conn = self.read_conn().await;
-        let found = query_optional(
+        let rows = query_all(
             &conn,
-            "SELECT 1 FROM runs WHERE workspace_id = ?1 AND workflow_name = ?2 AND status IN ('queued', 'running', 'waiting_approval', 'waiting_input') LIMIT 1",
+            "SELECT parent_trace_id, origin_json, source
+             FROM runs
+             WHERE workspace_id = ?1
+               AND workflow_name = ?2
+               AND status IN ('queued', 'running', 'waiting_approval', 'waiting_input')
+               AND LOWER(TRIM(COALESCE(origin_kind, ''))) NOT IN ('debug', 'eval')
+               AND LOWER(TRIM(source)) NOT IN ('debug', 'eval')",
             params![workspace_id, workflow_name],
-            |row| row_i64(row, 0),
+            |row| Ok((row_opt_str(row, 0)?, row_opt_str(row, 1)?, row_str(row, 2)?)),
         )
         .await?;
-        Ok(found.is_some())
+        for (parent_trace_id, origin_json, source) in rows {
+            if is_isolated_origin_or_source(origin_json.as_deref(), &source) {
+                continue;
+            }
+            if any_ancestor_matches(&conn, parent_trace_id, is_isolated_origin_or_source).await? {
+                continue;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub async fn list_session_summaries(

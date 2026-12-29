@@ -13,10 +13,11 @@ use super::types::{
     WorkflowTestCase,
 };
 
-fn is_known_tool(
+fn is_known_tool_with_a2a(
     tool_name: &str,
     registered_tools: &HashSet<String>,
     configured_mcp_servers: &HashSet<String>,
+    configured_a2a_peers: &HashSet<String>,
 ) -> bool {
     if registered_tools.contains(tool_name)
         || registered_tools
@@ -25,13 +26,17 @@ fn is_known_tool(
     {
         return true;
     }
-    if tool_name.trim() == "*" && !configured_mcp_servers.is_empty() {
+    if tool_name.trim() == "*"
+        && (!configured_mcp_servers.is_empty() || !configured_a2a_peers.is_empty())
+    {
         return true;
     }
-    if let Some((prefix, rest)) = tool_name.split_once('.') {
-        if !rest.is_empty() && configured_mcp_servers.contains(prefix) {
-            return true;
-        }
+    if let Some((prefix, rest)) = tool_name.split_once('.')
+        && !rest.is_empty()
+        && (configured_mcp_servers.contains(prefix)
+            || configured_a2a_peers.contains(prefix))
+    {
+        return true;
     }
     false
 }
@@ -156,6 +161,14 @@ pub fn validate_test_file_with_context(
     discovered: &DiscoveredTestFile,
     ctx: &TestValidationContext<'_>,
 ) -> Vec<TestFileDiagnostic> {
+    validate_test_file_with_a2a_peers(discovered, ctx, &HashSet::new())
+}
+
+pub(crate) fn validate_test_file_with_a2a_peers(
+    discovered: &DiscoveredTestFile,
+    ctx: &TestValidationContext<'_>,
+    configured_a2a_peers: &HashSet<String>,
+) -> Vec<TestFileDiagnostic> {
     let mut diags = Vec::new();
     let test_file = match &discovered.parsed {
         Ok(tf) => tf,
@@ -277,7 +290,12 @@ pub fn validate_test_file_with_context(
         }
 
         for (tool_name, entry) in &case.mocks.tools {
-            if !is_known_tool(tool_name, ctx.registered_tools, ctx.configured_mcp_servers) {
+            if !is_known_tool_with_a2a(
+                tool_name,
+                ctx.registered_tools,
+                ctx.configured_mcp_servers,
+                configured_a2a_peers,
+            ) {
                 diags.push(TestFileDiagnostic {
                     file_name: discovered.file_name.clone(),
                     severity: DiagnosticSeverity::Error,
@@ -302,7 +320,12 @@ pub fn validate_test_file_with_context(
         }
 
         for tool_name in &case.allow_real {
-            if !is_known_tool(tool_name, ctx.registered_tools, ctx.configured_mcp_servers) {
+            if !is_known_tool_with_a2a(
+                tool_name,
+                ctx.registered_tools,
+                ctx.configured_mcp_servers,
+                configured_a2a_peers,
+            ) {
                 diags.push(TestFileDiagnostic {
                     file_name: discovered.file_name.clone(),
                     severity: DiagnosticSeverity::Error,
@@ -316,7 +339,10 @@ pub fn validate_test_file_with_context(
                 .approval_gated_tools
                 .iter()
                 .chain(ctx.side_effect_tools.iter())
-                .any(|gated| crate::config::workflow::tool_pattern_matches(tool_name, gated))
+                .any(|gated| {
+                    crate::config::workflow::tool_pattern_matches(tool_name, gated)
+                        || crate::config::workflow::tool_pattern_matches(gated, tool_name)
+                })
             {
                 diags.push(TestFileDiagnostic {
                     file_name: discovered.file_name.clone(),

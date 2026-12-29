@@ -183,9 +183,10 @@ pub fn is_mutable_rel_path(norm: &str) -> bool {
     }
     match parts[0] {
         "workflows" => {
-            (lower_file.ends_with(".md") && lower_file != ".md")
-                || (lower_file.ends_with(".test.yaml") && lower_file != ".test.yaml")
-                || (lower_file.ends_with(".eval.yaml") && lower_file != ".eval.yaml")
+            parts.len() == 2
+                && ((lower_file.ends_with(".md") && lower_file != ".md")
+                    || (lower_file.ends_with(".test.yaml") && lower_file != ".test.yaml")
+                    || (lower_file.ends_with(".eval.yaml") && lower_file != ".eval.yaml"))
         }
         "prompts" => lower_file.ends_with(".md") && lower_file != ".md",
         "scripts" => !is_excluded_script_filename(&lower_file),
@@ -421,9 +422,47 @@ fn copy_dir_recursive_all(src_dir: &Path, dst_dir: &Path) -> Result<(), String> 
     Ok(())
 }
 
-fn link_or_copy_readonly_dir(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
-    if !src_dir.is_dir() || fs::symlink_metadata(dst_dir).is_ok() {
+fn remove_path_if_present(path: &Path) -> Result<(), String> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        fs::remove_file(path).map_err(|e| e.to_string())
+    } else {
+        fs::remove_dir_all(path).map_err(|e| e.to_string())
+    }
+}
+
+fn sync_readonly_file(src: &Path, dst: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(src) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            copy_file_if_present(src, dst)
+        }
+        _ => remove_path_if_present(dst),
+    }
+}
+
+fn sync_readonly_dir_filtered(
+    src_dir: &Path,
+    dst_dir: &Path,
+    ext_filter: Option<&str>,
+) -> Result<(), String> {
+    remove_path_if_present(dst_dir)?;
+    copy_dir_filtered(src_dir, dst_dir, ext_filter)
+}
+
+fn link_or_copy_readonly_dir(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    if !src_dir.is_dir() {
+        return remove_path_if_present(dst_dir);
+    }
+    if let Ok(meta) = fs::symlink_metadata(dst_dir) {
+        if meta.file_type().is_symlink() {
+            let target = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
+            if fs::read_link(dst_dir).ok().as_ref() == Some(&target) {
+                return Ok(());
+            }
+        }
+        remove_path_if_present(dst_dir)?;
     }
     #[cfg(unix)]
     {
@@ -443,14 +482,14 @@ pub(crate) fn mirror_readonly_context(ws_dir: &Path, cand_dir: &Path) -> Result<
         "config/workspace.yaml",
         "scripts/marklet-env.d.ts",
     ] {
-        copy_file_if_present(&ws_dir.join(rel), &cand_dir.join(rel))?;
+        sync_readonly_file(&ws_dir.join(rel), &cand_dir.join(rel))?;
     }
-    copy_dir_filtered(
+    sync_readonly_dir_filtered(
         &ws_dir.join("config/connections"),
         &cand_dir.join("config/connections"),
         Some("yaml"),
     )?;
-    copy_dir_filtered(&ws_dir.join("panels"), &cand_dir.join("panels"), None)?;
+    sync_readonly_dir_filtered(&ws_dir.join("panels"), &cand_dir.join("panels"), None)?;
     link_or_copy_readonly_dir(&ws_dir.join("knowledge"), &cand_dir.join("knowledge"))?;
     link_or_copy_readonly_dir(&ws_dir.join("data"), &cand_dir.join("data"))?;
     Ok(())

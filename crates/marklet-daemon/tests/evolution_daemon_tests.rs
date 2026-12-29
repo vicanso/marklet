@@ -3300,4 +3300,186 @@ async fn evolve_and_query_resolve_ready_chat_model_without_workspace_default() {
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn candidate_promote_and_revert_reconcile_schedule_rule_state_without_catchup() {
+    use chrono::{Local, NaiveDate, TimeZone};
+    use marklet_daemon::{
+        AutorunLoops, InMemoryNetworkProbe, ManualClock, ScheduleTickOutcome,
+    };
+
+    let home = TempDir::new().unwrap();
+    let probe = Arc::new(InMemoryNetworkProbe::default());
+    let dt0 = Local
+        .from_local_datetime(
+            &NaiveDate::from_ymd_opt(2026, 12, 28)
+                .unwrap()
+                .and_hms_opt(9, 0, 0)
+                .unwrap(),
+        )
+        .earliest()
+        .unwrap();
+    let clock = ManualClock::new(dt0);
+    let state = DaemonState::initialize_with_autorun(
+        DaemonConfig {
+            marklet_home: home.path().to_path_buf(),
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            approval_timeout_ms: 10_000,
+        },
+        probe,
+        clock.clone(),
+        AutorunLoops {
+            scheduler: false,
+            file_watcher: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let enabled_md = r#"---
+name: evo_catchup_guard
+description: Scheduled workflow evolved and reverted
+schedule:
+  every: "1h"
+  catch_up: true
+  enabled: true
+steps:
+  - id: done
+    type: end
+---
+
+## done
+ok
+"#;
+    let disabled_md = enabled_md.replace("enabled: true", "enabled: false");
+
+    state
+        .save_workflow("starter", "evo_catchup_guard", enabled_md)
+        .await
+        .unwrap();
+
+    // Seed + launch one scheduled run at 10:01:00 so `schedule_rule_state` is persisted.
+    assert!(matches!(
+        state
+            .autorun
+            .tick()
+            .await
+            .outcome_for("starter", "evo_catchup_guard"),
+        Some(ScheduleTickOutcome::SeededClock { .. })
+    ));
+    clock.advance(std::time::Duration::from_secs(3660));
+    let launched_trace = match state
+        .autorun
+        .tick()
+        .await
+        .outcome_for("starter", "evo_catchup_guard")
+    {
+        Some(ScheduleTickOutcome::Launched { trace_id, .. }) => trace_id.clone(),
+        other => panic!("expected Launched, got {other:?}"),
+    };
+    let done = wait_for_run_terminal(&state, &launched_trace).await;
+    assert_eq!(done["detail"]["run"]["status"], "completed");
+    assert!(state
+        .store
+        .get_schedule_rule_last_fire("starter", "evo_catchup_guard", "r0:every:3600s")
+        .await
+        .unwrap()
+        .is_some());
+
+    // Promote a Candidate that disables the schedule (`enabled: false`).
+    let rt = state.ensure_runtime("starter").await.unwrap();
+    let cand = stage_candidate(
+        &state.store,
+        home.path(),
+        &rt.workspace,
+        "evo_catchup_guard",
+        "Disable schedule",
+        None,
+    )
+    .await
+    .unwrap();
+    marklet_core::evolution::write_candidate_files(
+        &state.store,
+        home.path(),
+        "starter",
+        &cand.candidate_id,
+        &BTreeMap::from([(
+            "workflows/evo_catchup_guard.md".to_string(),
+            disabled_md.clone(),
+        )]),
+    )
+    .await
+    .unwrap();
+    marklet_core::evolution::verify_candidate(
+        &state.store,
+        home.path(),
+        &rt.workspace,
+        &rt.models,
+        rt.default_model.as_deref(),
+        &rt.resolver,
+        &rt.redactor,
+        &cand.candidate_id,
+        marklet_core::evolution::VerifyCandidateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let rev = state
+        .promote_workspace_candidate("starter", &cand.candidate_id, Some("Disable schedule"))
+        .await
+        .unwrap();
+    assert!(
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "evo_catchup_guard", "r0:every:3600s")
+            .await
+            .unwrap()
+            .is_none(),
+        "promoting candidate that disables schedule must delete schedule_rule_state"
+    );
+
+    // Advance 3 hours, revert the revision that disabled the schedule (re-enabling `enabled: true, catch_up: true`),
+    // and assert the next tick seeds cleanly instead of firing a spurious catch-up!
+    clock.advance(std::time::Duration::from_secs(3 * 3600));
+    let revert_cand = state
+        .stage_workspace_revert(
+            "starter",
+            &rev.revision.revision_id,
+            marklet_core::evolution::RevertMode::UndoRevision,
+        )
+        .await
+        .unwrap();
+    marklet_core::evolution::verify_candidate(
+        &state.store,
+        home.path(),
+        &rt.workspace,
+        &rt.models,
+        rt.default_model.as_deref(),
+        &rt.resolver,
+        &rt.redactor,
+        &revert_cand.candidate_id,
+        marklet_core::evolution::VerifyCandidateOptions::default(),
+    )
+    .await
+    .unwrap();
+    state
+        .promote_workspace_candidate("starter", &revert_cand.candidate_id, Some("Revert schedule"))
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(
+            state
+                .autorun
+                .tick()
+                .await
+                .outcome_for("starter", "evo_catchup_guard"),
+            Some(ScheduleTickOutcome::SeededClock { .. })
+        ),
+        "reverting to re-enable schedule must seed cleanly rather than firing stale catch-up"
+    );
+
+    state.shutdown().await;
+}
+
+
 

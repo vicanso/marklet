@@ -1,6 +1,11 @@
 import { computed, linkedSignal, Text, View } from "nsh";
 import { L } from "../../../lib/i18n";
-import type { EditableWorkflowDoc } from "../../../lib/workflowDocument";
+import {
+  type DiagnosticQuickFix,
+  type EditableWorkflowDoc,
+  type FieldDiagnosticSummary,
+  mergeFieldDiagnosticSummaries,
+} from "../../../lib/workflowDocument";
 import type { StepDefinition } from "../../../store/types";
 import {
   Button,
@@ -13,7 +18,6 @@ import {
   Switch,
 } from "../../../ui";
 import { buildNextStepOptions, buildOnLimitOptions } from "../helpers";
-import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "../../../lib/workflowDocument";
 import { InlineFieldDiagnosticCallout } from "./InlineFieldDiagnosticCallout";
 
 export interface StepModifiersSectionProps {
@@ -263,7 +267,12 @@ export function StepModifiersSection(props: StepModifiersSectionProps) {
             />
           </Field>
           <InlineFieldDiagnosticCallout
-            summary={props.fieldDiagnostics?.on_error ?? props.fieldDiagnostics?.retry}
+            summary={
+              mergeFieldDiagnosticSummaries(
+                props.fieldDiagnostics?.on_error,
+                props.fieldDiagnostics?.retry,
+              ) ?? undefined
+            }
             onApplyQuickFix={props.onApplyQuickFix}
             testIDPrefix="wf-diag-step-on-error"
           />
@@ -285,7 +294,12 @@ export function StepModifiersSection(props: StepModifiersSectionProps) {
         />
       </Field>
       <InlineFieldDiagnosticCallout
-        summary={props.fieldDiagnostics?.next ?? props.fieldDiagnostics?.terminal}
+        summary={
+          mergeFieldDiagnosticSummaries(
+            props.fieldDiagnostics?.next,
+            props.fieldDiagnostics?.terminal,
+          ) ?? undefined
+        }
         onApplyQuickFix={props.onApplyQuickFix}
         testIDPrefix="wf-diag-step-next"
       />
@@ -346,7 +360,12 @@ export function StepModifiersSection(props: StepModifiersSectionProps) {
             />
           </Field>
           <InlineFieldDiagnosticCallout
-            summary={props.fieldDiagnostics?.max_visits ?? props.fieldDiagnostics?.on_limit}
+            summary={
+              mergeFieldDiagnosticSummaries(
+                props.fieldDiagnostics?.max_visits,
+                props.fieldDiagnostics?.on_limit,
+              ) ?? undefined
+            }
             onApplyQuickFix={props.onApplyQuickFix}
             testIDPrefix="wf-diag-step-max-visits"
           />

@@ -6,6 +6,12 @@ import type {
 } from "../../store/types";
 import type { WorkflowScheduleModel } from "./schedule";
 
+export type ErroredFrontmatterField =
+  | "timeout"
+  | "schedule"
+  | "token_budget"
+  | "conversation";
+
 export interface InputFieldSchemaRow {
   name: string;
   title: string;
@@ -14,6 +20,11 @@ export interface InputFieldSchemaRow {
   defaultValue: string;
   required: boolean;
   enumValues: string[];
+  secret?: boolean;
+  /** Hydrated non-scalar/composite schema label (`array`, `object`, `oneOf`, etc.) while preserved. */
+  preservedType?: string;
+  /** True when the user explicitly switched the field to a scalar type in the editor. */
+  typeExplicitlySet?: boolean;
 }
 
 export interface WorkflowDocument {
@@ -35,11 +46,97 @@ export interface WorkflowDocument {
   conversation?: ConversationPolicy | null;
   input_schema: Record<string, unknown> | null;
   output_schema?: Record<string, unknown> | null;
+  /** Raw frontmatter blocks preserved verbatim when `marklet-core` nulled a field due to validation errors. */
+  preserved_frontmatter_blocks?: Partial<Record<ErroredFrontmatterField, string>>;
   steps: StepDefinition[];
   prompts: Record<string, string>;
 }
 
 export type EditableWorkflowDoc = WorkflowDocument;
+
+const NON_SCALAR_SCHEMA_KEYS = new Set([
+  "items",
+  "prefixItems",
+  "contains",
+  "minItems",
+  "maxItems",
+  "uniqueItems",
+  "properties",
+  "patternProperties",
+  "additionalProperties",
+  "required",
+  "minProperties",
+  "maxProperties",
+  "dependentRequired",
+  "dependentSchemas",
+  "oneOf",
+  "anyOf",
+  "allOf",
+  "not",
+]);
+
+const STRING_SCHEMA_KEYS = new Set([
+  "pattern",
+  "minLength",
+  "maxLength",
+  "contentMediaType",
+  "contentEncoding",
+]);
+
+const NUMERIC_SCHEMA_KEYS = new Set([
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "multipleOf",
+]);
+
+const HANDLED_ROW_SCHEMA_KEYS = new Set([
+  "type",
+  "title",
+  "default",
+  "description",
+  "enum",
+  "x-secret",
+  "format",
+]);
+
+function cloneJsonValue<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    return JSON.parse(JSON.stringify(value)) as T;
+  }
+  return value;
+}
+
+function isNonScalarSchemaDef(def: Record<string, unknown>): boolean {
+  if (Array.isArray(def.type)) return true;
+  if (def.type === "array" || def.type === "object") return true;
+  if (Array.isArray(def.oneOf) || Array.isArray(def.anyOf) || Array.isArray(def.allOf)) {
+    return true;
+  }
+  if (def.items !== undefined || def.properties !== undefined) return true;
+  return false;
+}
+
+function describeNonScalarSchemaType(def: Record<string, unknown>): string {
+  if (typeof def.type === "string" && def.type.trim()) return def.type.trim();
+  if (Array.isArray(def.type)) {
+    const joined = def.type.filter((x): x is string => typeof x === "string").join(" | ");
+    return joined || "composite";
+  }
+  if (Array.isArray(def.oneOf)) return "oneOf";
+  if (Array.isArray(def.anyOf)) return "anyOf";
+  if (Array.isArray(def.allOf)) return "allOf";
+  if (def.items !== undefined) return "array";
+  if (def.properties !== undefined) return "object";
+  return "schema";
+}
+
+function formatDefaultValueForRow(def: Record<string, unknown>): string {
+  if (def.default === undefined || def.default === null) return "";
+  if (typeof def.default === "object") return JSON.stringify(def.default);
+  return String(def.default);
+}
 
 /** Convert JSON Schema `input_schema` into flat editable rows for the Visual Input Schema editor. */
 export function inputSchemaToRows(schema: unknown): InputFieldSchemaRow[] {
@@ -55,37 +152,184 @@ export function inputSchemaToRows(schema: unknown): InputFieldSchemaRow[] {
       : [],
   );
 
-  return Object.entries(props).map(([name, def]) => {
-    const rawType = typeof def?.type === "string" ? def.type : "string";
-    const rawFormat = typeof def?.format === "string" ? def.format : "";
-    const type: InputFieldSchemaRow["type"] =
-      rawType === "number" || rawType === "integer" || rawType === "boolean"
+  return Object.entries(props).map(([name, rawDef]) => {
+    const def =
+      rawDef && typeof rawDef === "object" && !Array.isArray(rawDef)
+        ? (rawDef as Record<string, unknown>)
+        : {};
+    const nonScalar = isNonScalarSchemaDef(def);
+    const rawType = typeof def.type === "string" ? def.type : "string";
+    const rawFormat = typeof def.format === "string" ? def.format : "";
+    const type: InputFieldSchemaRow["type"] = nonScalar
+      ? "string"
+      : rawType === "number" || rawType === "integer" || rawType === "boolean"
         ? rawType
         : rawType === "string" && rawFormat === "image"
           ? "image"
           : "string";
-    const enumValues = Array.isArray(def?.enum)
+    const enumValues = Array.isArray(def.enum)
       ? def.enum.filter((v): v is string => typeof v === "string")
       : [];
-    const defaultValue =
-      def?.default !== undefined && def?.default !== null ? String(def.default) : "";
+    const defaultValue = formatDefaultValueForRow(def);
 
     return {
       name,
-      title: typeof def?.title === "string" ? def.title : name,
+      title: typeof def.title === "string" ? def.title : name,
       type,
-      description: typeof def?.description === "string" ? def.description : "",
+      description: typeof def.description === "string" ? def.description : "",
       defaultValue,
       required: requiredSet.has(name),
       enumValues,
+      secret: def["x-secret"] === true,
+      ...(nonScalar ? { preservedType: describeNonScalarSchemaType(def) } : {}),
     };
   });
 }
 
-/** Convert Visual Input Schema rows back into a valid JSON Schema object (or null if empty). */
+function mergeNonScalarProperty(
+  key: string,
+  row: InputFieldSchemaRow,
+  orig: Record<string, unknown>,
+): Record<string, unknown> {
+  const entry = cloneJsonValue(orig);
+
+  const trimmedTitle = row.title.trim();
+  if (trimmedTitle && trimmedTitle !== key) {
+    entry.title = trimmedTitle;
+  } else if (orig.title !== key) {
+    delete entry.title;
+  }
+
+  if (row.description.trim()) {
+    entry.description = row.description.trim();
+  } else {
+    delete entry.description;
+  }
+
+  if (row.defaultValue.trim() === "") {
+    delete entry.default;
+  } else if (orig.default !== undefined && row.defaultValue === formatDefaultValueForRow(orig)) {
+    entry.default = cloneJsonValue(orig.default);
+  } else if (orig.type === "array" || orig.type === "object") {
+    try {
+      entry.default = JSON.parse(row.defaultValue.trim());
+    } catch {
+      entry.default = row.defaultValue;
+    }
+  } else {
+    entry.default = row.defaultValue;
+  }
+
+  const cleanEnums = row.enumValues.map((v) => v.trim()).filter(Boolean);
+  if (
+    Array.isArray(orig.enum) &&
+    !orig.enum.every((v) => typeof v === "string") &&
+    cleanEnums.length === 0
+  ) {
+    entry.enum = cloneJsonValue(orig.enum);
+  } else if (cleanEnums.length > 0) {
+    entry.enum = cleanEnums;
+  } else {
+    delete entry.enum;
+  }
+
+  if (row.secret === true) {
+    entry["x-secret"] = true;
+  } else if (row.secret === false) {
+    delete entry["x-secret"];
+  }
+
+  return entry;
+}
+
+function mergeScalarProperty(
+  key: string,
+  row: InputFieldSchemaRow,
+  orig: Record<string, unknown> | null,
+  origIsNonScalar: boolean,
+): Record<string, unknown> {
+  const entry: Record<string, unknown> = {};
+
+  if (orig && !origIsNonScalar) {
+    const isStringTarget = row.type === "string" || row.type === "image";
+    const isNumericTarget = row.type === "number" || row.type === "integer";
+    for (const [k, v] of Object.entries(orig)) {
+      if (HANDLED_ROW_SCHEMA_KEYS.has(k) || NON_SCALAR_SCHEMA_KEYS.has(k)) continue;
+      if (STRING_SCHEMA_KEYS.has(k)) {
+        if (isStringTarget) entry[k] = cloneJsonValue(v);
+        continue;
+      }
+      if (NUMERIC_SCHEMA_KEYS.has(k)) {
+        if (isNumericTarget) entry[k] = cloneJsonValue(v);
+        continue;
+      }
+      entry[k] = cloneJsonValue(v);
+    }
+  }
+
+  if (row.type === "image") {
+    entry.type = "string";
+    entry.format = "image";
+  } else {
+    entry.type = row.type;
+    if (orig && !origIsNonScalar && typeof orig.format === "string") {
+      if (row.type === "string" && orig.format !== "image") {
+        entry.format = orig.format;
+      } else if (
+        (row.type === "number" || row.type === "integer") &&
+        (orig.type === "number" || orig.type === "integer")
+      ) {
+        entry.format = orig.format;
+      }
+    }
+  }
+
+  if (row.title.trim() && row.title.trim() !== key) {
+    entry.title = row.title.trim();
+  }
+  if (row.defaultValue.trim() !== "") {
+    if (row.type === "boolean") {
+      entry.default = row.defaultValue.trim().toLowerCase() === "true";
+    } else if (row.type === "number" || row.type === "integer") {
+      const parsed = Number(row.defaultValue.trim());
+      entry.default = Number.isFinite(parsed) ? parsed : row.defaultValue.trim();
+    } else {
+      entry.default = row.defaultValue;
+    }
+  }
+  if (row.description.trim()) {
+    entry.description = row.description.trim();
+  }
+  const cleanEnums = row.enumValues.map((v) => v.trim()).filter(Boolean);
+  if (cleanEnums.length > 0) {
+    entry.enum = cleanEnums;
+  }
+
+  if (row.secret === true) {
+    entry["x-secret"] = true;
+  } else if (row.secret === undefined && orig?.["x-secret"] === true) {
+    entry["x-secret"] = true;
+  }
+
+  return entry;
+}
+
+/** Convert Visual Input Schema rows back into a valid JSON Schema object (or null if empty), preserving root & property keywords from `baseSchema`. */
 export function rowsToInputSchema(
   rows: readonly InputFieldSchemaRow[],
+  baseSchema?: Record<string, unknown> | null,
 ): Record<string, unknown> | null {
+  const baseObj =
+    baseSchema && typeof baseSchema === "object" && !Array.isArray(baseSchema)
+      ? baseSchema
+      : null;
+  const baseProps =
+    baseObj?.properties &&
+    typeof baseObj.properties === "object" &&
+    !Array.isArray(baseObj.properties)
+      ? (baseObj.properties as Record<string, unknown>)
+      : {};
+
   const properties: Record<string, unknown> = {};
   const required: string[] = [];
 
@@ -93,30 +337,20 @@ export function rowsToInputSchema(
     const key = row.name.trim();
     if (!key) continue;
 
-    const entry: Record<string, unknown> =
-      row.type === "image" ? { type: "string", format: "image" } : { type: row.type };
-    if (row.title.trim() && row.title.trim() !== key) {
-      entry.title = row.title.trim();
-    }
-    if (row.defaultValue.trim() !== "") {
-      if (row.type === "boolean") {
-        entry.default = row.defaultValue.trim().toLowerCase() === "true";
-      } else if (row.type === "number" || row.type === "integer") {
-        const parsed = Number(row.defaultValue.trim());
-        entry.default = Number.isFinite(parsed) ? parsed : row.defaultValue.trim();
-      } else {
-        entry.default = row.defaultValue;
-      }
-    }
-    if (row.description.trim()) {
-      entry.description = row.description.trim();
-    }
-    const cleanEnums = row.enumValues.map((v) => v.trim()).filter(Boolean);
-    if (cleanEnums.length > 0) {
-      entry.enum = cleanEnums;
-    }
+    const origRaw = baseProps[key];
+    const orig =
+      origRaw && typeof origRaw === "object" && !Array.isArray(origRaw)
+        ? (origRaw as Record<string, unknown>)
+        : null;
+    const origIsNonScalar = orig ? isNonScalarSchemaDef(orig) : false;
+    const keepNonScalar =
+      origIsNonScalar && row.type === "string" && !row.typeExplicitlySet;
 
-    properties[key] = entry;
+    properties[key] =
+      keepNonScalar && orig
+        ? mergeNonScalarProperty(key, row, orig)
+        : mergeScalarProperty(key, row, orig, origIsNonScalar);
+
     if (row.required) {
       required.push(key);
     }
@@ -124,7 +358,16 @@ export function rowsToInputSchema(
 
   if (Object.keys(properties).length === 0) return null;
 
+  const rootRest: Record<string, unknown> = {};
+  if (baseObj) {
+    for (const [k, v] of Object.entries(baseObj)) {
+      if (k === "type" || k === "properties" || k === "required") continue;
+      rootRest[k] = cloneJsonValue(v);
+    }
+  }
+
   const out: Record<string, unknown> = {
+    ...rootRest,
     type: "object",
     properties,
   };

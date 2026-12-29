@@ -74,7 +74,8 @@ impl DaemonState {
             .maybe_origin(req.origin)
             .maybe_actor(req.actor)
             .maybe_conversation_key(req.conversation.map(|c| c.key))
-            .maybe_rerun_seed(rerun_seed);
+            .maybe_rerun_seed(rerun_seed)
+            .preflight_at(self.autorun.clock().now_utc());
 
         let handle = builder.spawn().await.map_err(|e| e.into_string())?;
         Ok(handle.initial)

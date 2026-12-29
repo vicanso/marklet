@@ -68,6 +68,25 @@ fn apply_diffs_atomically_to_workspace(
     Ok(())
 }
 
+fn rollback_diffs_on_workspace(
+    ws_dir: &Path,
+    diffs: &[CandidateFileDiff],
+    live_files: &BTreeMap<String, String>,
+) {
+    for diff in diffs.iter().rev() {
+        match diff.kind {
+            FileChangeKind::Added => {
+                let _ = remove_file_under_root(ws_dir, &diff.path);
+            }
+            FileChangeKind::Modified | FileChangeKind::Deleted => {
+                if let Some(prev) = live_files.get(&diff.path) {
+                    let _ = write_file_under_root(ws_dir, &diff.path, prev);
+                }
+            }
+        }
+    }
+}
+
 pub async fn promote_candidate(
     store: &Arc<TursoStore>,
     marklet_home: &Path,
@@ -217,8 +236,6 @@ pub async fn promote_candidate(
         Some(_) => None,
     };
 
-    apply_diffs_atomically_to_workspace(ws_dir, &final_diffs, &live_files)?;
-
     let now = Utc::now().to_rfc3339();
     let kind = if stored.revert_of_revision_id.is_some() {
         RevisionKind::Reverted
@@ -255,19 +272,33 @@ pub async fn promote_candidate(
         files: cand_files,
     };
 
-    store
-        .commit_candidate_promotion(
-            &workspace.id,
-            candidate_id,
-            baseline_revision.as_ref(),
-            &promoted_revision,
-            &final_diffs,
-            &now,
-        )
-        .await?;
-
-    let _ = remove_candidate_dir(&cand_dir);
-    Ok(promoted_revision)
+    // Execute disk writes + SQLite commit inside an un-cancellable spawned task so dropping the
+    // outer future cannot leave workspace files promoted without the SQLite revision commit.
+    let ws_dir_owned = ws_dir.to_path_buf();
+    let store_c = Arc::clone(store);
+    let ws_id = workspace.id.clone();
+    let cand_id = candidate_id.to_string();
+    tokio::spawn(async move {
+        apply_diffs_atomically_to_workspace(&ws_dir_owned, &final_diffs, &live_files)?;
+        if let Err(err) = store_c
+            .commit_candidate_promotion(
+                &ws_id,
+                &cand_id,
+                baseline_revision.as_ref(),
+                &promoted_revision,
+                &final_diffs,
+                &now,
+            )
+            .await
+        {
+            rollback_diffs_on_workspace(&ws_dir_owned, &final_diffs, &live_files);
+            return Err(err);
+        }
+        let _ = remove_candidate_dir(&cand_dir);
+        Ok(promoted_revision)
+    })
+    .await
+    .map_err(|e| format!("promote_candidate worker panicked: {e}"))?
 }
 
 pub async fn create_manual_revision(

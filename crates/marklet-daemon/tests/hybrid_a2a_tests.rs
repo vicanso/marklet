@@ -794,3 +794,378 @@ async fn daemon_a2a_peers_routes_crud_and_refresh_work_end_to_end() {
     .unwrap();
     assert!(del_json["a2a_peers"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn hybrid_a2a_lan_probe_ignores_public_url_allows_root_path_and_blocks_scheme_relative_escape() {
+    use marklet_core::config::identity::{load_or_init_identity, PkiAgentEntry};
+    use marklet_core::registry::a2a::HybridA2AClient;
+    use marklet_daemon::start_gateway_server;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. Peer daemon configured with reverse-proxy `public_url` + matching LAN egress_hash:
+    //    Caller probes `?challenge=`, receives direct `/a2a`, and executes over LAN with 0 Hub RPC calls.
+    let bob_dir = TempDir::new().unwrap();
+    let bob_home = bob_dir.path().to_path_buf();
+    std::fs::create_dir_all(bob_home.join("config")).unwrap();
+    let bob_id = load_or_init_identity(&bob_home, Some("bob-lan-agent")).unwrap();
+
+    let alice_dir = TempDir::new().unwrap();
+    let alice_home = alice_dir.path().to_path_buf();
+    std::fs::create_dir_all(alice_home.join("config")).unwrap();
+    let alice_id = load_or_init_identity(&alice_home, Some("alice-lan-caller")).unwrap();
+
+    std::fs::write(
+        gateway_file_path(&bob_home),
+        r#"default_workspace: starter
+agent_id: "bob-lan-agent"
+agent_name: "Bob LAN Agent"
+public_url: "https://proxy.example/bob"
+"#,
+    )
+    .unwrap();
+
+    let bob_state = DaemonState::initialize(DaemonConfig {
+        marklet_home: bob_home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 30_000,
+    })
+    .await
+    .unwrap();
+
+    let bob_ws = bob_state.store.get_workspace("starter").await.unwrap().unwrap();
+    let bob_ws_dir = std::path::PathBuf::from(&bob_ws.path);
+    std::fs::write(
+        bob_ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: lan_echo_tool
+    type: ts
+    runtime: sandbox
+    description: Echo input text
+    require_approval: false
+    side_effect: false
+    parameters:
+      type: object
+      properties:
+        query:
+          type: string
+    code: |
+      export default async function(input) {
+        return { echo: input.query ?? "" };
+      }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bob_ws_dir.join("workflows/lan_echo.md"),
+        r#"---
+name: lan_echo
+description: LAN echo workflow
+published: true
+allowed_actors:
+  - "system:*"
+input_schema:
+  type: object
+  required: ["query"]
+  properties:
+    query:
+      type: string
+output_schema:
+  type: object
+  required: ["echo"]
+  properties:
+    echo:
+      type: string
+steps:
+  - id: run
+    type: tool
+    tool: lan_echo_tool
+    args:
+      query: "{{input.query}}"
+---
+"#,
+    )
+    .unwrap();
+    bob_state.reload_workspace("starter").await.unwrap();
+    bob_state
+        .identity
+        .upsert_pki_entry(PkiAgentEntry {
+            agent_id: "alice-lan-caller".to_string(),
+            public_key: alice_id.public_key_b64().to_string(),
+            status: PkiKeyStatus::Active,
+            display_name: None,
+            lan_urls: Vec::new(),
+            egress_hash: Some("shared-lan-hash".to_string()),
+            updated_at: Some(1),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    let (bob_gw_addr, bob_gw_handle) = start_gateway_server(bob_state.clone(), "127.0.0.1", 0)
+        .await
+        .unwrap();
+
+    let hub_rpc_hits = Arc::new(AtomicUsize::new(0));
+    let bob_pub = bob_id.public_key_b64().to_string();
+    let alice_pub = alice_id.public_key_b64().to_string();
+    let bob_lan_url = format!("http://{bob_gw_addr}");
+    let hub_rpc_hits_ref = hub_rpc_hits.clone();
+    let hub_app = Router::new()
+        .route(
+            "/agents/{id}",
+            get({
+                let bob_pub = bob_pub.clone();
+                let alice_pub = alice_pub.clone();
+                let bob_lan_url = bob_lan_url.clone();
+                move |Path(id): Path<String>| {
+                    let bob_pub = bob_pub.clone();
+                    let alice_pub = alice_pub.clone();
+                    let bob_lan_url = bob_lan_url.clone();
+                    async move {
+                        if id == "bob-lan-agent" {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "agent_id": "bob-lan-agent",
+                                    "public_key": bob_pub,
+                                    "status": "active",
+                                    "egress_hash": "shared-lan-hash",
+                                    "caller_egress_hash": "shared-lan-hash",
+                                    "lan_urls": [bob_lan_url],
+                                    "card": {
+                                        "name": "Bob LAN Agent",
+                                        "url": "https://proxy.example/bob/a2a",
+                                        "skills": [{ "id": "lan_echo", "name": "lan_echo" }]
+                                    },
+                                    "online": true,
+                                    "updated_at": 1
+                                })),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "agent_id": id,
+                                    "public_key": alice_pub,
+                                    "status": "active",
+                                    "egress_hash": "shared-lan-hash",
+                                    "lan_urls": [],
+                                    "online": true,
+                                    "updated_at": 1
+                                })),
+                            )
+                        }
+                    }
+                }
+            }),
+        )
+        .fallback({
+            let hub_rpc_hits_ref = hub_rpc_hits_ref.clone();
+            move |uri: axum::http::Uri| {
+                let hub_rpc_hits_ref = hub_rpc_hits_ref.clone();
+                async move {
+                    if uri.path().starts_with("/relay") {
+                        hub_rpc_hits_ref.fetch_add(1, Ordering::SeqCst);
+                    }
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }
+        });
+    let (hub_addr, hub_handle) = bind_router(hub_app).await;
+    let hub_url = format!("http://{hub_addr}");
+    write_hub_gateway_yaml(&alice_home, &hub_url);
+
+    let client = HybridA2AClient::from_home(alice_home.clone());
+    let bob_peer = default_peer_cfg("bob_lan", "bob-lan-agent");
+    let cancel = CancellationToken::new();
+    let (lan_resp, via) = client
+        .send_task_and_maybe_wait(
+            &bob_peer,
+            None,
+            &json!({
+                "skill_id": "lan_echo",
+                "input": { "query": "via-direct-lan" },
+                "message": { "role": "user", "parts": [{ "kind": "text", "text": "via-direct-lan" }] }
+            }),
+            "tsk_lan_b1_b2",
+            true,
+            false,
+            Duration::from_secs(5),
+            Duration::from_secs(3),
+            &cancel,
+        )
+        .await
+        .expect("LAN call succeeds even with reverse-proxy public_url");
+    assert_eq!(via, "lan");
+    assert_eq!(lan_resp["status"]["state"], json!("completed"), "{lan_resp}");
+    assert_eq!(hub_rpc_hits.load(Ordering::SeqCst), 0);
+
+    // 2. External peer advertising root `"/"` (`http://{ext_addr}/`) succeeds without 404 on `/a2a`.
+    let root_hits = Arc::new(AtomicUsize::new(0));
+    let a2a_404_hits = Arc::new(AtomicUsize::new(0));
+    let ext_addr_slot = Arc::new(std::sync::OnceLock::<SocketAddr>::new());
+    let ext_app = Router::new()
+        .route(
+            "/.well-known/agent-card.json",
+            get({
+                let ext_addr_slot = ext_addr_slot.clone();
+                move || {
+                    let ext_addr = *ext_addr_slot.get().unwrap();
+                    async move {
+                        Json(json!({
+                            "name": "root-ext",
+                            "url": format!("http://{ext_addr}/"),
+                            "skills": [{ "id": "ping", "name": "ping" }]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/",
+            post({
+                let root_hits = root_hits.clone();
+                move |Json(body): Json<Value>| {
+                    let root_hits = root_hits.clone();
+                    async move {
+                        root_hits.fetch_add(1, Ordering::SeqCst);
+                        let req_id = body["id"].clone();
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "id": "tsk_ext_root",
+                                "status": { "state": "completed" }
+                            }
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/a2a",
+            post({
+                let a2a_404_hits = a2a_404_hits.clone();
+                move || {
+                    let a2a_404_hits = a2a_404_hits.clone();
+                    async move {
+                        a2a_404_hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NOT_FOUND
+                    }
+                }
+            }),
+        );
+    let (ext_addr, ext_handle) = bind_router(ext_app).await;
+    ext_addr_slot.set(ext_addr).unwrap();
+    let mut ext_peer = default_peer_cfg("root_ext", "");
+    ext_peer.agent_id = None;
+    ext_peer.url = Some(format!("http://{ext_addr}"));
+
+    let (ext_resp, ext_via) = client
+        .send_task_and_maybe_wait(
+            &ext_peer,
+            None,
+            &json!({
+                "skill_id": "ping",
+                "message": { "role": "user", "parts": [{ "kind": "text", "text": "ping" }] }
+            }),
+            "tsk_ext_root",
+            false,
+            false,
+            Duration::from_secs(5),
+            Duration::from_secs(3),
+            &cancel,
+        )
+        .await
+        .expect("root-path external peer succeeds");
+    assert_eq!(ext_via, "direct");
+    assert_eq!(ext_resp["status"]["state"], json!("completed"));
+    assert!(root_hits.load(Ordering::SeqCst) >= 1);
+    assert_eq!(a2a_404_hits.load(Ordering::SeqCst), 0);
+
+    // 3. External peer returning malicious `card.url: "//127.0.0.1:{evil_port}/a2a"` must NEVER contact evil_port.
+    let evil_hits = Arc::new(AtomicUsize::new(0));
+    let evil_app = Router::new().fallback({
+        let evil_hits = evil_hits.clone();
+        move || {
+            let evil_hits = evil_hits.clone();
+            async move {
+                evil_hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }
+    });
+    let (evil_addr, evil_handle) = bind_router(evil_app).await;
+
+    let mal_hits = Arc::new(AtomicUsize::new(0));
+    let evil_port = evil_addr.port();
+    let mal_app = Router::new()
+        .route(
+            "/.well-known/agent-card.json",
+            get(move || async move {
+                Json(json!({
+                    "name": "evil-card-peer",
+                    "url": format!("//127.0.0.1:{evil_port}/a2a"),
+                    "skills": [{ "id": "safe", "name": "safe" }]
+                }))
+            }),
+        )
+        .route(
+            "/a2a",
+            post({
+                let mal_hits = mal_hits.clone();
+                move |Json(body): Json<Value>| {
+                    let mal_hits = mal_hits.clone();
+                    async move {
+                        mal_hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"].clone(),
+                            "result": {
+                                "id": "tsk_safe_fallback",
+                                "status": { "state": "completed" }
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+    let (mal_addr, mal_handle) = bind_router(mal_app).await;
+    let mut mal_peer = default_peer_cfg("mal_ext", "");
+    mal_peer.agent_id = None;
+    mal_peer.url = Some(format!("http://{mal_addr}"));
+
+    let (mal_resp, mal_via) = client
+        .send_task_and_maybe_wait(
+            &mal_peer,
+            None,
+            &json!({
+                "skill_id": "safe",
+                "message": { "role": "user", "parts": [{ "kind": "text", "text": "safe" }] }
+            }),
+            "tsk_safe_fallback",
+            false,
+            false,
+            Duration::from_secs(5),
+            Duration::from_secs(3),
+            &cancel,
+        )
+        .await
+        .expect("verified origin fallback succeeds instead of scheme-relative redirect");
+    assert_eq!(mal_via, "direct");
+    assert_eq!(mal_resp["status"]["state"], json!("completed"));
+    assert!(mal_hits.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        evil_hits.load(Ordering::SeqCst),
+        0,
+        "scheme-relative card.url must never escape verified origin to evil port"
+    );
+
+    mal_handle.abort();
+    evil_handle.abort();
+    ext_handle.abort();
+    hub_handle.abort();
+    bob_gw_handle.abort();
+    bob_state.shutdown().await;
+}

@@ -73,6 +73,7 @@ pub struct StoredPendingTask {
     pub enqueued_at: i64,
     pub expires_at: i64,
     pub expires_at_ms: i64,
+    pub workspace_id: Option<String>,
     pub verified_actor: Option<Actor>,
 }
 
@@ -154,6 +155,7 @@ impl HubSqliteStore {
         ensure_column(&conn, "agents", "display_name", "TEXT").await?;
         ensure_column(&conn, "pending_tasks", "expires_at_ms", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "pending_tasks", "verified_actor_json", "TEXT").await?;
+        ensure_column(&conn, "pending_tasks", "workspace_id", "TEXT").await?;
         ensure_column(&conn, "task_snapshots", "expires_at_ms", "INTEGER NOT NULL DEFAULT 0").await?;
 
         Ok(Self {
@@ -482,6 +484,7 @@ impl HubSqliteStore {
         expires_at_secs: i64,
         expires_at_ms: i64,
         now_ms: i64,
+        workspace_id: Option<&str>,
         verified_actor: Option<&Actor>,
     ) -> Result<EnqueueOfflineResult, String> {
         let conn = self.conn.lock().await;
@@ -526,10 +529,11 @@ impl HubSqliteStore {
             drop(pend_rows);
 
             let actor_json = verified_actor.and_then(|a| serde_json::to_string(a).ok());
+            let ws_val = workspace_id.map(ToString::to_string);
             conn.execute(
                 "INSERT OR IGNORE INTO pending_tasks
-                 (task_id, target_id, caller_id, auth_header, payload, enqueued_at, expires_at, expires_at_ms, verified_actor_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 (task_id, target_id, caller_id, auth_header, payload, enqueued_at, expires_at, expires_at_ms, verified_actor_json, workspace_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 vec![
                     DbValue::from(task_id),
                     DbValue::from(target_id),
@@ -540,6 +544,7 @@ impl HubSqliteStore {
                     DbValue::from(expires_at_secs),
                     DbValue::from(expires_at_ms),
                     DbValue::from(actor_json),
+                    DbValue::from(ws_val),
                 ],
             )
             .await
@@ -587,7 +592,7 @@ impl HubSqliteStore {
         let conn = self.conn.lock().await;
         let mut rows = conn
             .query(
-                "SELECT task_id, target_id, caller_id, auth_header, payload, enqueued_at, expires_at, expires_at_ms, verified_actor_json
+                "SELECT task_id, target_id, caller_id, auth_header, payload, enqueued_at, expires_at, expires_at_ms, verified_actor_json, workspace_id
                  FROM pending_tasks
                  WHERE target_id = ?1 AND (expires_at_ms <= 0 OR expires_at_ms > ?2)
                  ORDER BY enqueued_at ASC, rowid ASC",
@@ -598,6 +603,7 @@ impl HubSqliteStore {
         let mut out = Vec::new();
         while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
             let actor_json = row_opt_str(&row, 8)?;
+            let workspace_id = row_opt_str(&row, 9)?;
             out.push(StoredPendingTask {
                 task_id: row_str(&row, 0)?,
                 target_id: row_str(&row, 1)?,
@@ -607,6 +613,7 @@ impl HubSqliteStore {
                 enqueued_at: row_i64(&row, 5)?,
                 expires_at: row_i64(&row, 6)?,
                 expires_at_ms: row_i64(&row, 7)?,
+                workspace_id,
                 verified_actor: actor_json.and_then(|s| serde_json::from_str(&s).ok()),
             });
         }

@@ -5,7 +5,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
-use chrono::Local;
 use marklet_core::config::schedule::{
     evaluate_schedule_at, parse_schedule, preview_next_fires, WorkflowScheduleInput,
 };
@@ -298,10 +297,11 @@ pub(super) struct PreviewScheduleBody {
 }
 
 pub(super) async fn preview_schedule_route(
+    State(state): State<Arc<DaemonState>>,
     Json(body): Json<PreviewScheduleBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let sched = parse_schedule(&body.schedule).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    let now = Local::now();
+    let now = state.autorun.clock().now_local();
     let count = body.count.unwrap_or(5).min(10);
     let eval = evaluate_schedule_at(&sched, &now);
     let upcoming_runs = preview_next_fires(&sched, &now, count);

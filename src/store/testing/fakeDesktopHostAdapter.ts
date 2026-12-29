@@ -9,6 +9,7 @@ export class FakeDesktopHostAdapter implements DesktopHostPort {
   closedNotifications: string[] = [];
   focusedWindows: string[] = [];
   alwaysOnTopUpdates: Array<{ windowId: string; alwaysOnTop: boolean }> = [];
+  openedUrls: string[] = [];
   pickedDirectoryResult: string | null = null;
   registeredShortcuts: string[] = [];
   quitCount = 0;
@@ -61,6 +62,10 @@ export class FakeDesktopHostAdapter implements DesktopHostPort {
 
   setWindowAlwaysOnTop(windowId: string, alwaysOnTop: boolean): void {
     this.alwaysOnTopUpdates.push({ windowId, alwaysOnTop });
+  }
+
+  openExternalUrl(url: string): void {
+    this.openedUrls.push(url);
   }
 
   async pickWorkspaceDirectory(): Promise<string | null> {

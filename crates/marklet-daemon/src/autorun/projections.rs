@@ -25,12 +25,8 @@ struct ScheduleTimingProjection {
     next_run_at: Option<String>,
 }
 
-fn parse_last_fire_local(
-    last_fire_ts: Option<&str>,
-    last_run_at: Option<&str>,
-) -> Option<DateTime<chrono::Local>> {
+fn parse_last_fire_local(last_fire_ts: Option<&str>) -> Option<DateTime<chrono::Local>> {
     last_fire_ts
-        .or(last_run_at)
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&chrono::Local))
 }
@@ -41,39 +37,21 @@ fn project_schedule_timing(
     workflow_name: &str,
     persisted_rule_states: &HashMap<(String, String, String), String>,
     ephemeral: Option<&EphemeralScheduleState>,
-    latest_run_started_at: Option<&str>,
     now_local: &DateTime<chrono::Local>,
     preview_count: usize,
 ) -> ScheduleTimingProjection {
     let eval = evaluate_schedule_at(sched, now_local);
     let mem_ts = ephemeral.and_then(|e| e.last_fire.as_deref());
-    let persisted_ts = eval
+    let active_persisted_ts = eval
         .rule_index
         .and_then(|idx| sched.rules.get(idx).map(|r| schedule_rule_key(idx, r)))
         .and_then(|rk| {
             persisted_rule_states
                 .get(&(workspace_id.to_string(), workflow_name.to_string(), rk))
                 .map(String::as_str)
-        })
-        .or_else(|| {
-            sched
-                .rules
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, r)| {
-                    persisted_rule_states
-                        .get(&(
-                            workspace_id.to_string(),
-                            workflow_name.to_string(),
-                            schedule_rule_key(idx, r),
-                        ))
-                        .map(String::as_str)
-                })
-                .max()
         });
-    let effective_mem_or_persisted = persisted_ts.or(mem_ts).map(ToString::to_string);
-    let last_fire_local =
-        parse_last_fire_local(effective_mem_or_persisted.as_deref(), latest_run_started_at);
+    let effective_mem_or_persisted = active_persisted_ts.or(mem_ts).map(ToString::to_string);
+    let last_fire_local = parse_last_fire_local(effective_mem_or_persisted.as_deref());
     let upcoming_runs = if sched.enabled {
         preview_next_fires_with_last_fire(sched, now_local, last_fire_local.as_ref(), preview_count)
     } else {
@@ -149,7 +127,6 @@ impl AutorunEngine {
                     &parsed.name,
                     &persisted_rule_states,
                     eph,
-                    latest.as_ref().map(|(_, ts, _)| ts.as_str()),
                     &now_local,
                     5,
                 );
@@ -396,7 +373,6 @@ impl AutorunEngine {
                                 &wf_name,
                                 &persisted_rule_states,
                                 eph,
-                                latest_run.as_ref().map(|(_, ts, _)| ts.as_str()),
                                 &now_local,
                                 1,
                             );

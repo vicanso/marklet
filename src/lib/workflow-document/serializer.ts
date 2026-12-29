@@ -11,12 +11,78 @@ import {
   scheduleApiToModel,
   type WorkflowScheduleModel,
 } from "./schedule";
-import type { WorkflowDocument } from "./schemaAndVars";
+import type { ErroredFrontmatterField, WorkflowDocument } from "./schemaAndVars";
 import {
   formatYamlScalar,
   serializeStringMapYaml,
   serializeYamlKeyValue,
 } from "./yamlFormat";
+
+const TOP_LEVEL_KEY_RE = /^(?:[A-Za-z0-9_.][A-Za-z0-9_.-]*|"[^"]+"|'[^']+')\s*:/;
+
+/**
+ * Extract raw top-level YAML blocks from workflow frontmatter for fields whose
+ * typed values were nulled by domain validation errors (`timeout`, `schedule`,
+ * `token_budget`, `conversation`), so Visual edits never silently wipe them.
+ */
+function extractFrontmatterTopLevelBlock(
+  rawMarkdown: string,
+  targetKey: ErroredFrontmatterField,
+): string | null {
+  const lines = rawMarkdown.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  if (lines[0]?.trim() !== "---") return null;
+  const fmEndIdx = lines.findIndex((l, idx) => idx > 0 && l.trim() === "---");
+  if (fmEndIdx === -1) return null;
+
+  const fmLines = lines.slice(1, fmEndIdx);
+  const targetRe = new RegExp(`^(?:["']?)${targetKey}(?:["']?)\\s*:(.*)$`);
+
+  for (let i = 0; i < fmLines.length; i += 1) {
+    const line = fmLines[i];
+    if (line.startsWith(" ") || line.startsWith("\t")) continue;
+    const match = targetRe.exec(line);
+    if (!match) continue;
+
+    let end = i + 1;
+    while (end < fmLines.length) {
+      const cur = fmLines[end];
+      if (!cur.startsWith(" ") && !cur.startsWith("\t")) {
+        const trimmed = cur.trim();
+        if (trimmed !== "" && !trimmed.startsWith("#") && TOP_LEVEL_KEY_RE.test(cur)) {
+          break;
+        }
+      }
+      end += 1;
+    }
+
+    while (end > i + 1) {
+      const tail = fmLines[end - 1];
+      const trimmed = tail.trim();
+      if (
+        trimmed === "" ||
+        (!tail.startsWith(" ") && !tail.startsWith("\t") && trimmed.startsWith("#"))
+      ) {
+        end -= 1;
+      } else {
+        break;
+      }
+    }
+
+    const blockLines = fmLines.slice(i, end);
+    const inlineVal = match[1].trim();
+    const isExplicitNullScalar =
+      blockLines.length === 1 &&
+      (inlineVal === "" ||
+        inlineVal.startsWith("#") ||
+        inlineVal === "null" ||
+        inlineVal === "~");
+    if (isExplicitNullScalar) return null;
+
+    return blockLines.join("\n");
+  }
+
+  return null;
+}
 
 /** Fallback parser for `## <step_id>` sections from raw Markdown body. */
 export function extractPromptsFromMarkdown(rawMarkdown: string): Record<string, string> {
@@ -181,6 +247,27 @@ export function fromParsedWorkflow(
     };
   });
 
+  const sourceMarkdown = rawMarkdown ?? parsed.raw_markdown ?? "";
+  const preservedBlocks: Partial<Record<ErroredFrontmatterField, string>> = {};
+  if (sourceMarkdown) {
+    if (!(parsed.timeout && parsed.timeout.trim())) {
+      const rawTimeout = extractFrontmatterTopLevelBlock(sourceMarkdown, "timeout");
+      if (rawTimeout) preservedBlocks.timeout = rawTimeout;
+    }
+    if (!schedule) {
+      const rawSchedule = extractFrontmatterTopLevelBlock(sourceMarkdown, "schedule");
+      if (rawSchedule) preservedBlocks.schedule = rawSchedule;
+    }
+    if (!tokenBudget) {
+      const rawBudget = extractFrontmatterTopLevelBlock(sourceMarkdown, "token_budget");
+      if (rawBudget) preservedBlocks.token_budget = rawBudget;
+    }
+    if (!parsed.conversation) {
+      const rawConv = extractFrontmatterTopLevelBlock(sourceMarkdown, "conversation");
+      if (rawConv) preservedBlocks.conversation = rawConv;
+    }
+  }
+
   return {
     name: parsed.name ?? "",
     ...(parsed.title && parsed.title.trim() ? { title: parsed.title } : {}),
@@ -213,6 +300,9 @@ export function fromParsedWorkflow(
       : null,
     input_schema: inputSchema,
     output_schema: outputSchema,
+    ...(Object.keys(preservedBlocks).length > 0
+      ? { preserved_frontmatter_blocks: preservedBlocks }
+      : {}),
     steps,
     prompts,
   };
@@ -500,6 +590,8 @@ export function toWorkflowMarkdown(doc: WorkflowDocument): string {
     if (doc.conversation.compact === false) {
       fm.push("  compact: false");
     }
+  } else if (doc.preserved_frontmatter_blocks?.conversation) {
+    fm.push(...doc.preserved_frontmatter_blocks.conversation.split("\n"));
   }
 
   const maxToolSteps = Math.max(1, Math.round(doc.max_tool_steps || 5));
@@ -520,10 +612,14 @@ export function toWorkflowMarkdown(doc: WorkflowDocument): string {
   }
   if (doc.timeout && doc.timeout.trim().length > 0) {
     fm.push(`timeout: ${formatYamlScalar(doc.timeout.trim())}`);
+  } else if (doc.preserved_frontmatter_blocks?.timeout) {
+    fm.push(...doc.preserved_frontmatter_blocks.timeout.split("\n"));
   }
 
   if (doc.schedule) {
     fm.push(...serializeScheduleFrontmatter(doc.schedule));
+  } else if (doc.preserved_frontmatter_blocks?.schedule) {
+    fm.push(...doc.preserved_frontmatter_blocks.schedule.split("\n"));
   }
 
   if (doc.token_budget) {
@@ -546,6 +642,8 @@ export function toWorkflowMarkdown(doc: WorkflowDocument): string {
       fm.push("token_budget:");
       fm.push("  enabled: false");
     }
+  } else if (doc.preserved_frontmatter_blocks?.token_budget) {
+    fm.push(...doc.preserved_frontmatter_blocks.token_budget.split("\n"));
   }
 
   if (Array.isArray(doc.triggers) && doc.triggers.length > 0) {

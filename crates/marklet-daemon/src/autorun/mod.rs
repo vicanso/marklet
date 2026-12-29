@@ -266,7 +266,13 @@ pub enum WorkflowMutation<'a> {
         workspace_id: &'a str,
         workflow_name: &'a str,
     },
-    WatchersStale,
+    WorkspaceReconciled {
+        workspace_id: String,
+        clear_skips: bool,
+    },
+    WorkspaceDeleted {
+        workspace_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -378,6 +384,9 @@ impl AutorunEngine {
             return;
         }
         let mut guard = self.loops.lock().await;
+        if self.shutdown_done.load(Ordering::SeqCst) {
+            return;
+        }
         if loops.file_watcher && guard.watcher.is_none() {
             let (stop_tx, stop_rx) = oneshot::channel();
             let (reload_tx, handle) = self.spawn_file_watcher_loop(stop_rx).await;
@@ -505,7 +514,18 @@ impl AutorunEngine {
     /// `last_skip_reason` (even when persisted `schedule_rule_state` rows exist), and clears
     /// ephemeral `last_fire` if no persisted `schedule_rule_state` rows exist for that workflow.
     pub async fn on_run_finished(&self, run: &RunRecord) {
-        if run.origin.kind != "manual" || run.status != RunStatus::Completed {
+        if run.parent_trace_id.is_some() || run.status != RunStatus::Completed {
+            return;
+        }
+        let origin_kind = {
+            let raw = run.origin.kind.trim().to_ascii_lowercase();
+            if raw.is_empty() {
+                RunOrigin::from_source(&run.source).kind
+            } else {
+                raw
+            }
+        };
+        if origin_kind != "manual" {
             return;
         }
         let has_persisted = self
@@ -625,7 +645,98 @@ impl AutorunEngine {
                     .await;
                 self.clear_ephemeral_all(workspace_id, workflow_name).await;
             }
-            WorkflowMutation::WatchersStale => {
+            WorkflowMutation::WorkspaceReconciled {
+                workspace_id,
+                clear_skips,
+            } => {
+                let ws_path_opt = if let Some(daemon) = self.daemon() {
+                    let guard = daemon.runtimes.read().await;
+                    guard
+                        .get(&workspace_id)
+                        .map(|rt| PathBuf::from(&rt.workspace.path))
+                } else {
+                    None
+                };
+                let ws_path = match ws_path_opt {
+                    Some(p) => Some(p),
+                    None => self
+                        .store
+                        .get_workspace(&workspace_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|ws| PathBuf::from(ws.path)),
+                };
+                let Some(ws_path) = ws_path else {
+                    self.refresh_watchers().await;
+                    return;
+                };
+
+                let wf_dir = ws_path.join("workflows");
+                let snap = self.workflow_cache.load(&wf_dir);
+                let mut keep_names = std::collections::HashSet::new();
+                for entry in &snap.entries {
+                    if !entry.resolved_name.trim().is_empty() {
+                        keep_names.insert(entry.resolved_name.clone());
+                    }
+                    if !entry.stem.trim().is_empty() {
+                        keep_names.insert(entry.stem.clone());
+                    }
+                }
+
+                let _ = self
+                    .store
+                    .prune_workspace_missing_workflows(&workspace_id, &keep_names)
+                    .await;
+                {
+                    let mut guard = self.ephemeral_state.write().await;
+                    guard.retain(|(ws_id, wf), _| ws_id != &workspace_id || keep_names.contains(wf));
+                }
+
+                for entry in &snap.entries {
+                    let Ok(ref parsed) = entry.parsed else {
+                        continue;
+                    };
+                    match &parsed.schedule {
+                        Some(sched) if sched.enabled => {
+                            let active_keys: Vec<String> = sched
+                                .rules
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, r)| schedule_rule_key(idx, r))
+                                .collect();
+                            let _ = self
+                                .store
+                                .prune_stale_schedule_rule_states(
+                                    &workspace_id,
+                                    &parsed.name,
+                                    &active_keys,
+                                )
+                                .await;
+                            if clear_skips {
+                                self.clear_ephemeral_skip(&workspace_id, &parsed.name).await;
+                            }
+                        }
+                        _ => {
+                            let _ = self
+                                .store
+                                .delete_schedule_rule_states(&workspace_id, &parsed.name)
+                                .await;
+                            self.clear_ephemeral_all(&workspace_id, &parsed.name).await;
+                        }
+                    }
+                }
+                self.refresh_watchers().await;
+            }
+            WorkflowMutation::WorkspaceDeleted { workspace_id } => {
+                self.ephemeral_state
+                    .write()
+                    .await
+                    .retain(|(ws_id, _), _| ws_id != &workspace_id);
+                let _ = self
+                    .store
+                    .delete_workspace_autorun_state(&workspace_id)
+                    .await;
                 self.refresh_watchers().await;
             }
         }

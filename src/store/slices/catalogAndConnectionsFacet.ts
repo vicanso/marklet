@@ -255,6 +255,12 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     try {
       const queryWs = scope === "workspace" ? wsId : "all";
       const res = await deps.daemon.call("system.stats", { range, workspaceId: queryWs });
+      if (scope === "workspace" && wsId !== untracked(deps.getActiveWorkspaceId)) {
+        return res.stats;
+      }
+      if (range !== untracked(statsRange) || scope !== untracked(statsScope)) {
+        return res.stats;
+      }
       statsOverview.set(res.stats);
       return res.stats;
     } finally {
@@ -281,6 +287,12 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     const scope = untracked(statsScope);
     const targetWs = wsId ?? (scope === "workspace" ? untracked(deps.getActiveWorkspaceId) : "all");
     const res = await deps.daemon.call("system.overviewProblems", { workspaceId: targetWs || "all" });
+    if (targetWs && targetWs !== "all" && targetWs !== untracked(deps.getActiveWorkspaceId)) {
+      return res;
+    }
+    if (wsId === undefined && scope !== untracked(statsScope)) {
+      return res;
+    }
     overviewProblems.set(res);
     return res;
   };
@@ -297,6 +309,12 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       since: sinceIso,
       workspaceId: targetWs || "all",
     });
+    if (targetWs && targetWs !== "all" && targetWs !== untracked(deps.getActiveWorkspaceId)) {
+      return res;
+    }
+    if (wsId === undefined && scope !== untracked(statsScope)) {
+      return res;
+    }
     overviewSince.set(res);
     return res;
   };
@@ -305,6 +323,9 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     const res = await deps.daemon.call("system.schedulesList", {
       workspaceId: wsId || "all",
     });
+    if (wsId && wsId !== "all" && wsId !== untracked(deps.getActiveWorkspaceId)) {
+      return res.schedules ?? [];
+    }
     schedules.set(res.schedules ?? []);
     return res.schedules ?? [];
   };
@@ -319,6 +340,7 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
   const refreshServices = async (wsId: string = untracked(deps.getActiveWorkspaceId)) => {
     if (!wsId) return [];
     const res = await deps.daemon.call("services.list", { workspaceId: wsId });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return res.services ?? [];
     applyServicesListResult(res);
     return res.services ?? [];
   };
@@ -328,7 +350,9 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     const res = await deps.daemon.call("services.saveYaml", { workspaceId: wsId, rawYaml });
-    applyServicesMutationResult(res);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyServicesMutationResult(res);
+    }
     pushToast({
       title: L("Saved config/schedules.yaml", "已保存服务配置 schedules.yaml"),
       tone: "success",
@@ -353,8 +377,10 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       service,
       originalId,
     });
-    applyServicesMutationResult(res);
-    void refreshSecrets(wsId);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyServicesMutationResult(res);
+      void refreshSecrets(wsId);
+    }
     pushToast({
       title: originalId
         ? L(`Updated service ${service.id}`, `已更新后台服务 ${service.id}`)
@@ -369,8 +395,10 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     const res = await deps.daemon.call("services.remove", { workspaceId: wsId, serviceId });
-    applyServicesMutationResult(res);
-    void refreshSecrets(wsId);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyServicesMutationResult(res);
+      void refreshSecrets(wsId);
+    }
     pushToast({
       title: L(`Deleted service ${serviceId}`, `已删除后台服务 ${serviceId}`),
       tone: "info",
@@ -388,7 +416,9 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       serviceId,
       enabled,
     });
-    applyServicesMutationResult(res);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyServicesMutationResult(res);
+    }
     pushToast({
       title: enabled
         ? L(`Enabled auto-start for ${serviceId}`, `已开启 ${serviceId} 随应用启动`)
@@ -408,9 +438,11 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       serviceId,
       action,
     });
-    serviceStatuses.update((prev) =>
-      prev.map((s) => (s.id === serviceId && s.workspace_id === wsId ? res.status : s)),
-    );
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      serviceStatuses.update((prev) =>
+        prev.map((s) => (s.id === serviceId && s.workspace_id === wsId ? res.status : s)),
+      );
+    }
     return res.status;
   };
 
@@ -491,6 +523,7 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
   const refreshSecrets = async (wsId: string = untracked(deps.getActiveWorkspaceId)) => {
     if (!wsId) return [];
     const res = await deps.daemon.call("workspaces.secretsList", { workspaceId: wsId });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return res.secrets ?? [];
     secrets.set(res.secrets ?? []);
     return res.secrets ?? [];
   };
@@ -522,6 +555,7 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
   ) => {
     if (!wsId) return null;
     const res = await deps.daemon.call("tools.overview", { workspaceId: wsId, includeRaw });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return res;
     applyToolsOverview(res);
     return res;
   };
@@ -531,6 +565,7 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     const res = await deps.daemon.call("tools.rawGet", { workspaceId: wsId, file });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return res;
     batch(() => {
       selectedToolsFile.set(res.file);
       toolsYamlDraft.set(res.raw_yaml);
@@ -548,9 +583,11 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       rawYaml,
       file: file ?? untracked(selectedToolsFile),
     });
-    applyToolsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshHealth();
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyToolsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshHealth();
+    }
     pushToast({
       title: L("Reloaded tools & connections", "已重载工具与连接"),
       tone: "success",
@@ -566,9 +603,11 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       workspaceId: wsId,
       allowedHosts,
     });
-    applyToolsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshHealth();
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyToolsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshHealth();
+    }
     pushToast({
       title: L("Updated sandbox HTTP allowlist", "已更新沙箱 HTTP 域名白名单"),
       tone: "success",
@@ -586,9 +625,11 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       tool,
       originalName,
     });
-    applyToolsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshHealth();
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyToolsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshHealth();
+    }
     pushToast({
       title: originalName
         ? L(`Updated tool ${tool.name}`, `已更新工具 ${tool.name}`)
@@ -603,9 +644,11 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     const res = await deps.daemon.call("tools.remove", { workspaceId: wsId, toolName });
-    applyToolsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshHealth();
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyToolsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshHealth();
+    }
     pushToast({
       title: L(`Removed tool ${toolName}`, `已删除工具 ${toolName}`),
       tone: "info",
@@ -631,9 +674,11 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       server,
       originalName,
     });
-    applyToolsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshHealth();
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyToolsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshHealth();
+    }
     pushToast({
       title: originalName
         ? L(`Updated MCP server ${server.name}`, `已更新 MCP 服务 ${server.name}`)
@@ -648,9 +693,11 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     const res = await deps.daemon.call("mcp.remove", { workspaceId: wsId, serverName });
-    applyToolsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshHealth();
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyToolsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshHealth();
+    }
     pushToast({
       title: L(`Removed MCP server ${serverName}`, `已删除 MCP 服务 ${serverName}`),
       tone: "info",
@@ -663,10 +710,12 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     const res = await deps.daemon.call("mcp.reconnect", { workspaceId: wsId, serverName });
-    batch(() => {
-      mcpServers.set(res.mcp_servers ?? []);
-      tools.set(res.tools ?? []);
-    });
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      batch(() => {
+        mcpServers.set(res.mcp_servers ?? []);
+        tools.set(res.tools ?? []);
+      });
+    }
     pushToast({
       title: L(`Reconnected MCP server ${serverName}`, `已重连 MCP 服务 ${serverName}`),
       tone: "info",
@@ -684,9 +733,11 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       peer,
       originalName,
     });
-    applyToolsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshSecrets(wsId);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyToolsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshSecrets(wsId);
+    }
     pushToast({
       title: originalName
         ? L(`Updated A2A peer ${peer.name}`, `已更新 A2A 对等节点 ${peer.name}`)
@@ -701,9 +752,11 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     const res = await deps.daemon.call("a2a.remove", { workspaceId: wsId, peerName });
-    applyToolsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshSecrets(wsId);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyToolsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshSecrets(wsId);
+    }
     pushToast({
       title: L(`Removed A2A peer ${peerName}`, `已删除 A2A 对等节点 ${peerName}`),
       tone: "info",
@@ -716,10 +769,12 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     const res = await deps.daemon.call("a2a.refresh", { workspaceId: wsId, peerName });
-    batch(() => {
-      a2aPeers.set(res.a2a_peers ?? []);
-      tools.set(res.tools ?? []);
-    });
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      batch(() => {
+        a2aPeers.set(res.a2a_peers ?? []);
+        tools.set(res.tools ?? []);
+      });
+    }
     const ok = res.peer?.state === "connected";
     pushToast({
       title: ok
@@ -737,6 +792,7 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
   const refreshModels = async (wsId: string = untracked(deps.getActiveWorkspaceId)) => {
     if (!wsId) return null;
     const res = await deps.daemon.call("models.overview", { workspaceId: wsId });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return res;
     applyModelsOverview(res);
     return res;
   };
@@ -746,10 +802,12 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     const res = await deps.daemon.call("models.saveYaml", { workspaceId: wsId, rawYaml });
-    applyModelsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshSecrets(wsId);
-    void refreshHealth();
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyModelsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshSecrets(wsId);
+      void refreshHealth();
+    }
     pushToast({
       title: L("Saved models.yaml", "已保存 models.yaml"),
       tone: "success",
@@ -762,9 +820,11 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     const res = await deps.daemon.call("models.setDefault", { workspaceId: wsId, modelName });
-    applyModelsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshHealth();
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyModelsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshHealth();
+    }
     pushToast({
       title: modelName
         ? L(`Default model set to ${modelName}`, `已将 ${modelName} 设为默认模型`)
@@ -784,10 +844,12 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       model,
       originalName,
     });
-    applyModelsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshSecrets(wsId);
-    void refreshHealth();
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyModelsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshSecrets(wsId);
+      void refreshHealth();
+    }
     pushToast({
       title: originalName
         ? L(`Updated model ${model.name}`, `已更新模型 ${model.name}`)
@@ -802,9 +864,11 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     const res = await deps.daemon.call("models.remove", { workspaceId: wsId, modelName });
-    applyModelsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshHealth();
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyModelsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshHealth();
+    }
     pushToast({
       title: L(`Removed model ${modelName}`, `已删除模型 ${modelName}`),
       tone: "info",
@@ -830,6 +894,7 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
   const refreshConnections = async (wsId: string = untracked(deps.getActiveWorkspaceId)) => {
     if (!wsId) return null;
     const res = await deps.daemon.call("connections.overview", { workspaceId: wsId });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return res;
     applyConnectionsOverview(res, wsId);
     return res;
   };
@@ -839,8 +904,10 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
     wsId: string = untracked(deps.getActiveWorkspaceId),
   ) => {
     const res = await deps.daemon.call("connections.saveYaml", { workspaceId: wsId, rawYaml });
-    applyConnectionsOverview(res, wsId);
-    await afterConnectionMutation(wsId);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyConnectionsOverview(res, wsId);
+      await afterConnectionMutation(wsId);
+    }
     pushToast({
       title: L("Saved connections.yaml", "已保存 connections.yaml"),
       tone: "success",
@@ -858,8 +925,10 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       connection,
       originalName,
     });
-    applyConnectionsOverview(res, wsId);
-    await afterConnectionMutation(wsId);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyConnectionsOverview(res, wsId);
+      await afterConnectionMutation(wsId);
+    }
     pushToast({
       title: originalName
         ? L(`Updated connection ${connection.name}`, `已更新连接 ${connection.name}`)
@@ -877,8 +946,10 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       workspaceId: wsId,
       connectionName,
     });
-    applyConnectionsOverview(res, wsId);
-    await afterConnectionMutation(wsId);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyConnectionsOverview(res, wsId);
+      await afterConnectionMutation(wsId);
+    }
     pushToast({
       title: L(`Removed connection ${connectionName}`, `已删除连接 ${connectionName}`),
       tone: "info",
@@ -911,6 +982,7 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       workspaceId: wsId,
       connectionName,
     });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return status;
     knowledgeIndexByKey.update((prev) => ({ ...prev, [kbKey(wsId, connectionName)]: status }));
     return status;
   };
@@ -923,7 +995,9 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       workspaceId: wsId,
       connectionName,
     });
-    knowledgeIndexByKey.update((prev) => ({ ...prev, [kbKey(wsId, connectionName)]: status }));
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      knowledgeIndexByKey.update((prev) => ({ ...prev, [kbKey(wsId, connectionName)]: status }));
+    }
     pushToast({
       title: L(`Reindexed ${connectionName}`, `已重建 ${connectionName} 索引`),
       description: L(
@@ -999,6 +1073,7 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
   const refreshActors = async (wsId: string = untracked(deps.getActiveWorkspaceId)) => {
     if (!wsId) return null;
     const res = await deps.daemon.call("workspaces.actorsGet", { workspaceId: wsId });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return res;
     applyActorsOverview(res);
     return res;
   };
@@ -1011,8 +1086,10 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       workspaceId: wsId,
       groups,
     });
-    applyActorsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyActorsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+    }
     pushToast({
       title: L("Saved actor groups", "已保存执行主体分组"),
       tone: "success",
@@ -1028,8 +1105,10 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       workspaceId: wsId,
       raw_yaml: rawYaml,
     });
-    applyActorsOverview(res);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      applyActorsOverview(res);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+    }
     pushToast({
       title: L("Saved actors.yaml", "已保存 actors.yaml"),
       tone: "success",
@@ -1040,6 +1119,7 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
   const refreshWorkspaceConfig = async (wsId: string = untracked(deps.getActiveWorkspaceId)) => {
     if (!wsId) return null;
     const cfg = await deps.daemon.call("workspaces.configGet", { workspaceId: wsId });
+    if (wsId !== untracked(deps.getActiveWorkspaceId)) return cfg;
     workspaceConfig.set(cfg);
     return cfg;
   };
@@ -1058,10 +1138,12 @@ export function createCatalogAndConnectionsFacet(deps: CatalogAndConnectionsDeps
       workspaceId: wsId,
       ...patch,
     });
-    workspaceConfig.set(cfg);
-    deps.onWorkspaceConfigSaved?.(wsId);
-    if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
-    void refreshHealth();
+    if (wsId === untracked(deps.getActiveWorkspaceId)) {
+      workspaceConfig.set(cfg);
+      deps.onWorkspaceConfigSaved?.(wsId);
+      if (deps.onWorkflowsNeedRefresh) await deps.onWorkflowsNeedRefresh(wsId);
+      void refreshHealth();
+    }
     pushToast({
       title: toastTitle ?? L("Saved workspace timezone & settings", "已保存工作区时区与设置"),
       tone: "success",

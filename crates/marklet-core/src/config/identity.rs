@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -24,6 +25,7 @@ pub const MAX_JWT_CLOCK_SKEW_SECS: i64 = 10;
 pub const MAX_JWT_LIFETIME_SECS: i64 = 60;
 pub const DEFAULT_JWT_TTL_SECS: i64 = 30;
 pub const LIVE_JTI_CACHE_TTL_SECS: i64 = 90;
+pub const MAX_REPLAY_JTI_CACHE_ENTRIES: usize = 16_384;
 pub const DEFAULT_OFFLINE_TASK_TTL_SECS: i64 = 86_400;
 pub const MAX_JTI_LEN: usize = 128;
 pub const MAX_PROBE_NONCE_LEN: usize = 128;
@@ -788,10 +790,16 @@ pub fn sign_request_eddsa_jwt(
     )
 }
 
+#[derive(Debug, Default)]
+struct ReplayJtiCacheState {
+    entries: HashMap<(String, String), i64>,
+    last_sweep: Option<(Instant, i64)>,
+}
+
 /// Thread-safe in-memory `(iss, jti)` TTL replay cache (`90s` window for live requests).
 #[derive(Debug, Default)]
 pub struct ReplayJtiCache {
-    seen: Mutex<HashMap<(String, String), i64>>,
+    seen: Mutex<ReplayJtiCacheState>,
 }
 
 impl ReplayJtiCache {
@@ -800,7 +808,7 @@ impl ReplayJtiCache {
     }
 
     pub fn len(&self) -> usize {
-        self.seen.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -817,15 +825,24 @@ impl ReplayJtiCache {
     ) -> Result<(), String> {
         let mut guard = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let key = (iss.to_string(), jti.to_string());
-        if let Some(&exp) = guard.get(&key) {
-            if exp > now_secs {
-                return Err("replay_detected: duplicate jti".to_string());
-            }
+        if let Some(&exp) = guard.entries.get(&key)
+            && exp > now_secs
+        {
+            return Err("replay_detected: duplicate jti".to_string());
         }
-        if guard.len() >= 1024 {
-            guard.retain(|_, exp| *exp > now_secs);
+        let can_sweep = guard.last_sweep.is_none_or(|(at, prev_secs)| {
+            at.elapsed() >= Duration::from_secs(1) || now_secs > prev_secs
+        });
+        if guard.entries.len() >= 1024 && can_sweep {
+            guard.entries.retain(|_, exp| *exp > now_secs);
+            guard.last_sweep = Some((Instant::now(), now_secs));
         }
-        guard.insert(key, now_secs.saturating_add(ttl_secs));
+        if !guard.entries.contains_key(&key)
+            && guard.entries.len() >= MAX_REPLAY_JTI_CACHE_ENTRIES
+        {
+            return Err("replay_cache_full: active JTI replay cache limit reached".to_string());
+        }
+        guard.entries.insert(key, now_secs.saturating_add(ttl_secs));
         Ok(())
     }
 }

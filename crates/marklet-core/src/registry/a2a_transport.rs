@@ -7,6 +7,53 @@ use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 
+pub const MAX_LAN_PROBE_RESPONSE_BYTES: usize = 1024 * 1024;
+pub const MAX_A2A_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+fn max_response_bytes(profile: TransportProfile) -> usize {
+    match profile {
+        TransportProfile::LanProbe => MAX_LAN_PROBE_RESPONSE_BYTES,
+        TransportProfile::LanRpc | TransportProfile::Hub | TransportProfile::External => {
+            MAX_A2A_RESPONSE_BYTES
+        }
+    }
+}
+
+fn is_disallowed_redirect_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_private()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+}
+
+fn is_disallowed_redirect_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_disallowed_redirect_ipv4(mapped);
+    }
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (v6.segments()[0] & 0xffc0) == 0xfe80
+        || (v6.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_disallowed_external_redirect_url(url: &reqwest::Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return true;
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => is_disallowed_redirect_ipv4(v4),
+        Some(url::Host::Ipv6(v6)) => is_disallowed_redirect_ipv6(v6),
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+        None => true,
+    }
+}
+
 /// Network trust & redirect profile applied by [`A2aTransport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportProfile {
@@ -163,7 +210,13 @@ impl TransportResponse {
             TransportBody::Streaming(mut stream) => {
                 let mut out = Vec::new();
                 while let Some(chunk) = stream.next().await {
-                    out.extend_from_slice(&chunk?);
+                    let bytes = chunk?;
+                    if out.len().saturating_add(bytes.len()) > MAX_A2A_RESPONSE_BYTES {
+                        return Err(TransportFault::io(format!(
+                            "response_too_large: streamed A2A body exceeds {MAX_A2A_RESPONSE_BYTES} byte limit"
+                        )));
+                    }
+                    out.extend_from_slice(&bytes);
                 }
                 Ok(out)
             }
@@ -219,6 +272,19 @@ impl ReqwestA2aTransport {
 
         let external = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many redirects");
+                }
+                if is_disallowed_external_redirect_url(attempt.url()) {
+                    let msg = format!(
+                        "blocked external redirect to disallowed target `{}`",
+                        attempt.url()
+                    );
+                    return attempt.error(msg);
+                }
+                attempt.follow()
+            }))
             .connect_timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -273,6 +339,15 @@ impl A2aTransport for ReqwestA2aTransport {
 
         let resp = builder.send().await.map_err(map_reqwest_error)?;
         let status = resp.status().as_u16();
+        let max_bytes = max_response_bytes(req.profile);
+        if resp
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err(TransportFault::io(format!(
+                "response_too_large: A2A response Content-Length exceeds {max_bytes} byte limit"
+            )));
+        }
 
         let mut headers = HashMap::new();
         for (k, v) in resp.headers() {
@@ -288,13 +363,38 @@ impl A2aTransport for ReqwestA2aTransport {
                 .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
         let body = if is_sse {
-            let stream = resp
-                .bytes_stream()
-                .map(|item| item.map(|b| b.to_vec()).map_err(map_reqwest_error));
+            let stream = futures::stream::try_unfold(
+                (resp.bytes_stream(), 0usize, max_bytes),
+                |(mut inner, seen, cap)| async move {
+                    match inner.next().await {
+                        None => Ok(None),
+                        Some(Err(err)) => Err(map_reqwest_error(err)),
+                        Some(Ok(chunk)) => {
+                            let next_seen = seen.saturating_add(chunk.len());
+                            if next_seen > cap {
+                                return Err(TransportFault::io(format!(
+                                    "response_too_large: A2A streamed response exceeds {cap} byte limit"
+                                )));
+                            }
+                            Ok(Some((chunk.to_vec(), (inner, next_seen, cap))))
+                        }
+                    }
+                },
+            );
             TransportBody::Streaming(Box::pin(stream))
         } else {
-            let bytes = resp.bytes().await.map_err(map_reqwest_error)?;
-            TransportBody::Buffered(bytes.to_vec())
+            let mut stream = resp.bytes_stream();
+            let mut buf = Vec::new();
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.map_err(map_reqwest_error)?;
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(TransportFault::io(format!(
+                        "response_too_large: A2A response body exceeds {max_bytes} byte limit"
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            TransportBody::Buffered(buf)
         };
 
         Ok(TransportResponse {

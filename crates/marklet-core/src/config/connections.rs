@@ -356,27 +356,22 @@ pub fn ensure_workspace_knowledge_dirs(workspace_dir: &Path, conn: &ConnectionCo
         return;
     }
     for src in &conn.sources {
-        if is_workspace_relative_source_path(&src.path) && !has_secret_reference(&src.path) {
-            if let Ok(dir) = resolve_workspace_or_tilde_path(workspace_dir, &src.path) {
-                if !dir.exists() {
-                    let _ = std::fs::create_dir_all(&dir);
-                }
-            }
+        if is_workspace_relative_source_path(&src.path)
+            && !has_secret_reference(&src.path)
+            && let Ok(dir) = resolve_workspace_or_tilde_path(workspace_dir, &src.path)
+            && !dir.exists()
+        {
+            let _ = std::fs::create_dir_all(&dir);
         }
     }
-    if conn.access == ConnectionAccess::ReadWrite {
-        if let Some(raw_ingest) = conn.effective_ingest_dir() {
-            if is_workspace_relative_source_path(&raw_ingest)
-                && !has_secret_reference(&raw_ingest)
-            {
-                if let Ok(ingest_dir) = resolve_workspace_or_tilde_path(workspace_dir, &raw_ingest)
-                {
-                    if !ingest_dir.exists() {
-                        let _ = std::fs::create_dir_all(&ingest_dir);
-                    }
-                }
-            }
-        }
+    if conn.access == ConnectionAccess::ReadWrite
+        && let Some(raw_ingest) = conn.effective_ingest_dir()
+        && is_workspace_relative_source_path(&raw_ingest)
+        && !has_secret_reference(&raw_ingest)
+        && let Ok(ingest_dir) = resolve_workspace_or_tilde_path(workspace_dir, &raw_ingest)
+        && !ingest_dir.exists()
+    {
+        let _ = std::fs::create_dir_all(&ingest_dir);
     }
 }
 

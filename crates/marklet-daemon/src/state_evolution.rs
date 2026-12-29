@@ -60,6 +60,12 @@ impl DaemonState {
         self.mark_self_config_write(workspace_id).await;
         self.reload_workspace(workspace_id).await?;
         self.refresh_knowledge_watchers().await;
+        self.autorun
+            .on_workflow_mutation(crate::WorkflowMutation::WorkspaceReconciled {
+                workspace_id: workspace_id.to_string(),
+                clear_skips: true,
+            })
+            .await;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),
         });

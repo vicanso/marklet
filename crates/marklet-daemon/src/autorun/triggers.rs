@@ -600,7 +600,7 @@ impl AutorunEngine {
             .map_err(AutorunError::Internal)?;
         let autorun_outcome = self
             .store
-            .apply_run_terminal_autorun_transition(&rec)
+            .apply_run_terminal_autorun_transition_at(&rec, self.clock.now_utc())
             .await
             .unwrap_or_default();
         let _ = self.events_tx.send(RunEvent::RunFinished {

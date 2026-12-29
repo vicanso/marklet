@@ -35,6 +35,7 @@ import {
   type DiagnosticQuickFix,
   type FieldDiagnosticSummary,
   hasFieldErrors,
+  mergeFieldDiagnosticSummaries,
 } from "../../lib/workflowDocument";
 import { InlineFieldDiagnosticCallout } from "./inspector/InlineFieldDiagnosticCallout";
 import { WorkflowAllowedActorsField } from "./WorkflowAllowedActorsField";
@@ -99,7 +100,7 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
   const renderContent = () => (
     <View style={{ gap: 12 }}>
       <InlineFieldDiagnosticCallout
-        summary={diags().steps ?? diags().general}
+        summary={mergeFieldDiagnosticSummaries(diags().steps, diags().general) ?? undefined}
         onApplyQuickFix={props.onApplyQuickFix}
         testIDPrefix="wf-diag-workflow-general"
       />

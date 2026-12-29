@@ -111,6 +111,13 @@ impl BufferedSourceRecorder {
         }
     }
 
+    pub fn snapshot_sources(&self) -> Vec<SourceRecord> {
+        self.records
+            .lock()
+            .map(|g| g.iter().map(|(_, rec)| rec.clone()).collect())
+            .unwrap_or_default()
+    }
+
     pub fn take_entries(&self) -> Vec<(String, SourceRecord)> {
         self.records
             .lock()
@@ -157,6 +164,7 @@ pub struct RunSourceSession {
     scope: SourceScope,
     root_sources: Arc<Mutex<Vec<SourceRecord>>>,
     allowed_search_urls: Arc<Mutex<HashSet<String>>>,
+    extra_sinks: Vec<Arc<Mutex<Vec<SourceRecord>>>>,
 }
 
 impl Default for RunSourceSession {
@@ -171,7 +179,42 @@ impl RunSourceSession {
             scope: SourceScope::new_root(),
             root_sources: Arc::new(Mutex::new(Vec::new())),
             allowed_search_urls: Arc::new(Mutex::new(HashSet::new())),
+            extra_sinks: Vec::new(),
         }
+    }
+
+    pub fn is_buffered(&self) -> bool {
+        matches!(self.scope, SourceScope::Buffered(_))
+    }
+
+    /// Creates a fresh direct `RunSourceSession::new_root()` inheriting this session's `web_search` URL allowlist.
+    pub fn new_root_inheriting_search_urls(&self) -> Self {
+        let child = Self::new_root();
+        child.absorb_search_urls_from(self);
+        child
+    }
+
+    pub fn absorb_search_urls_from(&self, other: &RunSourceSession) {
+        let urls: Vec<String> = other
+            .allowed_search_urls
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        if urls.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.allowed_search_urls.lock() {
+            guard.extend(urls);
+        }
+    }
+
+    /// Forks a direct child session sharing `scope`, `root_sources`, and `allowed_search_urls` while
+    /// also capturing sources emitted/replayed by that child into an isolated sink.
+    pub fn fork_direct_child(&self) -> (Self, Arc<Mutex<Vec<SourceRecord>>>) {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let mut child = self.clone();
+        child.extra_sinks.push(sink.clone());
+        (child, sink)
     }
 
     /// Forks a buffered child session sharing `root_sources` and `allowed_search_urls` for concurrent branches.
@@ -181,12 +224,24 @@ impl RunSourceSession {
             scope: SourceScope::Buffered(recorder.clone()),
             root_sources: self.root_sources.clone(),
             allowed_search_urls: self.allowed_search_urls.clone(),
+            extra_sinks: self.extra_sinks.clone(),
         };
         let commit = BufferedSourceCommit {
             parent: self.clone(),
             recorder,
         };
         (child, commit)
+    }
+
+    fn record_direct_into_sinks(&self, record: &SourceRecord) {
+        if let Ok(mut guard) = self.root_sources.lock() {
+            guard.push(record.clone());
+        }
+        for sink in &self.extra_sinks {
+            if let Ok(mut guard) = sink.lock() {
+                guard.push(record.clone());
+            }
+        }
     }
 
     fn assign_and_record(&self, mut record: SourceRecord) -> SourceRecord {
@@ -201,10 +256,8 @@ impl RunSourceSession {
             SourceScope::Buffered(buf) => (buf.record_placeholder(&mut record), false),
         };
         record.id = id;
-        if is_direct
-            && let Ok(mut guard) = self.root_sources.lock()
-        {
-            guard.push(record.clone());
+        if is_direct {
+            self.record_direct_into_sinks(&record);
         }
         record
     }
@@ -213,10 +266,38 @@ impl RunSourceSession {
         self.assign_and_record(record).id
     }
 
+    /// Imports child `SourceRecord`s into this session (re-numbering/generating placeholders) and
+    /// returns `(child_id -> new_id)` pairs alongside the newly recorded `SourceRecord`s.
+    pub fn import_child_sources(
+        &self,
+        child_sources: &[SourceRecord],
+    ) -> (Vec<(String, String)>, Vec<SourceRecord>) {
+        let mut replacements = Vec::with_capacity(child_sources.len());
+        let mut imported = Vec::with_capacity(child_sources.len());
+        for src in child_sources {
+            if src.kind == "web_search"
+                && let Some(ref url) = src.url
+            {
+                self.record_search_url(url);
+            }
+            let assigned = self.assign_and_record(src.clone());
+            replacements.push((src.id.clone(), assigned.id.clone()));
+            imported.push(assigned);
+        }
+        (replacements, imported)
+    }
+
     /// Re-registers `SourceRecord`s replayed from `Run Journal` so downstream calls & citations match IDs.
     pub fn replay_recorded_sources(&self, sources: &[SourceRecord]) {
         if sources.is_empty() {
             return;
+        }
+        for src in sources {
+            if src.kind == "web_search"
+                && let Some(ref url) = src.url
+            {
+                self.record_search_url(url);
+            }
         }
         match &self.scope {
             SourceScope::Direct(counter) => {
@@ -230,9 +311,7 @@ impl RunSourceSession {
                     } else {
                         counter.fetch_add(1, Ordering::SeqCst);
                     }
-                    if let Ok(mut guard) = self.root_sources.lock() {
-                        guard.push(src.clone());
-                    }
+                    self.record_direct_into_sinks(src);
                 }
             }
             SourceScope::Buffered(buf) => {
@@ -267,6 +346,13 @@ impl RunSourceSession {
             .map(|g| g.clone())
             .unwrap_or_default()
     }
+
+    pub fn pending_buffered_sources(&self) -> Vec<SourceRecord> {
+        match &self.scope {
+            SourceScope::Direct(_) => Vec::new(),
+            SourceScope::Buffered(buf) => buf.snapshot_sources(),
+        }
+    }
 }
 
 /// Guard committing buffered branch `SourceRecord`s into their parent `RunSourceSession` in deterministic order.
@@ -287,9 +373,7 @@ impl BufferedSourceCommit {
                 SourceScope::Direct(counter) => {
                     let assigned = format!("S{}", counter.fetch_add(1, Ordering::SeqCst));
                     rec.id = assigned.clone();
-                    if let Ok(mut guard) = self.parent.root_sources.lock() {
-                        guard.push(rec.clone());
-                    }
+                    self.parent.record_direct_into_sinks(&rec);
                     assigned
                 }
                 SourceScope::Buffered(parent_buf) => parent_buf.record_placeholder(&mut rec),
@@ -400,6 +484,46 @@ pub fn rewrite_source_ids_in_str(text: &str, replacements: &[(String, String)]) 
         }
     }
     out
+}
+
+/// Rewrites child `S<n>` source IDs (`[S1]`, JSON `"S1"`, escaped `\"S1\"`, or exact `"S1"`) in a
+/// single pass so `S1` never collides with `S10` or prose words.
+pub fn rewrite_child_source_ids_in_str(text: &str, replacements: &[(String, String)]) -> String {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    if replacements.is_empty() || !text.contains('S') {
+        return text.to_string();
+    }
+    let map: HashMap<&str, &str> = replacements
+        .iter()
+        .map(|(from, to)| (from.as_str(), to.as_str()))
+        .collect();
+    if let Some(&mapped) = map.get(text) {
+        return mapped.to_string();
+    }
+
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r#"\[(?P<b_id>S\d+)\]|(?P<q_open>\\?)"(?P<q_id>S\d+)(?P<q_close>\\?)""#)
+            .expect("valid child source id regex")
+    });
+    re.replace_all(text, |caps: &regex::Captures<'_>| {
+        if let Some(id_m) = caps.name("b_id")
+            && let Some(&mapped) = map.get(id_m.as_str())
+        {
+            return format!("[{mapped}]");
+        }
+        if let Some(id_m) = caps.name("q_id")
+            && let (Some(qo), Some(qc)) = (caps.name("q_open"), caps.name("q_close"))
+            && qo.as_str() == qc.as_str()
+            && let Some(&mapped) = map.get(id_m.as_str())
+        {
+            return format!("{}\"{mapped}\"{}", qo.as_str(), qc.as_str());
+        }
+        caps.get(0).map_or("", |m| m.as_str()).to_string()
+    })
+    .into_owned()
 }
 
 pub fn rewrite_source_ids_in_value(val: &mut Value, replacements: &[(String, String)]) {

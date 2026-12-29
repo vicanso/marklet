@@ -14,13 +14,13 @@ use marklet_core::config::gateway::{
     gateway_token_sha256_hex, load_gateway_runtime, GatewayConfigFile, DEFAULT_PKI_CACHE_TTL_SECS,
 };
 use marklet_core::config::identity::{
-    validate_agent_id, OfflineAuthOutcome, DEFAULT_OFFLINE_TASK_TTL_SECS,
+    validate_agent_id, IdentityEvent, OfflineAuthOutcome, DEFAULT_OFFLINE_TASK_TTL_SECS,
 };
 use marklet_core::config::networks::discover_advertisable_lan_urls;
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::engine::events::RunEvent;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -342,6 +342,75 @@ async fn dial_hub_ws(
     }
 }
 
+type SharedSessionTx = Arc<RwLock<Option<mpsc::UnboundedSender<HubClientFrame>>>>;
+type PendingSyncMap = Arc<Mutex<HashMap<(String, bool), HubClientFrame>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsSessionExit {
+    ReconnectImmediately,
+    ConnectedThenSleep,
+    Disconnected,
+}
+
+fn sync_frame_key(frame: &HubClientFrame) -> Option<(String, bool)> {
+    match frame {
+        HubClientFrame::TaskSync { task_id, .. } => Some((task_id.clone(), false)),
+        HubClientFrame::OfflineAck { task_id, .. } => Some((task_id.clone(), true)),
+        _ => None,
+    }
+}
+
+fn is_terminal_sync_frame(frame: &HubClientFrame) -> bool {
+    match frame {
+        HubClientFrame::TaskSync { terminal, .. }
+        | HubClientFrame::OfflineAck { terminal, .. } => *terminal,
+        _ => false,
+    }
+}
+
+async fn record_pending_sync_frame(pending: &PendingSyncMap, frame: HubClientFrame) {
+    let Some(key) = sync_frame_key(&frame) else {
+        return;
+    };
+    let mut guard = pending.lock().await;
+    if let Some(existing) = guard.get(&key)
+        && is_terminal_sync_frame(existing)
+        && !is_terminal_sync_frame(&frame)
+    {
+        return;
+    }
+    guard.insert(key, frame);
+}
+
+async fn send_sync_frame(
+    shared_tx: &SharedSessionTx,
+    pending: &PendingSyncMap,
+    frame: HubClientFrame,
+) {
+    let key_opt = sync_frame_key(&frame);
+    let frame_terminal = is_terminal_sync_frame(&frame);
+    let sent = {
+        let guard = shared_tx.read().await;
+        match guard.as_ref() {
+            Some(tx) => tx.send(frame),
+            None => Err(mpsc::error::SendError(frame)),
+        }
+    };
+    match sent {
+        Ok(()) => {
+            if let Some(key) = key_opt {
+                let mut p = pending.lock().await;
+                if frame_terminal || !p.get(&key).is_some_and(is_terminal_sync_frame) {
+                    p.remove(&key);
+                }
+            }
+        }
+        Err(mpsc::error::SendError(unsent)) => {
+            record_pending_sync_frame(pending, unsent).await;
+        }
+    }
+}
+
 /// Starts the outbound WebSocket Hub/Relay connector loop with exponential-backoff reconnect,
 /// PKI directory synchronization, real-time revocation eviction, Stage 2 offline zero-trust
 /// verification, and live `task_sync` updates.
@@ -354,6 +423,9 @@ pub fn start_relay_connector(
         marklet_core::ensure_tls_provider();
         let active_pulled: Arc<Mutex<HashMap<String, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let shared_session_tx: SharedSessionTx = Arc::new(RwLock::new(None));
+        let pending_sync_frames: PendingSyncMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut applied_initial_agent_id = false;
         let base_backoff = config.reconnect_interval.max(Duration::from_millis(25));
         let max_backoff = Duration::from_secs(30).max(base_backoff.saturating_mul(16));
         let mut backoff = base_backoff;
@@ -364,11 +436,14 @@ pub fn start_relay_connector(
                 break;
             }
 
-            let was_connected = run_connected_ws_session(
+            let session_exit = run_connected_ws_session(
                 &state,
                 &config,
                 &stop_token,
                 &active_pulled,
+                &shared_session_tx,
+                &pending_sync_frames,
+                &mut applied_initial_agent_id,
             )
             .await;
 
@@ -378,9 +453,13 @@ pub fn start_relay_connector(
                 break;
             }
 
-            match was_connected {
-                Ok(true) => backoff = base_backoff,
-                Ok(false) | Err(_) => {
+            match session_exit {
+                Ok(WsSessionExit::ReconnectImmediately) => {
+                    backoff = base_backoff;
+                    continue;
+                }
+                Ok(WsSessionExit::ConnectedThenSleep) => backoff = base_backoff,
+                Ok(WsSessionExit::Disconnected) | Err(_) => {
                     backoff = (backoff.saturating_mul(2)).min(max_backoff);
                 }
             }
@@ -398,23 +477,30 @@ async fn run_connected_ws_session(
     config: &RelayConnectorConfig,
     stop_token: &CancellationToken,
     active_pulled: &Arc<Mutex<HashMap<String, String>>>,
-) -> Result<bool, String> {
+    shared_session_tx: &SharedSessionTx,
+    pending_sync_frames: &PendingSyncMap,
+    applied_initial_agent_id: &mut bool,
+) -> Result<WsSessionExit, String> {
     let resolver = SecretResolver::new(state.marklet_home.clone(), None);
     let redactor = SecretRedactor::new();
     let (cfg, _) = load_gateway_runtime(&state.marklet_home, &resolver, &redactor);
-    if let Some(explicit) = config
-        .agent_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if state.identity.snapshot().cli_agent_id_override.is_none() {
+    if !*applied_initial_agent_id {
+        if let Some(explicit) = config
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && state.identity.snapshot().cli_agent_id_override.is_none()
+        {
             state
                 .identity
                 .set_cli_agent_id_override(Some(validate_agent_id(explicit)?))?;
         }
+        *applied_initial_agent_id = true;
     }
+    let mut identity_events_rx = state.identity.subscribe_events();
     let resolved_id = state.identity.resolve_identity(Some(&cfg)).await?;
+    let initial_epoch = resolved_id.identity_epoch();
     let agent_id = resolved_id.agent_id().to_string();
 
     let ws_url = build_hub_ws_url(&config.relay_url, &agent_id)?;
@@ -436,22 +522,28 @@ async fn run_connected_ws_session(
 
     state.identity.set_hub_connected(true);
     let (mut sink, mut stream) = ws_stream.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<HubClientFrame>(128);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<HubClientFrame>();
 
-    // Send initial `register` frame
+    // Send initial `register` frame first, then flush any pending TaskSync/OfflineAck frames,
+    // then expose `out_tx` in the shared connector slot.
     let catalog = build_sanitized_catalog(state).await?;
     let (card, mcp_tools) = build_card_and_mcp_from_catalog(&catalog);
     let lan_urls = resolve_lan_urls_for_registration(state, &cfg, config).await;
     let verifiers = catalog.token_verifiers.clone();
-    let _ = out_tx
-        .send(HubClientFrame::Register {
-            lan_urls,
-            card,
-            mcp_tools,
-            token_verifiers: verifiers,
-            catalog: Some(catalog),
-        })
-        .await;
+    let _ = out_tx.send(HubClientFrame::Register {
+        lan_urls,
+        card,
+        mcp_tools,
+        token_verifiers: verifiers,
+        catalog: Some(catalog),
+    });
+    {
+        let mut pending = pending_sync_frames.lock().await;
+        for (_, frame) in pending.drain() {
+            let _ = out_tx.send(frame);
+        }
+    }
+    *shared_session_tx.write().await = Some(out_tx.clone());
 
     // Initial PKI directory sync (best-effort; legacy relays may not enforce PKI)
     let fallback_tok = if config.relay_token.trim().is_empty() {
@@ -490,50 +582,80 @@ async fn run_connected_ws_session(
     pki_tick.tick().await;
 
     let mut events_rx = state.events_tx.subscribe();
-    let mut connected_ok = true;
+    let mut exit_mode = if state.identity.snapshot().identity_epoch != initial_epoch {
+        let _ = sink.send(WsMessage::Close(None)).await;
+        WsSessionExit::ReconnectImmediately
+    } else {
+        WsSessionExit::ConnectedThenSleep
+    };
 
-    loop {
-        if state.is_shutting_down() || stop_token.is_cancelled() {
-            let _ = sink.send(WsMessage::Close(None)).await;
-            break;
-        }
-
-        tokio::select! {
-            _ = stop_token.cancelled() => {
+    if exit_mode != WsSessionExit::ReconnectImmediately {
+        loop {
+            if state.is_shutting_down() || stop_token.is_cancelled() {
                 let _ = sink.send(WsMessage::Close(None)).await;
                 break;
             }
-            out_opt = out_rx.recv() => {
-                let Some(frame) = out_opt else { break };
-                let Ok(txt) = serde_json::to_string(&frame) else { continue };
-                if txt.len() > 1_048_576 {
-                    continue;
-                }
-                if sink.send(WsMessage::Text(txt.into())).await.is_err() {
-                    connected_ok = false;
+
+            tokio::select! {
+                _ = stop_token.cancelled() => {
+                    let _ = sink.send(WsMessage::Close(None)).await;
                     break;
                 }
-            }
-            _ = hb_tick.tick() => {
-                if out_tx.send(HubClientFrame::Ping).await.is_err() {
-                    connected_ok = false;
-                    break;
+                id_evt = identity_events_rx.recv() => {
+                    match id_evt {
+                        Ok(
+                            IdentityEvent::IdentityRotated { .. }
+                            | IdentityEvent::AgentIdOverrideChanged { .. },
+                        ) => {
+                            let _ = sink.send(WsMessage::Close(None)).await;
+                            exit_mode = WsSessionExit::ReconnectImmediately;
+                            break;
+                        }
+                        Ok(IdentityEvent::PeerRevoked { .. }) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if state.identity.snapshot().identity_epoch != initial_epoch {
+                                let _ = sink.send(WsMessage::Close(None)).await;
+                                exit_mode = WsSessionExit::ReconnectImmediately;
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
-            }
-            _ = pki_tick.tick() => {
-                let state_c = state.clone();
-                let base_c = hub_http_base.clone();
-                let tok_c = fallback_tok.map(ToString::to_string);
-                tokio::spawn(async move {
-                    let _ = state_c
-                        .identity
-                        .sync_pki_from_hub(&base_c, tok_c.as_deref())
-                        .await;
-                });
-            }
-            evt_res = events_rx.recv() => {
-                if let Ok(RunEvent::WorkspaceChanged { .. }) = evt_res {
-                    if let Ok(cat) = build_sanitized_catalog(state).await {
+                out_opt = out_rx.recv() => {
+                    let Some(frame) = out_opt else { break };
+                    let Ok(txt) = serde_json::to_string(&frame) else { continue };
+                    if txt.len() > 1_048_576 {
+                        continue;
+                    }
+                    if sink.send(WsMessage::Text(txt.into())).await.is_err() {
+                        record_pending_sync_frame(pending_sync_frames, frame).await;
+                        exit_mode = WsSessionExit::Disconnected;
+                        break;
+                    }
+                }
+                _ = hb_tick.tick() => {
+                    let _ = state.identity.resolve_existing_identity(None).await;
+                    if out_tx.send(HubClientFrame::Ping).is_err() {
+                        exit_mode = WsSessionExit::Disconnected;
+                        break;
+                    }
+                }
+                _ = pki_tick.tick() => {
+                    let state_c = state.clone();
+                    let base_c = hub_http_base.clone();
+                    let tok_c = fallback_tok.map(ToString::to_string);
+                    tokio::spawn(async move {
+                        let _ = state_c
+                            .identity
+                            .sync_pki_from_hub(&base_c, tok_c.as_deref())
+                            .await;
+                    });
+                }
+                evt_res = events_rx.recv() => {
+                    if let Ok(RunEvent::WorkspaceChanged { .. }) = evt_res
+                        && let Ok(cat) = build_sanitized_catalog(state).await
+                    {
                         let resolver = SecretResolver::new(state.marklet_home.clone(), None);
                         let redactor = SecretRedactor::new();
                         let (cur_cfg, _) = load_gateway_runtime(&state.marklet_home, &resolver, &redactor);
@@ -546,122 +668,148 @@ async fn run_connected_ws_session(
                             mcp_tools,
                             token_verifiers: verifiers,
                             catalog: Some(cat),
-                        }).await;
+                        });
                     }
                 }
-            }
-            in_opt = stream.next() => {
-                let Some(msg_res) = in_opt else {
-                    connected_ok = false;
-                    break;
-                };
-                let Ok(msg) = msg_res else {
-                    connected_ok = false;
-                    break;
-                };
-                match msg {
-                    WsMessage::Text(txt) => {
-                        let Ok(server_frame) = serde_json::from_str::<HubServerFrame>(txt.as_str()) else {
-                            continue;
-                        };
-                        match server_frame {
-                            HubServerFrame::Registered { egress_hash, .. } => {
-                                state.identity.set_self_egress_hash(Some(egress_hash));
-                            }
-                            HubServerFrame::Pong => {}
-                            HubServerFrame::PkiRevoked { agent_id: revoked_id, revoked_at } => {
-                                let _ = state.identity.revoke_pki_entry(&revoked_id, Some(revoked_at)).await;
-                            }
-                            HubServerFrame::InboxCancel { task_id, local_trace_id } => {
-                                let trace = match local_trace_id {
-                                    Some(t) => Some(t),
-                                    None => active_pulled.lock().await.get(&task_id).cloned(),
-                                };
-                                if let Some(tid) = trace {
-                                    let _ = state.cancel_run(&tid).await;
+                in_opt = stream.next() => {
+                    let Some(msg_res) = in_opt else {
+                        exit_mode = WsSessionExit::Disconnected;
+                        break;
+                    };
+                    let Ok(msg) = msg_res else {
+                        exit_mode = WsSessionExit::Disconnected;
+                        break;
+                    };
+                    match msg {
+                        WsMessage::Text(txt) => {
+                            let Ok(server_frame) = serde_json::from_str::<HubServerFrame>(txt.as_str()) else {
+                                continue;
+                            };
+                            match server_frame {
+                                HubServerFrame::Registered { egress_hash, .. } => {
+                                    state.identity.set_self_egress_hash(Some(egress_hash));
+                                }
+                                HubServerFrame::Pong => {}
+                                HubServerFrame::PkiRevoked { agent_id: revoked_id, revoked_at } => {
+                                    let _ = state.identity.revoke_pki_entry(&revoked_id, Some(revoked_at)).await;
+                                }
+                                HubServerFrame::InboxCancel { task_id, local_trace_id } => {
+                                    let trace = match local_trace_id {
+                                        Some(t) => Some(t),
+                                        None => active_pulled.lock().await.get(&task_id).cloned(),
+                                    };
+                                    if let Some(tid) = trace {
+                                        let _ = state.cancel_run(&tid).await;
+                                    }
+                                }
+                                HubServerFrame::ForwardReq {
+                                    request_id,
+                                    method,
+                                    path,
+                                    headers,
+                                    body_b64,
+                                    caller_id,
+                                    verified_actor,
+                                } => {
+                                    let state_c = state.clone();
+                                    let tx_c = out_tx.clone();
+                                    let shared_tx_c = shared_session_tx.clone();
+                                    let pending_c = pending_sync_frames.clone();
+                                    let stop_c = stop_token.clone();
+                                    tokio::spawn(async move {
+                                        handle_forwarded_ws_request(
+                                            state_c,
+                                            tx_c,
+                                            shared_tx_c,
+                                            pending_c,
+                                            stop_c,
+                                            request_id,
+                                            method,
+                                            path,
+                                            headers,
+                                            body_b64,
+                                            caller_id,
+                                            verified_actor,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                HubServerFrame::OfflineTask {
+                                    task_id,
+                                    caller_id,
+                                    auth_header,
+                                    payload,
+                                    enqueued_at,
+                                    workspace_id,
+                                    verified_actor,
+                                } => {
+                                    let state_c = state.clone();
+                                    let shared_tx_c = shared_session_tx.clone();
+                                    let pending_c = pending_sync_frames.clone();
+                                    let stop_c = stop_token.clone();
+                                    let base_c = hub_http_base.clone();
+                                    let aid_c = agent_id.clone();
+                                    let tok_c = fallback_tok.map(ToString::to_string);
+                                    let map_c = active_pulled.clone();
+                                    tokio::spawn(async move {
+                                        execute_and_sync_offline_task(
+                                            state_c,
+                                            shared_tx_c,
+                                            pending_c,
+                                            stop_c,
+                                            base_c,
+                                            aid_c,
+                                            tok_c,
+                                            offline_ttl_secs,
+                                            task_id,
+                                            caller_id,
+                                            auth_header,
+                                            payload,
+                                            enqueued_at,
+                                            workspace_id,
+                                            verified_actor,
+                                            map_c,
+                                        )
+                                        .await;
+                                    });
                                 }
                             }
-                            HubServerFrame::ForwardReq {
-                                request_id,
-                                method,
-                                path,
-                                headers,
-                                body_b64,
-                                caller_id,
-                                verified_actor,
-                            } => {
-                                let state_c = state.clone();
-                                let tx_c = out_tx.clone();
-                                tokio::spawn(async move {
-                                    handle_forwarded_ws_request(
-                                        state_c,
-                                        tx_c,
-                                        request_id,
-                                        method,
-                                        path,
-                                        headers,
-                                        body_b64,
-                                        caller_id,
-                                        verified_actor,
-                                    )
-                                    .await;
-                                });
-                            }
-                            HubServerFrame::OfflineTask {
-                                task_id,
-                                caller_id,
-                                auth_header,
-                                payload,
-                                enqueued_at,
-                                verified_actor,
-                            } => {
-                                let state_c = state.clone();
-                                let tx_c = out_tx.clone();
-                                let base_c = hub_http_base.clone();
-                                let aid_c = agent_id.clone();
-                                let tok_c = fallback_tok.map(ToString::to_string);
-                                let map_c = active_pulled.clone();
-                                tokio::spawn(async move {
-                                    execute_and_sync_offline_task(
-                                        state_c,
-                                        tx_c,
-                                        base_c,
-                                        aid_c,
-                                        tok_c,
-                                        offline_ttl_secs,
-                                        task_id,
-                                        caller_id,
-                                        auth_header,
-                                        payload,
-                                        enqueued_at,
-                                        verified_actor,
-                                        map_c,
-                                    )
-                                    .await;
-                                });
-                            }
                         }
+                        WsMessage::Ping(p) => {
+                            let _ = sink.send(WsMessage::Pong(p)).await;
+                        }
+                        WsMessage::Close(_) => {
+                            exit_mode = WsSessionExit::Disconnected;
+                            break;
+                        }
+                        WsMessage::Binary(_) | WsMessage::Pong(_) | WsMessage::Frame(_) => {}
                     }
-                    WsMessage::Ping(p) => {
-                        let _ = sink.send(WsMessage::Pong(p)).await;
-                    }
-                    WsMessage::Close(_) => {
-                        connected_ok = false;
-                        break;
-                    }
-                    WsMessage::Binary(_) | WsMessage::Pong(_) | WsMessage::Frame(_) => {}
                 }
             }
         }
     }
 
-    Ok(connected_ok)
+    {
+        let mut guard = shared_session_tx.write().await;
+        if guard.as_ref().is_some_and(|cur| cur.same_channel(&out_tx)) {
+            *guard = None;
+        }
+    }
+    out_rx.close();
+    while let Ok(leftover) = out_rx.try_recv() {
+        record_pending_sync_frame(pending_sync_frames, leftover).await;
+    }
+
+    Ok(exit_mode)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_forwarded_ws_request(
     state: Arc<DaemonState>,
-    out_tx: mpsc::Sender<HubClientFrame>,
+    out_tx: mpsc::UnboundedSender<HubClientFrame>,
+    shared_tx: SharedSessionTx,
+    pending_sync: PendingSyncMap,
+    stop_token: CancellationToken,
     request_id: String,
     method_str: String,
     path: String,
@@ -678,14 +826,12 @@ async fn handle_forwarded_ws_request(
             "error": { "code": -32600, "message": "relay_payload_too_large: exceeds 900 KiB limit" }
         }))
         .unwrap_or_default();
-        let _ = out_tx
-            .send(HubClientFrame::ForwardRes {
-                request_id,
-                status: 413,
-                headers: vec![("content-type".to_string(), "application/json".to_string())],
-                body_b64: STANDARD.encode(&err_bytes),
-            })
-            .await;
+        let _ = out_tx.send(HubClientFrame::ForwardRes {
+            request_id,
+            status: 413,
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            body_b64: STANDARD.encode(&err_bytes),
+        });
         return;
     }
 
@@ -734,13 +880,11 @@ async fn handle_forwarded_ws_request(
         .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("text/event-stream"));
 
     if is_sse {
-        let _ = out_tx
-            .send(HubClientFrame::StreamStart {
-                request_id: request_id.clone(),
-                status,
-                headers: resp_headers,
-            })
-            .await;
+        let _ = out_tx.send(HubClientFrame::StreamStart {
+            request_id: request_id.clone(),
+            status,
+            headers: resp_headers,
+        });
 
         let mut observed_task_id: Option<String> = None;
         let mut body_stream = resp.into_body().into_data_stream();
@@ -765,19 +909,16 @@ async fn handle_forwarded_ws_request(
                         request_id: request_id.clone(),
                         data: piece,
                     })
-                    .await
                     .is_err()
                 {
                     return;
                 }
             }
         }
-        let _ = out_tx
-            .send(HubClientFrame::StreamEnd {
-                request_id,
-                error: None,
-            })
-            .await;
+        let _ = out_tx.send(HubClientFrame::StreamEnd {
+            request_id,
+            error: None,
+        });
 
         if let Some(tid) = observed_task_id {
             let rx = state.events_tx.subscribe();
@@ -788,16 +929,19 @@ async fn handle_forwarded_ws_request(
                     .unwrap_or("working")
                     .to_string();
                 let terminal = is_terminal_run_status(detail.run.status);
-                let _ = out_tx
-                    .send(HubClientFrame::TaskSync {
+                send_sync_frame(
+                    &shared_tx,
+                    &pending_sync,
+                    HubClientFrame::TaskSync {
                         task_id: tid.clone(),
                         caller_id: caller_id.clone(),
                         state: st_str,
                         task_json,
                         terminal,
                         local_trace_id: Some(tid.clone()),
-                    })
-                    .await;
+                    },
+                )
+                .await;
                 if !terminal {
                     let ctx_id = detail
                         .run
@@ -805,14 +949,24 @@ async fn handle_forwarded_ws_request(
                         .clone()
                         .unwrap_or_else(|| detail.run.session_id.clone());
                     let stream = A2aRunProgressStream::observe_existing_run(
-                        state,
+                        state.clone(),
                         tid.clone(),
                         ctx_id,
                         &detail,
                         rx,
                     );
-                    forward_progress_to_relay(stream, out_tx, tid.clone(), tid, caller_id, false)
-                        .await;
+                    forward_progress_to_relay(
+                        state,
+                        stream,
+                        shared_tx,
+                        pending_sync,
+                        stop_token,
+                        tid.clone(),
+                        tid,
+                        caller_id,
+                        false,
+                    )
+                    .await;
                 }
             }
         }
@@ -828,14 +982,12 @@ async fn handle_forwarded_ws_request(
                 "error": { "code": -32600, "message": "relay_payload_too_large: response exceeds 900 KiB limit" }
             }))
             .unwrap_or_default();
-            let _ = out_tx
-                .send(HubClientFrame::ForwardRes {
-                    request_id,
-                    status: 413,
-                    headers: vec![("content-type".to_string(), "application/json".to_string())],
-                    body_b64: STANDARD.encode(&err_bytes),
-                })
-                .await;
+            let _ = out_tx.send(HubClientFrame::ForwardRes {
+                request_id,
+                status: 413,
+                headers: vec![("content-type".to_string(), "application/json".to_string())],
+                body_b64: STANDARD.encode(&err_bytes),
+            });
             return;
         }
     };
@@ -852,77 +1004,84 @@ async fn handle_forwarded_ws_request(
         None
     };
 
-    let _ = out_tx
-        .send(HubClientFrame::ForwardRes {
-            request_id,
-            status,
-            headers: resp_headers,
-            body_b64: STANDARD.encode(&bytes),
-        })
-        .await;
+    let _ = out_tx.send(HubClientFrame::ForwardRes {
+        request_id,
+        status,
+        headers: resp_headers,
+        body_b64: STANDARD.encode(&bytes),
+    });
 
-    if let Some(task_json) = parsed_task {
-        if let Some(tid) = task_json["id"].as_str().map(ToString::to_string) {
-            let st_str = task_json["status"]["state"]
-                .as_str()
-                .unwrap_or("working")
-                .to_string();
-            let terminal = matches!(
-                st_str.as_str(),
-                "completed" | "failed" | "rejected" | "canceled"
-            );
-            let _ = out_tx
-                .send(HubClientFrame::TaskSync {
-                    task_id: tid.clone(),
-                    caller_id: caller_id.clone(),
-                    state: st_str,
-                    task_json,
-                    terminal,
-                    local_trace_id: Some(tid.clone()),
-                })
-                .await;
-            if !terminal {
-                let rx = state.events_tx.subscribe();
-                if let Ok(Some(detail)) = state.store.get_run_detail(&tid).await {
-                    if !is_terminal_run_status(detail.run.status) {
-                        let ctx_id = detail
-                            .run
-                            .conversation_key
-                            .clone()
-                            .unwrap_or_else(|| detail.run.session_id.clone());
-                        let stream = A2aRunProgressStream::observe_existing_run(
-                            state,
-                            tid.clone(),
-                            ctx_id,
-                            &detail,
-                            rx,
-                        );
-                        forward_progress_to_relay(
-                            stream,
-                            out_tx,
-                            tid.clone(),
-                            tid,
+    if let Some(task_json) = parsed_task
+        && let Some(tid) = task_json["id"].as_str().map(ToString::to_string)
+    {
+        let st_str = task_json["status"]["state"]
+            .as_str()
+            .unwrap_or("working")
+            .to_string();
+        let terminal = matches!(
+            st_str.as_str(),
+            "completed" | "failed" | "rejected" | "canceled"
+        );
+        send_sync_frame(
+            &shared_tx,
+            &pending_sync,
+            HubClientFrame::TaskSync {
+                task_id: tid.clone(),
+                caller_id: caller_id.clone(),
+                state: st_str,
+                task_json,
+                terminal,
+                local_trace_id: Some(tid.clone()),
+            },
+        )
+        .await;
+        if !terminal {
+            let rx = state.events_tx.subscribe();
+            if let Ok(Some(detail)) = state.store.get_run_detail(&tid).await {
+                if !is_terminal_run_status(detail.run.status) {
+                    let ctx_id = detail
+                        .run
+                        .conversation_key
+                        .clone()
+                        .unwrap_or_else(|| detail.run.session_id.clone());
+                    let stream = A2aRunProgressStream::observe_existing_run(
+                        state.clone(),
+                        tid.clone(),
+                        ctx_id,
+                        &detail,
+                        rx,
+                    );
+                    forward_progress_to_relay(
+                        state,
+                        stream,
+                        shared_tx,
+                        pending_sync,
+                        stop_token,
+                        tid.clone(),
+                        tid,
+                        caller_id,
+                        false,
+                    )
+                    .await;
+                } else {
+                    let final_json = build_a2a_task_from_detail(&detail);
+                    let st = final_json["status"]["state"]
+                        .as_str()
+                        .unwrap_or("completed")
+                        .to_string();
+                    send_sync_frame(
+                        &shared_tx,
+                        &pending_sync,
+                        HubClientFrame::TaskSync {
+                            task_id: tid.clone(),
                             caller_id,
-                            false,
-                        )
-                        .await;
-                    } else {
-                        let final_json = build_a2a_task_from_detail(&detail);
-                        let st = final_json["status"]["state"]
-                            .as_str()
-                            .unwrap_or("completed")
-                            .to_string();
-                        let _ = out_tx
-                            .send(HubClientFrame::TaskSync {
-                                task_id: tid.clone(),
-                                caller_id,
-                                state: st,
-                                task_json: final_json,
-                                terminal: true,
-                                local_trace_id: Some(tid),
-                            })
-                            .await;
-                    }
+                            state: st,
+                            task_json: final_json,
+                            terminal: true,
+                            local_trace_id: Some(tid),
+                        },
+                    )
+                    .await;
                 }
             }
         }
@@ -964,8 +1123,10 @@ fn offline_error_task_json(task_id: &str, context_id: &str, state: &str, msg: &s
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_offline_ack(
-    out_tx: &mpsc::Sender<HubClientFrame>,
+    shared_tx: &SharedSessionTx,
+    pending_sync: &PendingSyncMap,
     task_id: &str,
     status: &str,
     task_json: Value,
@@ -973,22 +1134,27 @@ async fn send_offline_ack(
     local_trace_id: Option<String>,
     error: Option<String>,
 ) {
-    let _ = out_tx
-        .send(HubClientFrame::OfflineAck {
+    send_sync_frame(
+        shared_tx,
+        pending_sync,
+        HubClientFrame::OfflineAck {
             task_id: task_id.to_string(),
             status: status.to_string(),
             task_json,
             terminal,
             local_trace_id,
             error,
-        })
-        .await;
+        },
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_and_sync_offline_task(
     state: Arc<DaemonState>,
-    out_tx: mpsc::Sender<HubClientFrame>,
+    shared_tx: SharedSessionTx,
+    pending_sync: PendingSyncMap,
+    stop_token: CancellationToken,
     hub_http_base: String,
     _agent_id: String,
     fallback_bearer: Option<String>,
@@ -998,6 +1164,7 @@ async fn execute_and_sync_offline_task(
     auth_header: String,
     payload: String,
     enqueued_at: i64,
+    workspace_id: Option<String>,
     verified_actor: Option<Actor>,
     active_pulled: Arc<Mutex<HashMap<String, String>>>,
 ) {
@@ -1033,7 +1200,14 @@ async fn execute_and_sync_offline_task(
         Ok(OfflineAuthOutcome::Verified(caller)) => caller,
         Ok(OfflineAuthOutcome::DuplicateJti { caller }) => {
             // Duplicate (iss, jti): only ack existing task snapshot if owned by this same caller.
-            match PublishedA2aGateway::get_owned_task(&state, &caller, None, &task_id).await {
+            match PublishedA2aGateway::get_owned_task(
+                &state,
+                &caller,
+                workspace_id.as_deref(),
+                &task_id,
+            )
+            .await
+            {
                 Ok(detail) => {
                     let tj = build_a2a_task_from_detail(&detail);
                     let st = tj["status"]["state"]
@@ -1041,8 +1215,17 @@ async fn execute_and_sync_offline_task(
                         .unwrap_or("completed")
                         .to_string();
                     let terminal = is_terminal_run_status(detail.run.status);
-                    send_offline_ack(&out_tx, &task_id, &st, tj, terminal, Some(task_id.clone()), None)
-                        .await;
+                    send_offline_ack(
+                        &shared_tx,
+                        &pending_sync,
+                        &task_id,
+                        &st,
+                        tj,
+                        terminal,
+                        Some(task_id.clone()),
+                        None,
+                    )
+                    .await;
                 }
                 Err(_) => {
                     let rej = offline_error_task_json(
@@ -1052,7 +1235,8 @@ async fn execute_and_sync_offline_task(
                         "replay_detected: duplicate jti",
                     );
                     send_offline_ack(
-                        &out_tx,
+                        &shared_tx,
+                        &pending_sync,
                         &task_id,
                         "rejected",
                         rej,
@@ -1076,7 +1260,17 @@ async fn execute_and_sync_offline_task(
                 err.clone()
             };
             let rej = offline_error_task_json(&task_id, &context_id, "rejected", &err);
-            send_offline_ack(&out_tx, &task_id, "rejected", rej, true, None, Some(err_code)).await;
+            send_offline_ack(
+                &shared_tx,
+                &pending_sync,
+                &task_id,
+                "rejected",
+                rej,
+                true,
+                None,
+                Some(err_code),
+            )
+            .await;
             return;
         }
     };
@@ -1090,7 +1284,7 @@ async fn execute_and_sync_offline_task(
         &state,
         A2aDispatchRequest {
             auth: &auth_ctx,
-            workspace_id: None,
+            workspace_id: workspace_id.as_deref(),
             envelope_task_id: Some(&task_id),
             mode: A2aDispatchMode::OfflineInbox,
             raw_body: payload.as_bytes(),
@@ -1119,7 +1313,8 @@ async fn execute_and_sync_offline_task(
                 "working".to_string()
             };
             send_offline_ack(
-                &out_tx,
+                &shared_tx,
+                &pending_sync,
                 &task_id,
                 &status_str,
                 task_json,
@@ -1131,8 +1326,11 @@ async fn execute_and_sync_offline_task(
 
             if !terminal {
                 forward_progress_to_relay(
+                    state.clone(),
                     progress,
-                    out_tx,
+                    shared_tx,
+                    pending_sync,
+                    stop_token,
                     task_id.clone(),
                     root_trace_id,
                     None,
@@ -1150,7 +1348,8 @@ async fn execute_and_sync_offline_task(
                 "unexpected gateway outcome for offline task",
             );
             send_offline_ack(
-                &out_tx,
+                &shared_tx,
+                &pending_sync,
                 &task_id,
                 "failed",
                 failed,
@@ -1162,29 +1361,63 @@ async fn execute_and_sync_offline_task(
         }
         Err(A2aDispatchError::WorkspaceNotFound(msg)) => {
             let failed = offline_error_task_json(&task_id, &context_id, "failed", &msg);
-            send_offline_ack(&out_tx, &task_id, "failed", failed, true, None, Some(msg)).await;
+            send_offline_ack(
+                &shared_tx,
+                &pending_sync,
+                &task_id,
+                "failed",
+                failed,
+                true,
+                None,
+                Some(msg),
+            )
+            .await;
         }
         Err(A2aDispatchError::JsonRpc {
             message, forbidden, ..
         }) => {
             let st = if forbidden { "rejected" } else { "failed" };
             let failed = offline_error_task_json(&task_id, &context_id, st, &message);
-            send_offline_ack(&out_tx, &task_id, st, failed, true, None, Some(message)).await;
+            send_offline_ack(
+                &shared_tx,
+                &pending_sync,
+                &task_id,
+                st,
+                failed,
+                true,
+                None,
+                Some(message),
+            )
+            .await;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_progress_to_relay(
+    state: Arc<DaemonState>,
     mut stream: A2aRunProgressStream,
-    out_tx: mpsc::Sender<HubClientFrame>,
+    shared_tx: SharedSessionTx,
+    pending_sync: PendingSyncMap,
+    stop_token: CancellationToken,
     task_id: String,
     root_trace_id: String,
     caller_id: Option<String>,
     is_offline_ack: bool,
 ) {
-    while let Some(item) = stream.next_item().await {
+    loop {
+        if state.is_shutting_down() || stop_token.is_cancelled() {
+            break;
+        }
+        let item_opt = tokio::select! {
+            _ = stop_token.cancelled() => break,
+            item = stream.next_item() => item,
+        };
+        let Some(item) = item_opt else {
+            break;
+        };
         if let A2aRunProgressItem::StatusUpdate {
-            state,
+            state: st,
             task_json,
             terminal,
             ..
@@ -1192,9 +1425,10 @@ async fn forward_progress_to_relay(
         {
             if is_offline_ack {
                 send_offline_ack(
-                    &out_tx,
+                    &shared_tx,
+                    &pending_sync,
                     &task_id,
-                    &state,
+                    &st,
                     task_json,
                     terminal,
                     Some(root_trace_id.clone()),
@@ -1202,16 +1436,19 @@ async fn forward_progress_to_relay(
                 )
                 .await;
             } else {
-                let _ = out_tx
-                    .send(HubClientFrame::TaskSync {
+                send_sync_frame(
+                    &shared_tx,
+                    &pending_sync,
+                    HubClientFrame::TaskSync {
                         task_id: task_id.clone(),
                         caller_id: caller_id.clone(),
-                        state,
+                        state: st,
                         task_json,
                         terminal,
                         local_trace_id: Some(root_trace_id.clone()),
-                    })
-                    .await;
+                    },
+                )
+                .await;
             }
             if terminal {
                 break;

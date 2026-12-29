@@ -1245,7 +1245,14 @@ impl ToolRegistry {
                 parameters,
             } => {
                 let ws_cfg = self.workspace_config.read().await.clone();
-                let ws_allowed = self.sandbox_allowed_hosts.read().await.clone();
+                let ws_allowed = match ctx.workspace_allowed_hosts_override.as_ref() {
+                    Some(hosts) => {
+                        let mut sorted: Vec<String> = hosts.iter().cloned().collect();
+                        sorted.sort();
+                        sorted
+                    }
+                    None => self.sandbox_allowed_hosts.read().await.clone(),
+                };
                 let bctx = BuiltinExecContext {
                     ws_config: &ws_cfg,
                     workspace_allowed_hosts: &ws_allowed,
@@ -1262,7 +1269,14 @@ impl ToolRegistry {
             }
             ToolHandler::Evolution(_) => unreachable!("handled before dispatch"),
             ToolHandler::Ts(cfg) => {
-                let ws_allowed_hosts = self.sandbox_allowed_hosts.read().await.clone();
+                let ws_allowed_hosts = match ctx.workspace_allowed_hosts_override.as_ref() {
+                    Some(hosts) => {
+                        let mut sorted: Vec<String> = hosts.iter().cloned().collect();
+                        sorted.sort();
+                        sorted
+                    }
+                    None => self.sandbox_allowed_hosts.read().await.clone(),
+                };
                 let ws_cfg = self.workspace_config.read().await.clone();
                 let models = self.effective_models(ws).await;
                 let conn_map = self

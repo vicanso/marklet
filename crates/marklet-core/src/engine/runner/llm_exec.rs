@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use base64::Engine as _;
+use chrono::Utc;
 use futures::future::join_all;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -32,7 +33,7 @@ use super::super::events::{RunEvent, RunRecord, RunStatus, ToolCallTrace};
 use super::super::journal::{JournalLookupOutcome, RunJournalSession, StepPositionContext};
 use super::super::recovery::PausableActiveTimer;
 use super::budget_and_input::{
-    check_workflow_token_budget, current_eval_sandbox, current_test_sandbox, is_cancelled,
+    check_workflow_token_budget_at, current_eval_sandbox, current_test_sandbox, is_cancelled,
     is_test_isolation_error, resolve_step_llm_model, wait_cancelled, ExecuteRunParams,
 };
 use super::call_exit::{build_mocked_llm_attempt_result, RunCallScope, StepCallExit};
@@ -286,13 +287,14 @@ pub(super) async fn execute_llm_attempt(
                     Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
                     _ => params.store.as_ref(),
                 };
-                if let Err(msg) = check_workflow_token_budget(
+                if let Err(msg) = check_workflow_token_budget_at(
                     budget_store,
                     &run.workspace_id,
                     &run.workflow_name,
                     budget,
                     Some(&run.trace_id),
                     run.total_tokens.total_tokens,
+                    run_scope.reference_now_utc().unwrap_or_else(Utc::now),
                 )
                 .await
                 {
@@ -499,11 +501,13 @@ pub(super) async fn execute_llm_attempt(
                     }
                 }
                 if is_cancelled(attempt_cancel) {
-                    let _ = params
-                        .store
-                        .update_run_status(&run.trace_id, RunStatus::Running)
-                        .await;
-                    params.approval_broker.cancel_for_trace(&run.trace_id).await;
+                    if is_cancelled(&params.cancel_token) {
+                        let _ = params
+                            .store
+                            .update_run_status(&run.trace_id, RunStatus::Running)
+                            .await;
+                        params.approval_broker.cancel_for_trace(&run.trace_id).await;
+                    }
                     if aborted_outcome.is_none() {
                         step_cancelled = true;
                     }

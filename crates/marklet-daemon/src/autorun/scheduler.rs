@@ -160,6 +160,26 @@ pub fn evaluate_schedule_rule_due(
     }
 }
 
+enum WorkflowTickEval {
+    Resolved(ScheduleTickOutcome),
+    DueToLaunch {
+        rule_index: usize,
+        rule_key: String,
+        is_catch_up: bool,
+        input: serde_json::Value,
+    },
+}
+
+struct PendingScheduleLaunch {
+    entry_index: usize,
+    workspace_id: String,
+    workflow_name: String,
+    rule_index: usize,
+    rule_key: String,
+    is_catch_up: bool,
+    input: serde_json::Value,
+}
+
 impl AutorunEngine {
     pub(crate) fn spawn_scheduler_loop(
         self: &Arc<Self>,
@@ -212,6 +232,7 @@ impl AutorunEngine {
         let now_utc_str = now_utc.to_rfc3339();
         let mut networks_ctx: Option<(NetworksYamlFile, HashSet<String>, Vec<LocalNetInterface>)> =
             None;
+        let mut pending_launches: Vec<PendingScheduleLaunch> = Vec::new();
 
         for ws in workspaces {
             let wf_dir = Path::new(&ws.path).join("workflows");
@@ -239,7 +260,7 @@ impl AutorunEngine {
                     continue;
                 }
 
-                let outcome = self
+                let eval = self
                     .evaluate_workflow_tick(
                         &rt,
                         &ws.id,
@@ -254,11 +275,112 @@ impl AutorunEngine {
                         &mut report.network_cache_misses,
                     )
                     .await;
-                report.entries.push(ScheduleTickEntry {
-                    workspace_id: ws.id.clone(),
-                    workflow_name: parsed.name.clone(),
-                    outcome,
-                });
+                match eval {
+                    WorkflowTickEval::Resolved(outcome) => {
+                        report.entries.push(ScheduleTickEntry {
+                            workspace_id: ws.id.clone(),
+                            workflow_name: parsed.name.clone(),
+                            outcome,
+                        });
+                    }
+                    WorkflowTickEval::DueToLaunch {
+                        rule_index,
+                        rule_key,
+                        is_catch_up,
+                        input,
+                    } => {
+                        let entry_index = report.entries.len();
+                        report.entries.push(ScheduleTickEntry {
+                            workspace_id: ws.id.clone(),
+                            workflow_name: parsed.name.clone(),
+                            outcome: ScheduleTickOutcome::LaunchFailed {
+                                rule_index,
+                                rule_key: rule_key.clone(),
+                                is_catch_up,
+                                error: String::new(),
+                            },
+                        });
+                        pending_launches.push(PendingScheduleLaunch {
+                            entry_index,
+                            workspace_id: ws.id.clone(),
+                            workflow_name: parsed.name.clone(),
+                            rule_index,
+                            rule_key,
+                            is_catch_up,
+                            input,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !pending_launches.is_empty() {
+            let launch_results = futures::future::join_all(pending_launches.into_iter().map(|job| {
+                let now_utc_str = now_utc_str.clone();
+                async move {
+                    let res = self
+                        .launch_autorun(AutorunLaunchParams {
+                            workspace_id: job.workspace_id.clone(),
+                            workflow_name: job.workflow_name.clone(),
+                            input: job.input,
+                            source: "schedule".to_string(),
+                            origin: Some(RunOrigin {
+                                kind: "schedule".to_string(),
+                                trigger_id: None,
+                                catch_up: job.is_catch_up,
+                            }),
+                            actor: None,
+                            conversation: None,
+                            preflight_at: Some(now_utc),
+                        })
+                        .await;
+                    let outcome = match res {
+                        Ok(run) => {
+                            self.set_ephemeral_fire(
+                                &job.workspace_id,
+                                &job.workflow_name,
+                                now_utc_str,
+                                true,
+                            )
+                            .await;
+                            ScheduleTickOutcome::Launched {
+                                trace_id: run.trace_id,
+                                rule_index: job.rule_index,
+                                rule_key: job.rule_key,
+                                is_catch_up: job.is_catch_up,
+                            }
+                        }
+                        Err(err) => {
+                            let err_msg = err.to_string();
+                            self.set_ephemeral_fire_and_skip(
+                                &job.workspace_id,
+                                &job.workflow_name,
+                                now_utc_str,
+                                err_msg.clone(),
+                            )
+                            .await;
+                            tracing::warn!(
+                                workspace_id = %job.workspace_id,
+                                workflow_name = %job.workflow_name,
+                                "Scheduled launch failed: {err_msg}"
+                            );
+                            ScheduleTickOutcome::LaunchFailed {
+                                rule_index: job.rule_index,
+                                rule_key: job.rule_key,
+                                is_catch_up: job.is_catch_up,
+                                error: err_msg,
+                            }
+                        }
+                    };
+                    (job.entry_index, outcome)
+                }
+            }))
+            .await;
+
+            for (entry_index, outcome) in launch_results {
+                if let Some(slot) = report.entries.get_mut(entry_index) {
+                    slot.outcome = outcome;
+                }
             }
         }
 
@@ -279,22 +401,22 @@ impl AutorunEngine {
         ws_snap: &mut Option<WorkspaceSnapshot>,
         cache_hits: &mut usize,
         cache_misses: &mut usize,
-    ) -> ScheduleTickOutcome {
+    ) -> WorkflowTickEval {
         if self
             .store
             .is_autorun_suspended(workspace_id, &parsed.name)
             .await
             .unwrap_or(false)
         {
-            return ScheduleTickOutcome::SkippedSuspended;
+            return WorkflowTickEval::Resolved(ScheduleTickOutcome::SkippedSuspended);
         }
 
         let eval = evaluate_schedule_at(sched, now_local);
         let Some(active_rule_idx) = eval.rule_index else {
-            return ScheduleTickOutcome::SilentWindow;
+            return WorkflowTickEval::Resolved(ScheduleTickOutcome::SilentWindow);
         };
         let Some(active_rule) = sched.rules.get(active_rule_idx) else {
-            return ScheduleTickOutcome::SilentWindow;
+            return WorkflowTickEval::Resolved(ScheduleTickOutcome::SilentWindow);
         };
         let rule_key = schedule_rule_key(active_rule_idx, active_rule);
         let last_fire_utc = self
@@ -308,10 +430,10 @@ impl AutorunEngine {
 
         let decision = evaluate_schedule_rule_due(sched, last_fire_utc, now_local);
         if let ScheduleRuleTickDecision::NotDue { rule_index, rule_key } = decision {
-            return ScheduleTickOutcome::NotDue {
+            return WorkflowTickEval::Resolved(ScheduleTickOutcome::NotDue {
                 rule_index,
                 rule_key,
-            };
+            });
         }
 
         if networks_ctx.is_none() {
@@ -342,22 +464,24 @@ impl AutorunEngine {
             .check_workflow(parsed)
             .has_errors()
         {
-            return ScheduleTickOutcome::SkippedInvalidWorkflow {
+            return WorkflowTickEval::Resolved(ScheduleTickOutcome::SkippedInvalidWorkflow {
                 rule_index: active_rule_idx,
                 rule_key,
-            };
+            });
         }
 
         let (is_catch_up, advance_on_network_skip) = match decision {
-            ScheduleRuleTickDecision::NoActiveRule => return ScheduleTickOutcome::SilentWindow,
+            ScheduleRuleTickDecision::NoActiveRule => {
+                return WorkflowTickEval::Resolved(ScheduleTickOutcome::SilentWindow);
+            }
             ScheduleRuleTickDecision::NotDue {
                 rule_index,
                 rule_key,
             } => {
-                return ScheduleTickOutcome::NotDue {
+                return WorkflowTickEval::Resolved(ScheduleTickOutcome::NotDue {
                     rule_index,
                     rule_key,
-                }
+                });
             }
             ScheduleRuleTickDecision::SeedOnly {
                 rule_index,
@@ -372,10 +496,10 @@ impl AutorunEngine {
                         now_utc_str,
                     )
                     .await;
-                return ScheduleTickOutcome::SeededClock {
+                return WorkflowTickEval::Resolved(ScheduleTickOutcome::SeededClock {
                     rule_index,
                     rule_key,
-                };
+                });
             }
             ScheduleRuleTickDecision::ResetClock {
                 rule_index,
@@ -390,10 +514,10 @@ impl AutorunEngine {
                         now_utc_str,
                     )
                     .await;
-                return ScheduleTickOutcome::ResetClock {
+                return WorkflowTickEval::Resolved(ScheduleTickOutcome::ResetClock {
                     rule_index,
                     rule_key,
-                };
+                });
             }
             ScheduleRuleTickDecision::Due {
                 is_catch_up,
@@ -436,13 +560,13 @@ impl AutorunEngine {
                 } else {
                     NetworkSkipClockAction::PreservedForCatchUp
                 };
-                return ScheduleTickOutcome::BlockedByNetwork {
+                return WorkflowTickEval::Resolved(ScheduleTickOutcome::BlockedByNetwork {
                     rule_index: active_rule_idx,
                     rule_key,
                     status: net_status.unwrap_or(ScheduleNetworkStatus::Waiting),
                     unconfigured_networks,
                     clock_action,
-                };
+                });
             }
         }
 
@@ -457,10 +581,10 @@ impl AutorunEngine {
             .await
             .unwrap_or(false)
         {
-            return ScheduleTickOutcome::SkippedInflight {
+            return WorkflowTickEval::Resolved(ScheduleTickOutcome::SkippedInflight {
                 rule_index: active_rule_idx,
                 rule_key,
-            };
+            });
         }
 
         if let Some((budget, _)) = resolve_effective_token_budget(parsed, &rt.workspace_config)
@@ -482,46 +606,19 @@ impl AutorunEngine {
                 reason.clone(),
             )
             .await;
-            return ScheduleTickOutcome::SkippedTokenBudget {
+            return WorkflowTickEval::Resolved(ScheduleTickOutcome::SkippedTokenBudget {
                 rule_index: active_rule_idx,
                 rule_key,
                 is_catch_up,
                 reason,
-            };
+            });
         }
 
-        self.set_ephemeral_fire(workspace_id, &parsed.name, now_utc_str.to_string(), true)
-            .await;
-
-        match self
-            .launch_autorun(AutorunLaunchParams {
-                workspace_id: workspace_id.to_string(),
-                workflow_name: parsed.name.clone(),
-                input: effective_rule_input(sched, active_rule_idx),
-                source: "schedule".to_string(),
-                origin: Some(RunOrigin {
-                    kind: "schedule".to_string(),
-                    trigger_id: None,
-                    catch_up: is_catch_up,
-                }),
-                actor: None,
-                conversation: None,
-                preflight_at: Some(*now_utc),
-            })
-            .await
-        {
-            Ok(run) => ScheduleTickOutcome::Launched {
-                trace_id: run.trace_id,
-                rule_index: active_rule_idx,
-                rule_key,
-                is_catch_up,
-            },
-            Err(err) => ScheduleTickOutcome::LaunchFailed {
-                rule_index: active_rule_idx,
-                rule_key,
-                is_catch_up,
-                error: err.to_string(),
-            },
+        WorkflowTickEval::DueToLaunch {
+            rule_index: active_rule_idx,
+            rule_key,
+            is_catch_up,
+            input: effective_rule_input(sched, active_rule_idx),
         }
     }
 }

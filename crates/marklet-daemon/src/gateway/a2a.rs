@@ -170,17 +170,19 @@ async fn resolve_agent_card_url(
     auth: &GatewayAuthContext,
     headers: &HeaderMap,
     workspace_id: Option<&str>,
+    omit_public_url: bool,
 ) -> String {
     let suffix = match workspace_id {
         Some(ws) => format!("/workspaces/{ws}/a2a"),
         None => "/a2a".to_string(),
     };
-    if let Some(public_url) = auth
-        .config
-        .public_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if !omit_public_url
+        && let Some(public_url) = auth
+            .config
+            .public_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         return format!("{}{}", public_url.trim_end_matches('/'), suffix);
     }
@@ -210,8 +212,18 @@ pub async fn build_agent_card_json(
     headers: &HeaderMap,
     workspace_id: Option<&str>,
 ) -> Result<Value, GatewayError> {
+    build_agent_card_json_inner(state, auth, headers, workspace_id, false).await
+}
+
+async fn build_agent_card_json_inner(
+    state: &DaemonState,
+    auth: &GatewayAuthContext,
+    headers: &HeaderMap,
+    workspace_id: Option<&str>,
+    omit_public_url: bool,
+) -> Result<Value, GatewayError> {
     let workflows = list_published_workflows(state, workspace_id, &auth.config, &auth.actor).await?;
-    let url = resolve_agent_card_url(state, auth, headers, workspace_id).await;
+    let url = resolve_agent_card_url(state, auth, headers, workspace_id, omit_public_url).await;
 
     let name = auth
         .config
@@ -280,7 +292,15 @@ async fn handle_agent_card_inner(
         }
     }
 
-    let card = match build_agent_card_json(&state, &auth, &headers, workspace_id).await {
+    let card = match build_agent_card_json_inner(
+        &state,
+        &auth,
+        &headers,
+        workspace_id,
+        challenge.is_some(),
+    )
+    .await
+    {
         Ok(card) => card,
         Err(GatewayError::WorkspaceNotFound(m)) => {
             return (StatusCode::NOT_FOUND, crate::Json(json!({ "error": m }))).into_response();

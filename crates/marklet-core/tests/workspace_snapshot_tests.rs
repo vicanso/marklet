@@ -519,3 +519,324 @@ Ticket={{steps.call_crm.output.bad_field}}
     assert!(after.can_pause_for_operator);
     assert!(!after.published_mcp_eligible);
 }
+
+#[test]
+fn static_external_configs_seed_a2a_mcp_catalog_and_test_mocks() {
+    use marklet_core::config::tools::{
+        A2aPeerConfig, McpServerConfig, McpTransport, ToolsYamlFile,
+    };
+
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("workflows")).unwrap();
+    std::fs::create_dir_all(ws.join("scripts")).unwrap();
+
+    // Global marklet_home sandbox_network.allowed_hosts must merge into Candidate check
+    std::fs::write(
+        home.join("config/tools.yaml"),
+        r#"sandbox_network:
+  allowed_hosts:
+    - "api.global.example"
+tools: []
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws.join("scripts/fetch_global.ts"),
+        "export default async function() { return { ok: true }; }\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: fetch_global
+    type: ts
+    runtime: sandbox
+    description: Uses globally allowed host
+    script: scripts/fetch_global.ts
+    allowed_hosts:
+      - "api.global.example"
+mcp_servers:
+  - name: crm
+    transport: stdio
+    command: echo
+    require_approval_tools:
+      - create_ticket
+    tool_output_schemas:
+      create_ticket:
+        type: object
+        properties:
+          id: { type: string }
+a2a_peers:
+  - name: billing
+    url: "https://billing.example/a2a"
+    require_approval_skills:
+      - refund
+    side_effect_skills:
+      - charge
+"#,
+    )
+    .unwrap();
+
+    // Published workflow using crm.create_ticket (offline MCP) + billing.send_task (built-in A2A)
+    std::fs::write(
+        ws.join("workflows/order_flow.md"),
+        r#"---
+name: order_flow
+description: Processes order via offline MCP and A2A peer
+model: mock-smart
+published: true
+allowed_actors: ["alice"]
+input_schema:
+  type: object
+  properties:
+    order_id: { type: string }
+output_schema:
+  type: object
+  properties:
+    status: { type: string }
+steps:
+  - id: send_bill
+    type: tool
+    tool: billing.send_task
+    args:
+      message: "{{input.order_id}}"
+  - id: open_ticket
+    type: tool
+    tool: crm.create_ticket
+    args: {}
+  - id: done
+    type: end
+---
+## done
+Ticket={{steps.open_ticket.output.nonexistent_field}}
+"#,
+    )
+    .unwrap();
+
+    // .test.yaml mocking A2A peer skills and trying allow_real on billing.send_task / billing.refund / billing.charge / crm.create_ticket / billing.get_task
+    std::fs::write(
+        ws.join("workflows/order_flow.test.yaml"),
+        r#"workflow: order_flow
+cases:
+  - name: mocks_a2a_peer_and_checks_allow_real
+    input:
+      order_id: "ord-1"
+    allow_real:
+      - billing.get_task
+      - billing.send_task
+      - billing.charge
+      - billing.refund
+      - crm.create_ticket
+    mocks:
+      tools:
+        billing.refund:
+          output: { ok: true }
+        "*":
+          output: { ok: true }
+"#,
+    )
+    .unwrap();
+
+    let snap = WorkspaceSnapshot::from_disk(&ws, Some(&home));
+
+    // 1. Offline workflow check:
+    // - `billing.send_task` must NOT emit UNKNOWN_A2A_PEER_TOOL or UNKNOWN_TOOL
+    // - `crm.create_ticket` still warns MCP_SERVER_UNAVAILABLE (not in registered_tools)
+    // - `crm.create_ticket` static tool_output_schemas triggers UNKNOWN_TOOL_OUTPUT_FIELD
+    let order_wf = snap
+        .workflows()
+        .workflow_contracts
+        .get("order_flow")
+        .unwrap()
+        .clone();
+    let checked = snap.check_workflow(&order_wf);
+    let wf_codes: HashSet<&str> = checked.iter().map(|d| d.code.as_str()).collect();
+    assert!(!wf_codes.contains("UNKNOWN_A2A_PEER_TOOL"), "{wf_codes:?}");
+    assert!(!wf_codes.contains("UNKNOWN_TOOL"), "{wf_codes:?}");
+    assert!(wf_codes.contains("MCP_SERVER_UNAVAILABLE"), "{wf_codes:?}");
+    assert!(wf_codes.contains("UNKNOWN_TOOL_OUTPUT_FIELD"), "{wf_codes:?}");
+    assert!(checked.can_pause_for_operator);
+    assert!(!checked.published_mcp_eligible);
+
+    // 2. Test validation recognizes `<peer>.<skill>` and `*` for configured A2A peers,
+    //    allows `billing.get_task` in `allow_real`, and rejects side-effect/approval-gated tools
+    let test_diags = snap.validate_test_files();
+    assert!(
+        !test_diags.iter().any(|d| d.code == "TEST_UNKNOWN_TOOL"),
+        "A2A peer mocks & wildcard must be recognized: {test_diags:?}"
+    );
+    let allow_real_msgs: Vec<&str> = test_diags
+        .iter()
+        .filter(|d| d.code == "ALLOW_REAL_SIDE_EFFECT")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(allow_real_msgs.len(), 4, "{allow_real_msgs:?}");
+    assert!(allow_real_msgs.iter().any(|m| m.contains("billing.send_task")));
+    assert!(allow_real_msgs.iter().any(|m| m.contains("billing.charge")));
+    assert!(allow_real_msgs.iter().any(|m| m.contains("billing.refund")));
+    assert!(allow_real_msgs.iter().any(|m| m.contains("crm.create_ticket")));
+    assert!(!allow_real_msgs.iter().any(|m| m.contains("billing.get_task")));
+
+    // 3. Candidate L1 check merges global `marklet_home` sandbox_network.allowed_hosts
+    //    AND recognizes A2A peer mocks in `.test.yaml`
+    let cand_report = snap.check(CheckScope::Candidate {
+        target_workflow: Some("order_flow"),
+        modified_paths: &["workflows/order_flow.md".to_string()],
+        full_revert: false,
+    });
+    assert!(
+        !cand_report
+            .diagnostics
+            .iter()
+            .any(|d| d.diagnostic.code == "SANDBOX_HOST_NOT_IN_WORKSPACE_ALLOWLIST"),
+        "global allowed_hosts must merge into Candidate check: {:?}",
+        cand_report.diagnostics
+    );
+    assert!(
+        !cand_report
+            .diagnostics
+            .iter()
+            .any(|d| d.diagnostic.code == "TEST_UNKNOWN_TOOL"),
+        "Candidate check must recognize A2A peer mocks: {:?}",
+        cand_report.diagnostics
+    );
+
+    // 4. InMemoryWorkspace::with_tools_file also invokes apply_static_external_configs
+    let in_mem_checked = WorkspaceSnapshot::in_memory()
+        .with_models(["mock-smart"])
+        .with_tools_file(ToolsYamlFile {
+            tools: Vec::new(),
+            mcp_servers: vec![McpServerConfig {
+                name: "crm".to_string(),
+                transport: McpTransport::Stdio,
+                command: Some("echo".to_string()),
+                args: Vec::new(),
+                cwd: None,
+                env: Default::default(),
+                url: None,
+                headers: Default::default(),
+                require_approval_tools: vec!["create_ticket".to_string()],
+                tool_output_schemas: [(
+                    "create_ticket".to_string(),
+                    json!({ "type": "object", "properties": { "id": { "type": "string" } } }),
+                )]
+                .into_iter()
+                .collect(),
+                timeout_ms: 5_000,
+                max_output_chars: 8_000,
+                refresh_interval_secs: 300,
+                source_file: None,
+            }],
+            a2a_peers: vec![A2aPeerConfig {
+                name: "billing".to_string(),
+                agent_id: None,
+                hub_url: None,
+                url: Some("https://billing.example/a2a".to_string()),
+                auth_token: None,
+                require_approval_skills: vec!["refund".to_string()],
+                side_effect_skills: vec!["charge".to_string()],
+                timeout_ms: 5_000,
+                max_output_chars: 8_000,
+                refresh_interval_secs: 300,
+                source_file: None,
+            }],
+            sandbox_network: Default::default(),
+        })
+        .check_workflow(&order_wf);
+    assert!(in_mem_checked.can_pause_for_operator);
+    assert!(in_mem_checked
+        .iter()
+        .any(|d| d.code == "UNKNOWN_TOOL_OUTPUT_FIELD"));
+}
+
+#[tokio::test]
+async fn candidate_restricts_nested_workflows_and_cleans_stale_mirrored_readonly_files() {
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::evolution::{
+        candidate_dir_path, is_mutable_rel_path, stage_candidate, verify_candidate,
+        VerifyCandidateOptions,
+    };
+    use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
+
+    // 1. Nested paths under `workflows/` must not be mutable
+    assert!(is_mutable_rel_path("workflows/main.md"));
+    assert!(is_mutable_rel_path("workflows/main.test.yaml"));
+    assert!(is_mutable_rel_path("workflows/main.eval.yaml"));
+    assert!(!is_mutable_rel_path("workflows/sub/nested.md"));
+    assert!(!is_mutable_rel_path("workflows/sub/nested.test.yaml"));
+
+    // 2. Stale mirrored read-only config files removed from ws_dir are cleaned on verify_candidate
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("config/connections")).unwrap();
+    std::fs::create_dir_all(ws.join("workflows")).unwrap();
+    std::fs::create_dir_all(ws.join("panels")).unwrap();
+
+    std::fs::write(ws.join("config/actors.yaml"), "groups:\n  eng: [alice]\n").unwrap();
+    std::fs::write(ws.join("config/connections.yaml"), "connections: []\n").unwrap();
+    std::fs::write(ws.join("config/connections/extra.yaml"), "connections: []\n").unwrap();
+    std::fs::write(ws.join("panels/status.tsx"), "export default () => null;\n").unwrap();
+    std::fs::write(
+        ws.join("workflows/ping.md"),
+        "---\nname: ping\nmodel: mock-smart\nsteps:\n  - id: done\n    type: end\n---\n## done\nok\n",
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_1".to_string(),
+        name: "ws_1".to_string(),
+        path: ws.to_string_lossy().to_string(),
+        created_at: "2026-12-29T00:00:00Z".to_string(),
+    };
+    let cand = stage_candidate(&store, &home, &ws_rec, "ping", "mirror check", None)
+        .await
+        .unwrap();
+    let cand_dir = candidate_dir_path(&home, "ws_1", &cand.candidate_id).unwrap();
+    assert!(cand_dir.join("config/actors.yaml").exists());
+    assert!(cand_dir.join("config/connections/extra.yaml").exists());
+    assert!(cand_dir.join("panels/status.tsx").exists());
+
+    // Delete read-only files from ws_dir before re-verifying
+    std::fs::remove_file(ws.join("config/actors.yaml")).unwrap();
+    std::fs::remove_file(ws.join("config/connections/extra.yaml")).unwrap();
+    std::fs::remove_file(ws.join("panels/status.tsx")).unwrap();
+
+    let resolver = SecretResolver::new(home.clone(), None);
+    let redactor = SecretRedactor::new();
+    let _report = verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &Default::default(),
+        Some("mock-smart"),
+        &resolver,
+        &redactor,
+        &cand.candidate_id,
+        VerifyCandidateOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !cand_dir.join("config/actors.yaml").exists(),
+        "stale config/actors.yaml must be removed from candidate mirror"
+    );
+    assert!(
+        !cand_dir.join("config/connections/extra.yaml").exists(),
+        "stale config/connections/extra.yaml must be removed from candidate mirror"
+    );
+    assert!(
+        !cand_dir.join("panels/status.tsx").exists(),
+        "stale panels/status.tsx must be removed from candidate mirror"
+    );
+    assert!(cand_dir.join("config/connections.yaml").exists());
+}

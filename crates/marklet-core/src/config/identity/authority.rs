@@ -10,7 +10,7 @@ use base64::Engine as _;
 use chrono::Utc;
 use ed25519_dalek::VerifyingKey;
 use serde_json::Value;
-use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, Semaphore};
 
 use crate::config::actors::{Actor, ActorKind};
 use crate::config::gateway::{load_gateway_config, GatewayConfigFile, ResolvedGatewayToken};
@@ -28,8 +28,17 @@ use super::{
     upsert_pki_entry as disk_upsert_pki_entry, validate_agent_id, validate_probe_nonce,
     verify_live_eddsa_jwt, verify_offline_eddsa_jwt, NodeIdentity, PkiAgentEntry,
     PkiDirectorySnapshot, PkiKeyStatus, ReplayJtiCache, DEFAULT_JWT_TTL_SECS,
+    LIVE_JTI_CACHE_TTL_SECS,
 };
 
+const MAX_PKI_MISS_SEMAPHORE_PERMITS: usize = 4;
+const MAX_PKI_MISS_COOLDOWN_ENTRIES: usize = 512;
+const PKI_MISS_COOLDOWN_SECS: u64 = 2;
+const OFFLINE_PKI_SYNC_COOLDOWN_SECS: u64 = 2;
+
+#[cfg(unix)]
+type FileMetaPair = Option<(Option<SystemTime>, u64, u64)>;
+#[cfg(not(unix))]
 type FileMetaPair = Option<(Option<SystemTime>, u64)>;
 
 #[derive(Default)]
@@ -37,6 +46,18 @@ struct CachedNodeIdentity {
     key_meta: FileMetaPair,
     meta_file: FileMetaPair,
     identity: Option<NodeIdentity>,
+}
+
+#[derive(Default)]
+struct PkiMissCooldownState {
+    entries: HashMap<String, Instant>,
+    last_sweep: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct ObservedIdentity {
+    effective_agent_id: Option<String>,
+    public_key: String,
 }
 
 /// Proof-carrying node identity resolved from [`IdentityAuthority`] with canonical 3-tier
@@ -245,8 +266,12 @@ pub struct IdentityAuthority {
     transport: Arc<dyn A2aTransport>,
     write_lock: AsyncMutex<()>,
     identity_cache: Mutex<CachedNodeIdentity>,
+    last_observed: Mutex<Option<ObservedIdentity>>,
     pki_file_meta: Mutex<FileMetaPair>,
-    pki_miss_cooldown: Mutex<HashMap<String, Instant>>,
+    pki_miss_cooldown: Mutex<PkiMissCooldownState>,
+    pki_miss_semaphore: Semaphore,
+    offline_pki_sync_lock: AsyncMutex<()>,
+    offline_pki_last_sync: Mutex<Option<Instant>>,
     jti_replay_cache: ReplayJtiCache,
     watch_tx: watch::Sender<AuthoritySnapshot>,
     events_tx: broadcast::Sender<IdentityEvent>,
@@ -294,8 +319,12 @@ impl IdentityAuthority {
             transport,
             write_lock: AsyncMutex::new(()),
             identity_cache: Mutex::new(CachedNodeIdentity::default()),
+            last_observed: Mutex::new(None),
             pki_file_meta: Mutex::new(initial_meta),
-            pki_miss_cooldown: Mutex::new(HashMap::new()),
+            pki_miss_cooldown: Mutex::new(PkiMissCooldownState::default()),
+            pki_miss_semaphore: Semaphore::new(MAX_PKI_MISS_SEMAPHORE_PERMITS),
+            offline_pki_sync_lock: AsyncMutex::new(()),
+            offline_pki_last_sync: Mutex::new(None),
             jti_replay_cache: ReplayJtiCache::new(),
             watch_tx,
             events_tx,
@@ -333,18 +362,24 @@ impl IdentityAuthority {
             None => None,
         };
         let mut emitted: Option<IdentityEvent> = None;
-        self.watch_tx.send_if_modified(|snap| {
-            if snap.cli_agent_id_override == cleaned {
-                return false;
-            }
-            snap.cli_agent_id_override = cleaned.clone();
-            snap.identity_epoch = snap.identity_epoch.saturating_add(1);
-            emitted = Some(IdentityEvent::AgentIdOverrideChanged {
-                cli_agent_id_override: cleaned.clone(),
-                identity_epoch: snap.identity_epoch,
+        {
+            let mut obs = self.last_observed.lock().unwrap();
+            self.watch_tx.send_if_modified(|snap| {
+                if snap.cli_agent_id_override == cleaned {
+                    return false;
+                }
+                snap.cli_agent_id_override = cleaned.clone();
+                snap.identity_epoch = snap.identity_epoch.saturating_add(1);
+                if let Some(ref mut prev) = *obs {
+                    prev.effective_agent_id = cleaned.clone();
+                }
+                emitted = Some(IdentityEvent::AgentIdOverrideChanged {
+                    cli_agent_id_override: cleaned.clone(),
+                    identity_epoch: snap.identity_epoch,
+                });
+                true
             });
-            true
-        });
+        }
         if let Some(ev) = emitted {
             let _ = self.events_tx.send(ev);
         }
@@ -385,7 +420,6 @@ impl IdentityAuthority {
         let Some(node) = node_opt else {
             return Ok(None);
         };
-        let snap = self.snapshot();
         let owned_cfg;
         let cfg_ref = match gateway_cfg {
             Some(c) => c,
@@ -396,15 +430,68 @@ impl IdentityAuthority {
                 &owned_cfg
             }
         };
-        let effective_agent_id = resolve_effective_agent_id(
-            snap.cli_agent_id_override.as_deref(),
-            cfg_ref,
-            &node,
-        )?;
+        let pk_b64 = node.public_key_b64().to_string();
+        let mut eff_result: Result<String, String> = Ok(String::new());
+        let mut epoch_out = 0u64;
+        let mut emitted: Option<IdentityEvent> = None;
+        {
+            let mut obs = self.last_observed.lock().unwrap();
+            self.watch_tx.send_if_modified(|snap| {
+                let eff = match resolve_effective_agent_id(
+                    snap.cli_agent_id_override.as_deref(),
+                    cfg_ref,
+                    &node,
+                ) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        eff_result = Err(e);
+                        epoch_out = snap.identity_epoch;
+                        return false;
+                    }
+                };
+                eff_result = Ok(eff.clone());
+                match *obs {
+                    None => {
+                        *obs = Some(ObservedIdentity {
+                            effective_agent_id: Some(eff),
+                            public_key: pk_b64.clone(),
+                        });
+                        epoch_out = snap.identity_epoch;
+                        false
+                    }
+                    Some(ref mut prev) => {
+                        let pk_changed = prev.public_key != pk_b64;
+                        let id_changed = prev
+                            .effective_agent_id
+                            .as_ref()
+                            .is_some_and(|prev_id| prev_id != &eff);
+                        prev.effective_agent_id = Some(eff.clone());
+                        prev.public_key = pk_b64.clone();
+                        if pk_changed || id_changed {
+                            snap.identity_epoch = snap.identity_epoch.saturating_add(1);
+                            epoch_out = snap.identity_epoch;
+                            emitted = Some(IdentityEvent::IdentityRotated {
+                                effective_agent_id: eff,
+                                public_key: pk_b64.clone(),
+                                identity_epoch: epoch_out,
+                            });
+                            true
+                        } else {
+                            epoch_out = snap.identity_epoch;
+                            false
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(ev) = emitted {
+            let _ = self.events_tx.send(ev);
+        }
+        let effective_agent_id = eff_result?;
         Ok(Some(ResolvedNodeIdentity {
             effective_agent_id,
             node,
-            identity_epoch: snap.identity_epoch,
+            identity_epoch: epoch_out,
         }))
     }
 
@@ -421,7 +508,6 @@ impl IdentityAuthority {
             return Ok(existing);
         }
 
-        let snap = self.snapshot();
         let owned_cfg;
         let cfg_ref = match gateway_cfg {
             Some(c) => c,
@@ -432,27 +518,37 @@ impl IdentityAuthority {
                 &owned_cfg
             }
         };
-        let preferred = snap
-            .cli_agent_id_override
-            .as_deref()
-            .or_else(|| {
+        let preferred = {
+            let snap = self.snapshot();
+            snap.cli_agent_id_override.clone().or_else(|| {
                 cfg_ref
                     .agent_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-            });
-        let node = load_or_init_identity(&self.marklet_home, preferred)?;
+                    .map(ToString::to_string)
+            })
+        };
+        let node = load_or_init_identity(&self.marklet_home, preferred.as_deref())?;
         self.record_cached_node(&node);
-        let effective_agent_id = resolve_effective_agent_id(
-            snap.cli_agent_id_override.as_deref(),
-            cfg_ref,
-            &node,
-        )?;
+        let (effective_agent_id, epoch_out) = {
+            let mut obs = self.last_observed.lock().unwrap();
+            let snap = self.watch_tx.borrow();
+            let eff = resolve_effective_agent_id(
+                snap.cli_agent_id_override.as_deref(),
+                cfg_ref,
+                &node,
+            )?;
+            *obs = Some(ObservedIdentity {
+                effective_agent_id: Some(eff.clone()),
+                public_key: node.public_key_b64().to_string(),
+            });
+            (eff, snap.identity_epoch)
+        };
         Ok(ResolvedNodeIdentity {
             effective_agent_id,
             node,
-            identity_epoch: snap.identity_epoch,
+            identity_epoch: epoch_out,
         })
     }
 
@@ -470,21 +566,44 @@ impl IdentityAuthority {
         let cfg = load_gateway_config(&self.marklet_home)
             .map(|(c, _)| c)
             .unwrap_or_default();
-        let cli_override = self.snapshot().cli_agent_id_override;
-        let effective_agent_id =
-            resolve_effective_agent_id(cli_override.as_deref(), &cfg, &node)?;
-
+        let pk_b64 = node.public_key_b64().to_string();
+        let mut eff_result: Result<String, String> = Ok(String::new());
         let mut next_epoch = 0;
-        self.watch_tx.send_modify(|snap| {
-            snap.identity_epoch = snap.identity_epoch.saturating_add(1);
-            next_epoch = snap.identity_epoch;
-        });
+        let mut rotated = false;
+        {
+            let mut obs = self.last_observed.lock().unwrap();
+            self.watch_tx.send_if_modified(|snap| {
+                let eff = match resolve_effective_agent_id(
+                    snap.cli_agent_id_override.as_deref(),
+                    &cfg,
+                    &node,
+                ) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        eff_result = Err(e);
+                        return false;
+                    }
+                };
+                eff_result = Ok(eff.clone());
+                snap.identity_epoch = snap.identity_epoch.saturating_add(1);
+                next_epoch = snap.identity_epoch;
+                *obs = Some(ObservedIdentity {
+                    effective_agent_id: Some(eff),
+                    public_key: pk_b64.clone(),
+                });
+                rotated = true;
+                true
+            });
+        }
+        let effective_agent_id = eff_result?;
 
-        let _ = self.events_tx.send(IdentityEvent::IdentityRotated {
-            effective_agent_id: effective_agent_id.clone(),
-            public_key: node.public_key_b64().to_string(),
-            identity_epoch: next_epoch,
-        });
+        if rotated {
+            let _ = self.events_tx.send(IdentityEvent::IdentityRotated {
+                effective_agent_id: effective_agent_id.clone(),
+                public_key: pk_b64,
+                identity_epoch: next_epoch,
+            });
+        }
 
         Ok(ResolvedNodeIdentity {
             effective_agent_id,
@@ -743,16 +862,39 @@ impl IdentityAuthority {
             return pki;
         };
         {
+            let cd = self.pki_miss_cooldown.lock().unwrap();
+            if let Some(last) = cd.entries.get(&iss)
+                && last.elapsed() < Duration::from_secs(PKI_MISS_COOLDOWN_SECS)
+            {
+                return pki;
+            }
+        }
+        let Ok(_permit) = self.pki_miss_semaphore.try_acquire() else {
+            return pki;
+        };
+        {
             let mut cd = self.pki_miss_cooldown.lock().unwrap();
-            if let Some(last) = cd.get(&iss) {
-                if last.elapsed() < Duration::from_secs(2) {
+            if let Some(last) = cd.entries.get(&iss)
+                && last.elapsed() < Duration::from_secs(PKI_MISS_COOLDOWN_SECS)
+            {
+                return pki;
+            }
+            if cd.entries.len() >= MAX_PKI_MISS_COOLDOWN_ENTRIES {
+                if cd
+                    .last_sweep
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                {
+                    cd.entries
+                        .retain(|_, t| t.elapsed() < Duration::from_secs(PKI_MISS_COOLDOWN_SECS));
+                    cd.last_sweep = Some(Instant::now());
+                }
+                if !cd.entries.contains_key(&iss)
+                    && cd.entries.len() >= MAX_PKI_MISS_COOLDOWN_ENTRIES
+                {
                     return pki;
                 }
             }
-            if cd.len() >= 512 {
-                cd.retain(|_, t| t.elapsed() < Duration::from_secs(10));
-            }
-            cd.insert(iss.clone(), Instant::now());
+            cd.entries.insert(iss.clone(), Instant::now());
         }
 
         let Ok(jwt) = self.sign_request_jwt(Some(cfg), "hub", b"").await else {
@@ -846,11 +988,26 @@ impl IdentityAuthority {
 
         if is_eddsa_jwt_token(bearer) {
             let mut pki = self.pki_directory().await;
-            let need_refresh = extract_unverified_jwt_iss(bearer)
-                .is_some_and(|iss| pki.get_active_public_key(&iss).is_none());
-            if need_refresh {
-                if let Some((hub_url, fallback_bearer)) = hub_refresh {
-                    if let Ok(refreshed) = self.sync_pki_from_hub(hub_url, fallback_bearer).await {
+            let iss_opt = extract_unverified_jwt_iss(bearer);
+            let need_refresh = iss_opt
+                .as_deref()
+                .is_some_and(|iss| !pki.agents.contains_key(iss));
+            if need_refresh && let Some((hub_url, fallback_bearer)) = hub_refresh {
+                let _sync_guard = self.offline_pki_sync_lock.lock().await;
+                pki = self.pki_directory().await;
+                let still_missing = iss_opt
+                    .as_deref()
+                    .is_some_and(|iss| !pki.agents.contains_key(iss));
+                let cooldown_ok = {
+                    let last = self.offline_pki_last_sync.lock().unwrap();
+                    last.is_none_or(|t| {
+                        t.elapsed() >= Duration::from_secs(OFFLINE_PKI_SYNC_COOLDOWN_SECS)
+                    })
+                };
+                if still_missing && cooldown_ok {
+                    *self.offline_pki_last_sync.lock().unwrap() = Some(Instant::now());
+                    if let Ok(refreshed) = self.sync_pki_from_hub(hub_url, fallback_bearer).await
+                    {
                         pki = refreshed;
                     }
                 }
@@ -873,6 +1030,17 @@ impl IdentityAuthority {
                 offline_ttl_secs,
             )?;
             let caller = VerifiedExternalActor::mint_system_issuer(claims.iss.clone())?;
+            if let Err(err) = self.jti_replay_cache.check_and_insert(
+                &claims.iss,
+                &claims.jti,
+                now_secs,
+                LIVE_JTI_CACHE_TTL_SECS,
+            ) {
+                if err.starts_with("replay_detected:") {
+                    return Ok(OfflineAuthOutcome::DuplicateJti { caller });
+                }
+                return Err(err);
+            }
             let expires_at = claims
                 .iat
                 .saturating_add(offline_ttl_secs)
@@ -885,6 +1053,11 @@ impl IdentityAuthority {
             } else {
                 Ok(OfflineAuthOutcome::DuplicateJti { caller })
             };
+        }
+
+        let now_secs = Utc::now().timestamp();
+        if now_secs.saturating_sub(enqueued_at_secs) > offline_ttl_secs {
+            return Err("unauthorized: offline task exceeded offline_task_ttl".to_string());
         }
 
         if let Some(actor) = relay_preverified {
@@ -953,7 +1126,15 @@ fn resolve_effective_agent_id(
 
 fn file_meta_pair(path: &Path) -> FileMetaPair {
     let meta = fs::metadata(path).ok()?;
-    Some((meta.modified().ok(), meta.len()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.modified().ok(), meta.len(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((meta.modified().ok(), meta.len()))
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

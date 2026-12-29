@@ -858,11 +858,12 @@ async fn verify_candidate_inner(
     let mut cfg = SupervisorConfig::new(resolver_arc.marklet_home().to_path_buf())
         .with_events_and_broker(events_tx, broker);
     cfg.approval_timeout_ms = 5_000;
+    let llm_factory = crate::llm::current_llm_factory().unwrap_or_else(|| Arc::new(LiveLlmAdapter));
     let sup = RunSupervisor::for_test_snapshot_with(
         cfg,
         snapshot,
         ephemeral_store,
-        Arc::new(LiveLlmAdapter),
+        llm_factory,
         LeasePolicy::Unleased,
     );
 

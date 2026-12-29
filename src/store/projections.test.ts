@@ -358,3 +358,151 @@ test("store.conversations.open hydrates persisted turns, detail citations, and s
     store.dispose();
   }
 });
+
+test("RunObserver isolates flowDoc across workspaces with same workflow name and uses convSeq-guarded conversation loads", async () => {
+  const daemon = InMemoryDaemonAdapter.withStarterDefaults();
+  daemon.namespace = "proj_runobs_ws:";
+  daemon.seedWorkspace({ id: "ws_other", name: "Other WS" });
+
+  daemon.seedWorkflow("starter", {
+    name: "shared_wf",
+    file_name: "shared_wf.md",
+    raw_markdown:
+      "---\nname: shared_wf\nmodel: mock-smart\nsteps:\n  - id: starter_step\n    type: llm\n    terminal: true\n---\nStarter\n",
+    inputs: [],
+    diagnostics: [],
+    parsed: {
+      name: "shared_wf",
+      description: "",
+      model: "mock-smart",
+      max_tool_steps: 5,
+      max_workflow_steps: 50,
+      steps: [{ id: "starter_step", type: "llm", terminal: true }],
+      raw_markdown: "",
+      frontmatter_end_line: 6,
+    },
+  });
+
+  daemon.seedWorkflow("ws_other", {
+    name: "shared_wf",
+    file_name: "shared_wf.md",
+    raw_markdown:
+      "---\nname: shared_wf\nmodel: mock-smart\nsteps:\n  - id: other_step\n    type: llm\n    terminal: true\n---\nOther\n",
+    inputs: [],
+    diagnostics: [],
+    parsed: {
+      name: "shared_wf",
+      description: "",
+      model: "mock-smart",
+      max_tool_steps: 5,
+      max_workflow_steps: 50,
+      steps: [{ id: "other_step", type: "llm", terminal: true }],
+      raw_markdown: "",
+      frontmatter_end_line: 6,
+    },
+  });
+
+  const otherRunDetail: RunDetail = {
+    run: {
+      trace_id: "trc_other_ws_1",
+      session_id: "sess_other_ws_1",
+      workspace_id: "ws_other",
+      workspace_name: "Other WS",
+      workflow_name: "shared_wf",
+      conversation_key: "room-other",
+      source: "studio",
+      status: "completed",
+      input_json: {},
+      final_output: "done",
+      total_tokens: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      latency_ms: 20,
+      started_at: "2026-12-09T10:00:00Z",
+      finished_at: "2026-12-09T10:00:01Z",
+    },
+    steps: [],
+    approvals: [],
+    child_runs: [],
+    sibling_runs: [],
+  };
+  daemon.seedRunDetail(otherRunDetail);
+
+  let convCallCount = 0;
+  let releaseFirstConv!: () => void;
+  daemon.onRoute("conversations.get", async () => {
+    convCallCount += 1;
+    if (convCallCount === 1) {
+      await new Promise<void>((r) => {
+        releaseFirstConv = r;
+      });
+      return {
+        workspace_id: "ws_other",
+        workflow: "shared_wf",
+        key: "room-other",
+        policy: { max_turns: 10, ttl: "24h", ttl_ms: 86_400_000, max_chars: 8000 },
+        turns: [
+          {
+            turn_index: 0,
+            run_id: "trc_stale_turn",
+            actor: "user:local",
+            input: { message: "stale" },
+            output: "stale",
+            at: "2026-12-09T09:00:00Z",
+          },
+        ],
+        last: null,
+        markdown: "",
+        summary: null,
+      };
+    }
+    return {
+      workspace_id: "ws_other",
+      workflow: "shared_wf",
+      key: "room-other",
+      policy: { max_turns: 10, ttl: "24h", ttl_ms: 86_400_000, max_chars: 8000 },
+      turns: [
+        {
+          turn_index: 0,
+          run_id: "trc_fresh_turn",
+          actor: "user:local",
+          input: { message: "fresh" },
+          output: "fresh",
+          at: "2026-12-09T09:30:00Z",
+        },
+      ],
+      last: null,
+      markdown: "",
+      summary: null,
+    };
+  });
+
+  const store = createWorkbenchStore({
+    daemon,
+    host: new FakeDesktopHostAdapter(),
+  });
+  let obs: ReturnType<typeof store.runs.observe> | null = null;
+  try {
+    await store.boot();
+    // Open starter's shared_wf in the active editor
+    await store.workflows.open("shared_wf", "starter");
+    expect(store.workflows.selectedWorkflow()?.parsed?.steps.map((s) => s.id)).toEqual(["starter_step"]);
+
+    const traceSig = signal<string | null>("trc_other_ws_1");
+    obs = store.runs.observe(traceSig, { hydrateFlowDoc: true });
+    await wait(30);
+
+    // Must load ws_other's workflow doc rather than reusing starter's active workflow detail
+    expect(obs.flowDoc()?.steps.map((s) => s.id)).toEqual(["other_step"]);
+
+    // Bump conversation revision while first conversations.get is still pending -> out-of-order first response dropped
+    store.workflows.bumpConversationRevision();
+    await wait(20);
+    expect(obs.priorTurns().map((t) => t.run_id)).toEqual(["trc_fresh_turn"]);
+
+    releaseFirstConv();
+    await wait(20);
+    expect(obs.priorTurns().map((t) => t.run_id)).toEqual(["trc_fresh_turn"]);
+  } finally {
+    obs?.dispose();
+    store.dispose();
+  }
+});

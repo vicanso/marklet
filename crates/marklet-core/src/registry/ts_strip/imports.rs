@@ -52,7 +52,7 @@ fn find_matching_brace(toks: &[Tok], lbrace_idx: usize) -> Option<usize> {
 }
 
 pub(super) fn extract_module_specifier(src: &str, toks: &[Tok], start: usize, end_idx: usize) -> Option<String> {
-    if start + 1 <= end_idx && toks[start + 1].kind == TokKind::String {
+    if start < end_idx && toks[start + 1].kind == TokKind::String {
         return Some(unquote_js_string(toks[start + 1].text(src)));
     }
     for k in (start..=end_idx).rev() {

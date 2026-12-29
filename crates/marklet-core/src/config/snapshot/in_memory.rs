@@ -200,7 +200,9 @@ impl InMemoryWorkspace {
     pub fn check_workflow(&self, wf: &ParsedWorkflow) -> CheckedWorkflow {
         let derived_catalog = self.tools_file.as_ref().map(|tf| {
             let conns = self.connections.as_deref().unwrap_or(&[]);
-            derive_static_tool_catalog(&tf.tools, conns)
+            let mut cat = derive_static_tool_catalog(&tf.tools, conns);
+            cat.apply_static_external_configs(&tf.mcp_servers, &tf.a2a_peers);
+            cat
         });
 
         let reg_tools = match (&self.explicit_registered_tools, &derived_catalog) {

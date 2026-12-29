@@ -352,7 +352,6 @@ async fn execute_input_step(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_action_with_retry(
     params: &ExecuteRunParams,
     run_scope: &RunCallScope,

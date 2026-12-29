@@ -26,9 +26,9 @@ use super::super::recovery::{
 };
 use super::action_dispatch::execute_action_step_core;
 use super::budget_and_input::{
-    apply_input_defaults, check_workflow_token_budget, current_eval_sandbox, current_test_sandbox,
-    is_cancelled, load_debug_rerun_seed, resolve_step_llm_model, validate_run_input,
-    ExecuteRunParams, RunExecutionOptions, RunLeaseMeta,
+    apply_input_defaults, check_workflow_token_budget_at, current_eval_sandbox,
+    current_test_sandbox, is_cancelled, load_debug_rerun_seed, resolve_step_llm_model,
+    validate_run_input, ExecuteRunParams, RunExecutionOptions, RunLeaseMeta,
 };
 use super::call_exit::RunCallScope;
 use super::control_and_state::{
@@ -222,16 +222,27 @@ async fn execute_workflow_run_with_options_inner(
         .is_some_and(|tb| tb.ticket.is_queued());
     let is_recovering = options.recovery.is_some();
     let journal_enabled = !in_sandbox && !effective_origin.is_eval();
+    let reference_now_utc = options.reference_now_utc.or_else(|| {
+        options
+            .parent_inheritance
+            .as_ref()
+            .and_then(|p| p.reference_now_utc)
+    });
     let started_at = options
         .recovery
         .as_ref()
         .map(|r| r.started_at.clone())
+        .or(options.persisted_started_at)
         .or_else(|| {
             ticket_bundle
                 .as_ref()
                 .and_then(|tb| tb.started_at.clone())
         })
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+        .unwrap_or_else(|| {
+            reference_now_utc
+                .unwrap_or_else(Utc::now)
+                .to_rfc3339()
+        });
     let already_inserted = is_recovering
         || options.already_inserted
         || ticket_bundle
@@ -610,6 +621,7 @@ async fn execute_workflow_run_with_options_inner(
         llm_factory.clone(),
         ancestor_timers,
         deferred_trace_steps,
+        reference_now_utc,
     );
     let run_future = Box::pin(execute_workflow_steps_loop(
         &params,
@@ -695,13 +707,14 @@ async fn execute_workflow_steps_loop(
                     Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
                     _ => params.store.as_ref(),
                 };
-                if let Err(msg) = check_workflow_token_budget(
+                if let Err(msg) = check_workflow_token_budget_at(
                     budget_store,
                     &run.workspace_id,
                     &run.workflow_name,
                     budget,
                     Some(&run.trace_id),
                     run.total_tokens.total_tokens,
+                    run_scope.reference_now_utc().unwrap_or_else(Utc::now),
                 )
                 .await
                 {

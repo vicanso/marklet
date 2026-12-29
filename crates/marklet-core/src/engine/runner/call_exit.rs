@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -42,7 +42,7 @@ use super::super::recovery::{
     is_recovery_fatal_error, ActiveTimerPauseGuard, PausableActiveTimer,
 };
 use super::budget_and_input::{
-    classify_retrieval_empty, collect_authorized_secret_keys, is_test_isolation_error,
+    classify_retrieval_empty, collect_authorized_secret_keys, is_cancelled, is_test_isolation_error,
     should_validate_tool_output_schema, validate_tool_output_against_schema, wait_cancelled,
     ExecuteRunParams, RecoveryLaunchContext, RunExecutionOptions, RunLeaseMeta,
 };
@@ -60,6 +60,7 @@ pub(crate) struct ParentRunInheritance {
     pub run_now: String,
     pub inherited_conversation: Option<ConversationContext>,
     pub ancestor_timers: Vec<Arc<PausableActiveTimer>>,
+    pub reference_now_utc: Option<DateTime<Utc>>,
 }
 
 struct TestSandboxPortAdapter(Arc<TestSandbox>);
@@ -221,6 +222,7 @@ pub(super) struct RunCallScope {
     llm_factory: Option<Arc<dyn LlmProviderFactory>>,
     ancestor_timers: Vec<Arc<PausableActiveTimer>>,
     deferred_trace_steps: Option<Arc<Mutex<Vec<StepExecutionRecord>>>>,
+    reference_now_utc: Option<DateTime<Utc>>,
     test_mode: bool,
 }
 
@@ -240,6 +242,7 @@ impl RunCallScope {
         llm_factory: Option<Arc<dyn LlmProviderFactory>>,
         ancestor_timers: Vec<Arc<PausableActiveTimer>>,
         deferred_trace_steps: Option<Arc<Mutex<Vec<StepExecutionRecord>>>>,
+        reference_now_utc: Option<DateTime<Utc>>,
     ) -> Self {
         let sandbox_port: Option<Arc<dyn ToolSandboxPort>> = match (&test_sandbox, &eval_sandbox) {
             (Some(sb), _) => Some(Arc::new(TestSandboxPortAdapter(sb.clone()))),
@@ -262,8 +265,13 @@ impl RunCallScope {
             llm_factory,
             ancestor_timers,
             deferred_trace_steps,
+            reference_now_utc,
             test_mode,
         }
+    }
+
+    pub(super) fn reference_now_utc(&self) -> Option<DateTime<Utc>> {
+        self.reference_now_utc
     }
 
     pub(super) fn source_session(&self) -> &RunSourceSession {
@@ -1250,13 +1258,21 @@ impl<'a> StepCallExit<'a> {
                     .store
                     .update_run_status(&run.trace_id, RunStatus::WaitingApproval)
                     .await;
+                let mut timed_out_or_cancelled = false;
                 let d_opt = tokio::select! {
-                    _ = wait_cancelled(self.attempt_cancel) => None,
+                    biased;
+                    _ = wait_cancelled(self.attempt_cancel) => {
+                        timed_out_or_cancelled = true;
+                        None
+                    }
                     d = params.approval_broker.rearm_approval(
                         existing,
                         tool_info.map(|t| t.parameters.clone()),
                     ) => Some(d),
                 };
+                if timed_out_or_cancelled {
+                    params.approval_broker.cancel_approval_id(&aid).await;
+                }
                 drop(_pause_guard);
                 journal.workflow_timer.end_replay_pause();
                 if let Some(st) = self.step_timer {
@@ -1307,8 +1323,13 @@ impl<'a> StepCallExit<'a> {
                 let effective_approval_timeout = tool_info
                     .and_then(|t| t.approval_timeout_ms)
                     .unwrap_or(params.approval_timeout_ms);
+                let mut timed_out_or_cancelled = false;
                 let res_opt = tokio::select! {
-                    _ = wait_cancelled(self.attempt_cancel) => None,
+                    biased;
+                    _ = wait_cancelled(self.attempt_cancel) => {
+                        timed_out_or_cancelled = true;
+                        None
+                    }
                     d = params.approval_broker.request_approval_with_position(
                         &run.trace_id,
                         &run.session_id,
@@ -1322,6 +1343,12 @@ impl<'a> StepCallExit<'a> {
                         effective_approval_timeout,
                     ) => Some(d),
                 };
+                if timed_out_or_cancelled {
+                    params
+                        .approval_broker
+                        .cancel_for_trace_position(&run.trace_id, approval_pos)
+                        .await;
+                }
                 drop(_pause_guard);
                 journal.workflow_timer.end_replay_pause();
                 if let Some(st) = self.step_timer {
@@ -1642,7 +1669,9 @@ impl<'a> StepCallExit<'a> {
                 .await
             {
                 ApprovalGateOutcome::Cancelled => {
-                    params.approval_broker.cancel_for_trace(&run.trace_id).await;
+                    if is_cancelled(&params.cancel_token) {
+                        params.approval_broker.cancel_for_trace(&run.trace_id).await;
+                    }
                     let cancel_msg = "Cancelled by user".to_string();
                     return RegisteredToolCoreResult {
                         call_id,
@@ -1925,16 +1954,20 @@ impl<'a> StepCallExit<'a> {
                     .detailed();
                 tokio::pin!(exec_fut);
                 let live_opt = tokio::select! {
+                    biased;
                     _ = wait_cancelled(self.attempt_cancel) => {
                         if is_ts_tool {
-                            tokio::time::timeout(TS_ABORT_GRACE_WINDOW, &mut exec_fut)
-                                .await
-                                .ok()
-                        } else {
+                            let _ = tokio::time::timeout(TS_ABORT_GRACE_WINDOW, &mut exec_fut).await;
+                        }
+                        None
+                    }
+                    out = &mut exec_fut => {
+                        if is_cancelled(self.attempt_cancel) {
                             None
+                        } else {
+                            Some(out)
                         }
                     }
-                    out = &mut exec_fut => Some(out),
                 };
                 if let Some(ref detailed) = live_opt {
                     let active_ms = t0.elapsed().as_millis() as u64;
@@ -2305,6 +2338,9 @@ impl<'a> StepCallExit<'a> {
                             self.step_def.id
                         )
                     })?;
+                self.run_scope
+                    .source_session()
+                    .replay_recorded_sources(&payload.sources);
                 return Ok(RunRecord {
                     trace_id: payload.child_trace_id,
                     session_id: run.session_id.clone(),
@@ -2409,6 +2445,19 @@ impl<'a> StepCallExit<'a> {
             conversation_key: child_conversation_key,
         };
 
+        let parent_is_buffered = self.run_scope.source_session.is_buffered();
+        let (child_source_session, direct_child_sink) = if parent_is_buffered {
+            (
+                self.run_scope
+                    .source_session
+                    .new_root_inheriting_search_urls(),
+                None,
+            )
+        } else {
+            let (sess, sink) = self.run_scope.source_session.fork_direct_child();
+            (sess, Some(sink))
+        };
+
         let mut child_ancestors = self.run_scope.ancestor_timers().to_vec();
         child_ancestors.push(journal.workflow_timer.clone());
         if let Some(st) = self.step_timer {
@@ -2423,16 +2472,19 @@ impl<'a> StepCallExit<'a> {
             supervisor: self.run_scope.supervisor.clone(),
             llm_factory: self.run_scope.llm_factory.clone(),
             parent_inheritance: Some(ParentRunInheritance {
-                source_session: self.run_scope.source_session.clone(),
+                source_session: child_source_session.clone(),
                 run_timezone: self.run_scope.run_timezone.clone(),
                 run_now: self.run_scope.run_now.clone(),
                 inherited_conversation: self.run_scope.conversation.clone(),
                 ancestor_timers: child_ancestors,
+                reference_now_utc: self.run_scope.reference_now_utc(),
             }),
+            reference_now_utc: self.run_scope.reference_now_utc(),
+            persisted_started_at: None,
         };
 
         let call_t0 = Instant::now();
-        let child_run = Box::pin(execute_workflow_run_with_options(
+        let mut child_run = Box::pin(execute_workflow_run_with_options(
             child_params,
             Some(workflow_call_origin()),
             None,
@@ -2448,6 +2500,39 @@ impl<'a> StepCallExit<'a> {
             .as_deref()
             .is_some_and(is_recovery_fatal_error);
         if child_run.status != RunStatus::Cancelled && !child_fatal {
+            let child_sources = if parent_is_buffered {
+                self.run_scope
+                    .source_session
+                    .absorb_search_urls_from(&child_source_session);
+                let raw_child_sources = child_source_session.recorded_sources();
+                if raw_child_sources.is_empty() {
+                    Vec::new()
+                } else {
+                    let (replacements, imported) = self
+                        .run_scope
+                        .source_session
+                        .import_child_sources(&raw_child_sources);
+                    if !replacements.is_empty() {
+                        if let Some(ref mut out) = child_run.final_output {
+                            *out = crate::registry::connections::rewrite_child_source_ids_in_str(
+                                out,
+                                &replacements,
+                            );
+                        }
+                        if let Some(ref mut err) = child_run.error {
+                            *err = crate::registry::connections::rewrite_child_source_ids_in_str(
+                                err,
+                                &replacements,
+                            );
+                        }
+                    }
+                    imported
+                }
+            } else {
+                direct_child_sink
+                    .and_then(|s| s.lock().ok().map(|g| g.clone()))
+                    .unwrap_or_default()
+            };
             let payload = JournalSubworkflowPayload {
                 child_trace_id: child_run.trace_id.clone(),
                 workflow_name: child_run.workflow_name.clone(),
@@ -2458,6 +2543,7 @@ impl<'a> StepCallExit<'a> {
                 latency_ms: child_run.latency_ms,
                 started_at: child_run.started_at.clone(),
                 finished_at: child_run.finished_at.clone(),
+                sources: child_sources,
             };
             journal
                 .write_completed(&sub_pos, &payload, call_t0.elapsed().as_millis() as u64)

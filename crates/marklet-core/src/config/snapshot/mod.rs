@@ -20,7 +20,7 @@ use crate::config::workspace::{load_workspace_config_file, WorkspaceConfigFile};
 use crate::evals::EvalValidationContext;
 use crate::registry::{derive_static_tool_catalog, StaticToolCatalog};
 use crate::testing::{
-    discover_workspace_test_files, validate_test_file_with_context, TestFileDiagnostic,
+    discover_workspace_test_files, validate_test_file_with_a2a_peers, TestFileDiagnostic,
     TestValidationContext,
 };
 
@@ -174,8 +174,9 @@ impl WorkspaceSnapshot {
             None => (HashSet::new(), None),
         };
 
-        let static_catalog =
+        let mut static_catalog =
             derive_static_tool_catalog(&tools_file.tools, &connections_file.connections);
+        static_catalog.apply_static_external_configs(&tools_file.mcp_servers, &tools_file.a2a_peers);
         let workflows = cache.load(&ws_dir.join("workflows"));
 
         Self {
@@ -235,9 +236,13 @@ impl WorkspaceSnapshot {
             .map(|c| c.name.clone())
             .collect();
         let registered_models: HashSet<String> = inputs.models.keys().cloned().collect();
-        let static_catalog = derive_static_tool_catalog(
+        let mut static_catalog = derive_static_tool_catalog(
             &inputs.tools_file.tools,
             &inputs.connections_file.connections,
+        );
+        static_catalog.apply_static_external_configs(
+            &inputs.tools_file.mcp_servers,
+            &inputs.tools_file.a2a_peers,
         );
         let mut tool_catalog = static_catalog.clone();
         tool_catalog.apply_dynamic_overlay(&inputs.dynamic_tools);
@@ -428,7 +433,9 @@ impl WorkspaceSnapshot {
         let tctx = self.test_validation_context();
         discover_workspace_test_files(&self.workspace_dir)
             .into_iter()
-            .flat_map(|tf| validate_test_file_with_context(&tf, &tctx))
+            .flat_map(|tf| {
+                validate_test_file_with_a2a_peers(&tf, &tctx, &self.configured_a2a_peers)
+            })
             .collect()
     }
 

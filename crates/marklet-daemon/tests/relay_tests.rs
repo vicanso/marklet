@@ -2175,3 +2175,594 @@ async fn relay_waits_for_ws_register_before_reporting_online_or_authenticating()
     relay_state.shutdown().await;
     relay_handle.abort();
 }
+
+#[tokio::test]
+async fn cli_without_agent_id_does_not_poison_override_and_identity_rotation_reconnects_ws() {
+    let admin_tok = "adm-rotation-tok";
+    let (hub_addr, hub_state, hub_handle) = start_relay_server(RelayConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        admin_tokens: vec![admin_tok.to_string()],
+        task_ttl_ms: 60_000,
+        heartbeat_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let hub_url = format!("http://{hub_addr}");
+    let client = reqwest::Client::new();
+
+    let alice_dir = TempDir::new().unwrap();
+    let alice_id = load_or_init_identity(alice_dir.path(), Some("agent-alice-rot")).unwrap();
+    enroll_hub_agent(&client, &hub_url, admin_tok, "agent-alice-rot", alice_id.public_key_b64()).await;
+
+    let (bob_dir, bob_state, bob_id, _bob_mgmt, bob_mgmt_handle) =
+        setup_pki_peer_daemon("bob-v1", Some(&hub_url)).await;
+    for aid in ["bob-v1", "bob-v2", "bob-v3"] {
+        enroll_hub_agent(&client, &hub_url, admin_tok, aid, bob_id.public_key_b64()).await;
+    }
+
+    // A.1: Starting connector with `agent_id: None` (simulating `marklet serve` without `--agent-id`)
+    // MUST NOT poison `cli_agent_id_override`.
+    let bob_stop = CancellationToken::new();
+    let bob_conn = start_relay_connector(
+        bob_state.clone(),
+        RelayConnectorConfig {
+            relay_url: hub_url.clone(),
+            agent_id: None,
+            heartbeat_interval: Duration::from_millis(120),
+            reconnect_interval: Duration::from_millis(100),
+            ..Default::default()
+        },
+        bob_stop.clone(),
+    );
+
+    wait_for_agent_online(&client, &hub_url, &alice_id, "bob-v1", true).await;
+    assert_eq!(
+        bob_state.identity.snapshot().cli_agent_id_override,
+        None,
+        "omitting CLI --agent-id must leave Tier-1 override unset"
+    );
+    let epoch_v1 = bob_state.identity.snapshot().identity_epoch;
+
+    // A.3 + A.2: Changing `gateway.yaml` `agent_id` ("bob-v1" -> "bob-v2") bumps `identity_epoch`,
+    // emits `IdentityRotated`, and immediately reconnects Hub WS under the new identity.
+    std::fs::write(
+        gateway_file_path(bob_dir.path()),
+        format!(
+            "default_workspace: starter\nagent_id: \"bob-v2\"\nagent_name: \"Peer bob-v2\"\nhub:\n  enabled: true\n  url: \"{hub_url}\"\n  lan_advertise: false\n  offline_task_ttl: \"24h\"\n"
+        ),
+    )
+    .unwrap();
+
+    wait_for_agent_online(&client, &hub_url, &alice_id, "bob-v2", true).await;
+    assert!(
+        bob_state.identity.snapshot().identity_epoch > epoch_v1,
+        "external gateway.yaml agent_id change must bump identity_epoch"
+    );
+    assert_eq!(bob_state.identity.snapshot().cli_agent_id_override, None);
+
+    // A.2: `AgentIdOverrideChanged` also reconnects Hub WS immediately, and clearing override reverts to Tier-2.
+    bob_state
+        .identity
+        .set_cli_agent_id_override(Some("bob-v3".to_string()))
+        .unwrap();
+    wait_for_agent_online(&client, &hub_url, &alice_id, "bob-v3", true).await;
+
+    bob_state
+        .identity
+        .set_cli_agent_id_override(None)
+        .unwrap();
+    wait_for_agent_online(&client, &hub_url, &alice_id, "bob-v2", true).await;
+
+    bob_stop.cancel();
+    let _ = bob_conn.await;
+    bob_mgmt_handle.abort();
+    bob_state.shutdown().await;
+    hub_state.shutdown().await;
+    hub_handle.abort();
+}
+
+#[tokio::test]
+async fn relay_ws_reconnect_flushes_pending_offline_ack_and_executes_workspace_scoped_offline_task() {
+    let (dir, state, mgmt_url, mgmt_handle) = setup_relay_test_daemon().await;
+    // Enable multi-workspace catalog exposure by removing `default_workspace: starter`.
+    let gw_yaml = std::fs::read_to_string(gateway_file_path(dir.path())).unwrap();
+    std::fs::write(
+        gateway_file_path(dir.path()),
+        gw_yaml.replace("default_workspace: starter\n", ""),
+    )
+    .unwrap();
+
+    // Register a second non-default workspace `ws_beta` with workflows absent from `starter`.
+    let beta_dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(beta_dir.path().join("config")).unwrap();
+    std::fs::create_dir_all(beta_dir.path().join("workflows")).unwrap();
+    std::fs::write(
+        beta_dir.path().join("config/actors.yaml"),
+        r#"groups:
+  engineering:
+    - alice
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        beta_dir.path().join("config/tools.yaml"),
+        r#"tools:
+  - name: beta_echo_tool
+    type: ts
+    runtime: sandbox
+    description: Beta echo
+    require_approval: false
+    side_effect: false
+    parameters:
+      type: object
+      properties:
+        query:
+          type: string
+    code: |
+      export default async function(input) {
+        return { beta_echo: input.query ?? "" };
+      }
+  - name: beta_gated_tool
+    type: ts
+    runtime: sandbox
+    description: Beta gated tool
+    require_approval: true
+    side_effect: true
+    parameters:
+      type: object
+      properties:
+        query:
+          type: string
+    code: |
+      export default async function(input) {
+        return { beta_gated: input.query ?? "" };
+      }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        beta_dir.path().join("workflows/beta_echo.md"),
+        r#"---
+name: beta_echo
+description: Workspace-scoped echo in ws_beta
+published: true
+allowed_actors:
+  - group:engineering
+input_schema:
+  type: object
+  required: ["query"]
+  properties:
+    query:
+      type: string
+output_schema:
+  type: object
+  required: ["beta_echo"]
+  properties:
+    beta_echo:
+      type: string
+steps:
+  - id: run
+    type: tool
+    tool: beta_echo_tool
+    args:
+      query: "{{input.query}}"
+---
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        beta_dir.path().join("workflows/beta_gated.md"),
+        r#"---
+name: beta_gated
+description: Workspace-scoped gated workflow in ws_beta
+published: true
+allowed_actors:
+  - group:engineering
+input_schema:
+  type: object
+  required: ["query"]
+  properties:
+    query:
+      type: string
+output_schema:
+  type: object
+  required: ["beta_gated"]
+  properties:
+    beta_gated:
+      type: string
+steps:
+  - id: run
+    type: tool
+    tool: beta_gated_tool
+    args:
+      query: "{{input.query}}"
+---
+"#,
+    )
+    .unwrap();
+
+    let ws_beta = state
+        .register_workspace(
+            Some("ws_beta".to_string()),
+            &beta_dir.path().to_string_lossy(),
+            false,
+        )
+        .await
+        .expect("register ws_beta");
+    let ws_beta_id = ws_beta.id.clone();
+
+    let relay_daemon_tok = "relay-d1-d2-secret";
+    let (relay_addr, relay_state, relay_handle) = start_relay_server(RelayConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        daemon_tokens: vec![relay_daemon_tok.to_string()],
+        caller_tokens: Vec::new(),
+        task_ttl_ms: 60_000,
+        heartbeat_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let relay_url = format!("http://{relay_addr}");
+    let client = reqwest::Client::new();
+
+    // Prime Relay with initial catalog & disconnect so Relay enters offline inbox mode cleanly.
+    let stop0 = CancellationToken::new();
+    let conn0 = start_relay_connector(
+        state.clone(),
+        RelayConnectorConfig {
+            relay_url: relay_url.clone(),
+            relay_token: relay_daemon_tok.to_string(),
+            peer_id: "peer-d1-d2".to_string(),
+            agent_id: None,
+            heartbeat_interval: Duration::from_millis(120),
+            reconnect_interval: Duration::from_millis(80),
+            inbox_poll_interval: Duration::from_millis(60),
+            ..Default::default()
+        },
+        stop0.clone(),
+    );
+    wait_for_relay_online(&client, &relay_url, true).await;
+    stop0.cancel();
+    let _ = conn0.await;
+    wait_for_relay_online(&client, &relay_url, false).await;
+
+    // D.2: Enqueue offline task via `/workspaces/{ws_beta_id}/a2a` while daemon is offline.
+    let queued_beta: Value = client
+        .post(format!("{relay_url}/workspaces/{ws_beta_id}/a2a"))
+        .bearer_auth("alice-relay-secret-111")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tasks/send",
+            "params": {
+                "skillId": "beta_echo",
+                "message": {
+                    "role": "user",
+                    "parts": [{ "kind": "data", "data": { "query": "ws-beta-offline-ok" } }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queued_beta["result"]["status"]["state"], json!("submitted"), "{queued_beta}");
+    let beta_tid = queued_beta["result"]["id"].as_str().unwrap().to_string();
+
+    let stop1 = CancellationToken::new();
+    let conn1 = start_relay_connector(
+        state.clone(),
+        RelayConnectorConfig {
+            relay_url: relay_url.clone(),
+            relay_token: relay_daemon_tok.to_string(),
+            peer_id: "peer-d1-d2".to_string(),
+            agent_id: None,
+            heartbeat_interval: Duration::from_millis(120),
+            reconnect_interval: Duration::from_millis(80),
+            inbox_poll_interval: Duration::from_millis(60),
+            ..Default::default()
+        },
+        stop1.clone(),
+    );
+    wait_for_relay_online(&client, &relay_url, true).await;
+
+    let mut beta_done = Value::Null;
+    for _ in 0..80 {
+        let got: Value = client
+            .post(format!("{relay_url}/workspaces/{ws_beta_id}/a2a"))
+            .bearer_auth("alice-relay-secret-111")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tasks/get",
+                "params": { "id": &beta_tid }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if got["result"]["status"]["state"] == json!("completed") {
+            beta_done = got;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert_eq!(
+        beta_done["result"]["status"]["state"],
+        json!("completed"),
+        "workspace-scoped offline task must execute in {ws_beta_id}: {beta_done}"
+    );
+    let beta_runs = state
+        .store
+        .list_runs_with_filter(&RunListFilter {
+            workspace_id: Some(&ws_beta_id),
+            workflow_name: Some("beta_echo"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(beta_runs.len(), 1, "expected run inside {ws_beta_id}");
+
+    // D.1: WS reconnect while an offline task is running/completing must not drop terminal OfflineAck.
+    stop1.cancel();
+    let _ = conn1.await;
+    wait_for_relay_online(&client, &relay_url, false).await;
+
+    let queued_gated: Value = client
+        .post(format!("{relay_url}/workspaces/{ws_beta_id}/a2a"))
+        .bearer_auth("alice-relay-secret-111")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tasks/send",
+            "params": {
+                "skillId": "beta_gated",
+                "message": {
+                    "role": "user",
+                    "parts": [{ "kind": "data", "data": { "query": "flush-across-ws-reconnect" } }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gated_tid = queued_gated["result"]["id"].as_str().unwrap().to_string();
+
+    let stop2 = CancellationToken::new();
+    let conn2 = start_relay_connector(
+        state.clone(),
+        RelayConnectorConfig {
+            relay_url: relay_url.clone(),
+            relay_token: relay_daemon_tok.to_string(),
+            peer_id: "peer-d1-d2".to_string(),
+            agent_id: None,
+            heartbeat_interval: Duration::from_millis(120),
+            reconnect_interval: Duration::from_millis(80),
+            inbox_poll_interval: Duration::from_millis(60),
+            ..Default::default()
+        },
+        stop2.clone(),
+    );
+    wait_for_relay_online(&client, &relay_url, true).await;
+
+    let mut aid_opt = None;
+    for _ in 0..80 {
+        let aprs: Value = client
+            .get(format!("{mgmt_url}/api/v1/approvals"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(first) = aprs["approvals"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|a| a["status"] == json!("pending")))
+        {
+            aid_opt = first["approval_id"].as_str().map(ToString::to_string);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let aid = aid_opt.expect("pending approval for beta_gated");
+
+    // Force an immediate WS reconnect right before resolving approval so OfflineAck bridges the reconnect!
+    state.identity.rotate_identity(None, true).await.unwrap();
+    client
+        .post(format!("{mgmt_url}/api/v1/approvals/{aid}/decide"))
+        .json(&json!({ "approved": true, "decided_by": "op" }))
+        .send()
+        .await
+        .unwrap();
+
+    let mut gated_done = Value::Null;
+    for _ in 0..80 {
+        let got: Value = client
+            .post(format!("{relay_url}/workspaces/{ws_beta_id}/a2a"))
+            .bearer_auth("alice-relay-secret-111")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tasks/get",
+                "params": { "id": &gated_tid }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if got["result"]["status"]["state"] == json!("completed") {
+            gated_done = got;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert_eq!(
+        gated_done["result"]["status"]["state"],
+        json!("completed"),
+        "terminal OfflineAck must be delivered across WS reconnect: {gated_done}"
+    );
+
+    stop2.cancel();
+    let _ = conn2.await;
+    relay_state.shutdown().await;
+    relay_handle.abort();
+    mgmt_handle.abort();
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_agent_card_forwards_static_token_verified_actor_and_filters_offline_catalog() {
+    let (_dir, state, _mgmt_url, mgmt_handle) = setup_relay_test_daemon().await;
+
+    let relay_daemon_tok = "relay-d3-peer-tok";
+    // Hub-local static tokens unknown to daemon's gateway.yaml (testing via_hub_static_token).
+    let alice_static = RelayCallerToken::from_secret(
+        Actor {
+            kind: ActorKind::User,
+            id: "alice".to_string(),
+            display_name: Some("Alice Static".to_string()),
+            groups: Vec::new(),
+        },
+        "alice-hub-static-tok",
+    )
+    .unwrap();
+    let bob_static = RelayCallerToken::from_secret(
+        Actor {
+            kind: ActorKind::User,
+            id: "bob".to_string(),
+            display_name: Some("Bob Static".to_string()),
+            groups: Vec::new(),
+        },
+        "bob-hub-static-tok",
+    )
+    .unwrap();
+
+    let (relay_addr, relay_state, relay_handle) = start_relay_server(RelayConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        daemon_tokens: vec![relay_daemon_tok.to_string()],
+        caller_tokens: vec![alice_static, bob_static],
+        task_ttl_ms: 60_000,
+        heartbeat_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let relay_url = format!("http://{relay_addr}");
+    let client = reqwest::Client::new();
+
+    let stop = CancellationToken::new();
+    let conn = start_relay_connector(
+        state.clone(),
+        RelayConnectorConfig {
+            relay_url: relay_url.clone(),
+            relay_token: relay_daemon_tok.to_string(),
+            peer_id: "peer-d3".to_string(),
+            agent_id: None,
+            heartbeat_interval: Duration::from_millis(120),
+            reconnect_interval: Duration::from_millis(80),
+            ..Default::default()
+        },
+        stop.clone(),
+    );
+    wait_for_relay_online(&client, &relay_url, true).await;
+
+    let peer_agent_id = state
+        .identity
+        .resolve_identity(None)
+        .await
+        .unwrap()
+        .agent_id()
+        .to_string();
+
+    let extract_skill_ids = |card: &Value| -> Vec<String> {
+        card["skills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["id"].as_str().map(ToString::to_string))
+            .collect()
+    };
+
+    // Online forward with Hub static token (unknown to daemon gateway.yaml) must still authorize via verified_actor.
+    let alice_online_card: Value = client
+        .get(format!("{relay_url}/relay/{peer_agent_id}/.well-known/agent-card.json"))
+        .bearer_auth("alice-hub-static-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_online_skills = extract_skill_ids(&alice_online_card);
+    assert!(alice_online_skills.contains(&"eng_echo".to_string()), "{alice_online_card}");
+    assert!(alice_online_skills.contains(&"gated_approval".to_string()), "{alice_online_card}");
+    assert!(!alice_online_skills.contains(&"ops_echo".to_string()), "{alice_online_card}");
+    assert!(!alice_online_skills.contains(&"private_wf".to_string()), "{alice_online_card}");
+
+    let bob_online_card: Value = client
+        .get(format!("{relay_url}/relay/{peer_agent_id}/.well-known/agent-card.json"))
+        .bearer_auth("bob-hub-static-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_online_skills = extract_skill_ids(&bob_online_card);
+    assert!(bob_online_skills.contains(&"ops_echo".to_string()), "{bob_online_card}");
+    assert!(!bob_online_skills.contains(&"eng_echo".to_string()), "{bob_online_card}");
+    assert!(!bob_online_skills.contains(&"gated_approval".to_string()), "{bob_online_card}");
+
+    // Ensure CatalogSync settled before disconnecting, then verify offline card ACL filtering against latest_catalogs.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    stop.cancel();
+    let _ = conn.await;
+    wait_for_relay_online(&client, &relay_url, false).await;
+
+    let alice_offline_card: Value = client
+        .get(format!("{relay_url}/relay/{peer_agent_id}/.well-known/agent-card.json"))
+        .bearer_auth("alice-hub-static-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_offline_skills = extract_skill_ids(&alice_offline_card);
+    assert!(alice_offline_skills.contains(&"eng_echo".to_string()), "{alice_offline_card}");
+    assert!(alice_offline_skills.contains(&"gated_approval".to_string()), "{alice_offline_card}");
+    assert!(!alice_offline_skills.contains(&"ops_echo".to_string()), "{alice_offline_card}");
+    assert!(!alice_offline_skills.contains(&"private_wf".to_string()), "{alice_offline_card}");
+
+    let bob_offline_card: Value = client
+        .get(format!("{relay_url}/relay/{peer_agent_id}/.well-known/agent-card.json"))
+        .bearer_auth("bob-hub-static-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_offline_skills = extract_skill_ids(&bob_offline_card);
+    assert!(bob_offline_skills.contains(&"ops_echo".to_string()), "{bob_offline_card}");
+    assert!(!bob_offline_skills.contains(&"eng_echo".to_string()), "{bob_offline_card}");
+    assert!(!bob_offline_skills.contains(&"gated_approval".to_string()), "{bob_offline_card}");
+
+    relay_state.shutdown().await;
+    relay_handle.abort();
+    mgmt_handle.abort();
+    state.shutdown().await;
+}

@@ -805,6 +805,11 @@ impl DaemonState {
         let global_tools_dir = global_cfg_dir.join("tools");
         let global_prompts_dir = home_canon.join("prompts");
         let touches_global_prompts = canon_paths.iter().any(|p| p.starts_with(&global_prompts_dir));
+        let touches_global_networks = canon_paths.iter().any(|p| {
+            p.starts_with(&global_cfg_dir)
+                && !p.starts_with(&global_tools_dir)
+                && p.file_name().and_then(|n| n.to_str()) == Some("networks.yaml")
+        });
         let touches_global_cfg = canon_paths.iter().any(|p| {
             if !p.starts_with(&global_cfg_dir) {
                 return false;
@@ -817,6 +822,9 @@ impl DaemonState {
                 Some("models.yaml" | "tools.yaml")
             )
         });
+        if touches_global_networks {
+            self.autorun.invalidate_network_cache_and_notify().await;
+        }
         if touches_global_cfg || touches_global_prompts {
             if touches_global_prompts {
                 self.workflow_cache.clear();
@@ -832,7 +840,7 @@ impl DaemonState {
         }
 
         let mut reloaded = HashSet::new();
-        let mut touches_workflows = false;
+        let mut reconciled_workflows = false;
         for ws in workspaces {
             let ws_path = Self::canonical_or_self(Path::new(&ws.path));
             Self::register_watched_workspace_dirs(watcher, &ws_path, watched_dirs);
@@ -847,9 +855,7 @@ impl DaemonState {
                 .filter(|p| p.starts_with(&ws_path) && !Self::is_ignored_fs_change(&ws_path, p))
                 .collect();
             if !relevant_paths.is_empty() && reloaded.insert(ws.id.clone()) {
-                if relevant_paths.iter().any(|p| p.starts_with(&workflows_dir)) {
-                    touches_workflows = true;
-                }
+                let ws_touches_workflows = relevant_paths.iter().any(|p| p.starts_with(&workflows_dir));
                 if relevant_paths.iter().any(|p| {
                     p.starts_with(&prompts_dir)
                         || p.starts_with(&workflows_dir)
@@ -932,6 +938,15 @@ impl DaemonState {
                 if saw_panel_dir && !self.has_self_panel_write(&ws.id).await {
                     any_unsuppressed = true;
                 }
+                if ws_touches_workflows {
+                    reconciled_workflows = true;
+                    self.autorun
+                        .on_workflow_mutation(crate::WorkflowMutation::WorkspaceReconciled {
+                            workspace_id: ws.id.clone(),
+                            clear_skips: false,
+                        })
+                        .await;
+                }
                 if any_unsuppressed {
                     let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
                         workspace_id: ws.id,
@@ -939,8 +954,8 @@ impl DaemonState {
                 }
             }
         }
-        if touches_workflows
-            || canon_paths
+        if !reconciled_workflows
+            && canon_paths
                 .iter()
                 .any(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
         {

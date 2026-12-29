@@ -12,11 +12,14 @@ import {
   indexWorkflowDiagnostics,
   inputSchemaToRows,
   mergeAllFieldDiagnostics,
+  mergeFieldDiagnosticSummaries,
   rowsToInputSchema,
   scheduleApiToModel,
   scheduleModelToApiSpec,
   validateStepId,
+  type FieldDiagnosticSummary,
   type FlowTreeLoopNode,
+  type InputFieldSchemaRow,
   type WorkflowDocument,
   type WorkflowTemplateId,
 } from "./workflowDocument";
@@ -537,4 +540,506 @@ test("indexWorkflowDiagnostics consumes structured Wire metadata without regex h
   if (externalRemoved.kind === "hydrated") {
     expect(externalRemoved.target).toEqual({ kind: "workflow" });
   }
+});
+
+test("rowsToInputSchema losslessly preserves x-secret, array/object/composite schemas, scalar constraints, and root keywords across Scan {{input.*}}", () => {
+  const originalSchema: Record<string, unknown> = {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    title: "Ticket Intake",
+    description: "Structured payload",
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      api_token: {
+        type: "string",
+        title: "API Token",
+        minLength: 8,
+        maxLength: 64,
+        pattern: "^tok_[a-z0-9]+$",
+        format: "password",
+        "x-secret": true,
+      },
+      tags: {
+        type: "array",
+        title: "Tags",
+        description: "Tag list",
+        items: { type: "string" },
+        minItems: 1,
+        default: ["urgent"],
+      },
+      metadata: {
+        type: "object",
+        title: "Metadata",
+        properties: {
+          env: { type: "string" },
+          priority: { type: "integer" },
+        },
+        required: ["env"],
+        additionalProperties: false,
+      },
+      choice: {
+        oneOf: [{ type: "string" }, { type: "number" }],
+        title: "Choice",
+      },
+      retries: {
+        type: "integer",
+        minimum: 1,
+        maximum: 10,
+      },
+      screenshot: {
+        type: "string",
+        format: "image",
+      },
+    },
+    required: ["api_token", "tags"],
+  };
+
+  const hydrated = inputSchemaToRows(originalSchema);
+  expect(hydrated.find((r) => r.name === "api_token")?.secret).toBe(true);
+  expect(hydrated.find((r) => r.name === "tags")?.preservedType).toBe("array");
+  expect(hydrated.find((r) => r.name === "metadata")?.preservedType).toBe("object");
+  expect(hydrated.find((r) => r.name === "choice")?.preservedType).toBe("oneOf");
+
+  // Edit title/required/secret on existing fields and preserve non-scalar & root keywords
+  const editedRows: InputFieldSchemaRow[] = hydrated.map((r) => {
+    if (r.name === "tags") return { ...r, title: "Updated Tags", secret: true };
+    if (r.name === "metadata") return { ...r, required: true, description: "Extra context" };
+    return r;
+  });
+  const rebuilt = rowsToInputSchema(editedRows, originalSchema);
+  expect(rebuilt?.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
+  expect(rebuilt?.title).toBe("Ticket Intake");
+  expect(rebuilt?.description).toBe("Structured payload");
+  expect(rebuilt?.additionalProperties).toBe(false);
+  expect(rebuilt?.required).toEqual(["api_token", "tags", "metadata"]);
+
+  const props = rebuilt?.properties as Record<string, Record<string, unknown>>;
+  expect(props.api_token["x-secret"]).toBe(true);
+  expect(props.api_token.pattern).toBe("^tok_[a-z0-9]+$");
+  expect(props.api_token.minLength).toBe(8);
+  expect(props.api_token.maxLength).toBe(64);
+  expect(props.api_token.format).toBe("password");
+
+  expect(props.tags.type).toBe("array");
+  expect(props.tags.items).toEqual({ type: "string" });
+  expect(props.tags.minItems).toBe(1);
+  expect(props.tags.default).toEqual(["urgent"]);
+  expect(props.tags.title).toBe("Updated Tags");
+  expect(props.tags["x-secret"]).toBe(true);
+
+  expect(props.metadata.type).toBe("object");
+  expect(props.metadata.properties).toEqual({
+    env: { type: "string" },
+    priority: { type: "integer" },
+  });
+  expect(props.metadata.required).toEqual(["env"]);
+  expect(props.metadata.additionalProperties).toBe(false);
+  expect(props.metadata.description).toBe("Extra context");
+
+  expect(props.choice.oneOf).toEqual([{ type: "string" }, { type: "number" }]);
+  expect(props.retries.minimum).toBe(1);
+  expect(props.retries.maximum).toBe(10);
+
+  // Manual row with secret omitted preserves x-secret from baseSchema; secret: false explicitly removes it
+  const omittedSecret = rowsToInputSchema(
+    [
+      {
+        name: "api_token",
+        title: "API Token",
+        type: "string",
+        description: "",
+        defaultValue: "",
+        required: true,
+        enumValues: [],
+      },
+    ],
+    originalSchema,
+  );
+  expect(
+    (omittedSecret?.properties as Record<string, Record<string, unknown>>).api_token["x-secret"],
+  ).toBe(true);
+
+  const unsetSecret = rowsToInputSchema(
+    hydrated.map((r) => (r.name === "api_token" ? { ...r, secret: false } : r)),
+    originalSchema,
+  );
+  expect(
+    (unsetSecret?.properties as Record<string, Record<string, unknown>>).api_token["x-secret"],
+  ).toBeUndefined();
+
+  // Switching non-scalar -> scalar drops array/object keywords; incompatible scalar keywords are dropped
+  const switched = rowsToInputSchema(
+    hydrated.map((r) => {
+      if (r.name === "tags") {
+        return { ...r, type: "string", preservedType: undefined, typeExplicitlySet: true };
+      }
+      if (r.name === "metadata") {
+        return { ...r, type: "number", preservedType: undefined };
+      }
+      if (r.name === "api_token") {
+        return { ...r, type: "integer" };
+      }
+      if (r.name === "screenshot") {
+        return { ...r, type: "string" };
+      }
+      return r;
+    }),
+    originalSchema,
+  );
+  const swProps = switched?.properties as Record<string, Record<string, unknown>>;
+  expect(swProps.tags).toEqual({ type: "string", title: "Tags", description: "Tag list", default: '["urgent"]' });
+  expect(swProps.metadata).toEqual({ type: "number", title: "Metadata" });
+  expect(swProps.api_token.pattern).toBeUndefined();
+  expect(swProps.api_token.format).toBeUndefined();
+  expect(swProps.screenshot.format).toBeUndefined();
+
+  // Scan {{input.*}} via editWorkflow preserves original schema keywords + newly scanned field
+  const baseDoc: WorkflowDocument = {
+    name: "scan_preserve",
+    description: "",
+    model: "mock-smart",
+    max_tool_steps: 4,
+    max_workflow_steps: 10,
+    schedule: null,
+    token_budget: null,
+    triggers: [],
+    allowed_actors: [],
+    conversation: null,
+    input_schema: originalSchema,
+    output_schema: null,
+    steps: [{ id: "main", type: "llm", terminal: true }],
+    prompts: { main: "Use {{input.api_token}}, {{input.tags}}, and {{input.extra_query}}" },
+  };
+  const scannedRes = editWorkflow(baseDoc, { kind: "scan_inputs" });
+  expect(scannedRes.ok).toBe(true);
+  expect(scannedRes.doc.input_schema?.additionalProperties).toBe(false);
+  expect(scannedRes.doc.input_schema?.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
+  const scannedProps = scannedRes.doc.input_schema?.properties as Record<
+    string,
+    Record<string, unknown>
+  >;
+  expect(scannedProps.api_token["x-secret"]).toBe(true);
+  expect(scannedProps.tags.type).toBe("array");
+  expect(scannedProps.tags.items).toEqual({ type: "string" });
+  expect(scannedProps.metadata.type).toBe("object");
+  expect(scannedProps.extra_query).toEqual({ type: "string" });
+});
+
+test("Visual mode serialization preserves errored schedule, conversation, token_budget, and timeout frontmatter blocks", () => {
+  const erroredRaw = [
+    "---",
+    "name: errored_fm",
+    "model: mock-smart",
+    'timeout: "5s"',
+    "conversation:",
+    "  max_turns: 0",
+    '  ttl: "0s"',
+    "schedule:",
+    "  enabled: true",
+    '  expression: "not-a-cron"',
+    "token_budget:",
+    "  enabled: true",
+    '  window: "1h"',
+    "steps:",
+    "  - id: step_a",
+    "    type: llm",
+    "    terminal: true",
+    "---",
+    "",
+    "## step_a",
+    "Original prompt",
+    "",
+  ].join("\n");
+
+  const parsedWithNulls: ParsedWorkflow = {
+    name: "errored_fm",
+    model: "mock-smart",
+    max_tool_steps: 5,
+    max_workflow_steps: 50,
+    timeout: null,
+    schedule: null,
+    token_budget: null,
+    conversation: null,
+    conversation_error: "invalid conversation",
+    steps: [{ id: "step_a", type: "llm", terminal: true }],
+    prompts: { step_a: { step_id: "step_a", line: 20, template: "Original prompt" } },
+    raw_markdown: erroredRaw,
+    frontmatter_end_line: 18,
+  };
+
+  // Editing step prompt or workflow title via editWorkflow(draft) must keep all 4 errored YAML blocks
+  const promptEdited = editWorkflow(
+    { kind: "draft", rawMarkdown: erroredRaw, parsed: parsedWithNulls },
+    [
+      { kind: "set_identity", title: "Edited Title" },
+      {
+        kind: "patch",
+        update: (d) => ({
+          ...d,
+          prompts: { ...d.prompts, step_a: "Updated prompt body" },
+        }),
+      },
+    ],
+  );
+  expect(promptEdited.ok).toBe(true);
+  expect(promptEdited.markdown).toContain('timeout: "5s"');
+  expect(promptEdited.markdown).toContain('conversation:\n  max_turns: 0\n  ttl: "0s"');
+  expect(promptEdited.markdown).toContain('schedule:\n  enabled: true\n  expression: "not-a-cron"');
+  expect(promptEdited.markdown).toContain('token_budget:\n  enabled: true\n  window: "1h"');
+  expect(promptEdited.markdown).toContain("## step_a\nUpdated prompt body");
+
+  // Single-line flow form (`schedule: { enabled: true, expression: "not-a-cron" }`) via draftSync is also preserved
+  const singleLineRaw = [
+    "---",
+    "name: single_line_sched",
+    "model: mock-smart",
+    'schedule: { enabled: true, expression: "not-a-cron" }',
+    "steps:",
+    "  - id: check_step",
+    "    type: llm",
+    "    terminal: true",
+    "---",
+    "",
+    "## check_step",
+    "Run check",
+    "",
+  ].join("\n");
+  const sync = createWorkflowDraftSync();
+  const hydrated = sync.reconcile({
+    workflowName: "single_line_sched",
+    rawMarkdown: singleLineRaw,
+    parsed: {
+      name: "single_line_sched",
+      model: "mock-smart",
+      max_tool_steps: 5,
+      max_workflow_steps: 50,
+      schedule: null,
+      steps: [{ id: "check_step", type: "llm", terminal: true }],
+      prompts: { check_step: { step_id: "check_step", line: 10, template: "Run check" } },
+      raw_markdown: singleLineRaw,
+      frontmatter_end_line: 9,
+    },
+    activeTarget: { kind: "workflow" },
+    hasCurrentDoc: false,
+  });
+  expect(hydrated.kind).toBe("hydrated");
+  if (hydrated.kind === "hydrated") {
+    const outMd = sync.serializeCommit({
+      ...hydrated.doc,
+      prompts: { ...hydrated.doc.prompts, check_step: "Edited in Visual" },
+    });
+    expect(outMd).toContain('schedule: { enabled: true, expression: "not-a-cron" }');
+    expect(outMd).toContain("## check_step\nEdited in Visual");
+  }
+
+  // Explicitly replacing timeout in Visual Mode clears the preserved errored block and stays cleared if later removed
+  const fixedTimeout = editWorkflow(promptEdited.doc!, {
+    kind: "patch",
+    update: (d) => ({ ...d, timeout: "30s" }),
+  });
+  expect(fixedTimeout.ok).toBe(true);
+  expect(fixedTimeout.markdown).toContain("timeout: 30s");
+  expect(fixedTimeout.markdown).not.toContain('timeout: "5s"');
+
+  const clearedTimeout = editWorkflow(fixedTimeout.doc, {
+    kind: "patch",
+    update: (d) => ({ ...d, timeout: undefined }),
+  });
+  expect(clearedTimeout.ok).toBe(true);
+  expect(clearedTimeout.markdown).not.toContain("timeout:");
+});
+
+test("Boolean-rule branch (rules + default) supports step insertion, arm reordering, and canonical serialization", () => {
+  const baseDoc: WorkflowDocument = {
+    name: "rules_branch_wf",
+    description: "",
+    model: "mock-smart",
+    max_tool_steps: 5,
+    max_workflow_steps: 20,
+    schedule: null,
+    token_budget: null,
+    triggers: [],
+    allowed_actors: [],
+    conversation: null,
+    input_schema: null,
+    output_schema: null,
+    steps: [
+      {
+        id: "route",
+        type: "branch",
+        rules: [
+          { when: "input.score >= 80", to: "fast_step" },
+          { when: "", to: "review_step" },
+        ],
+        default: "fallback_end",
+      },
+      { id: "fast_step", type: "llm", terminal: true },
+      { id: "review_step", type: "llm", terminal: true },
+      { id: "fallback_end", type: "end" },
+    ],
+    prompts: {
+      fast_step: "Fast",
+      review_step: "Review",
+      fallback_end: "Done",
+    },
+  };
+
+  // 1. Insert step on empty default arm (`branch_empty_arm`) updates `default`, not dead `cases`
+  const insertedDefault = editWorkflow(baseDoc, {
+    kind: "insert_step",
+    spec: { kind: "llm", title: "Log Default" },
+    at: {
+      kind: "branch_empty_arm",
+      branchStepId: "route",
+      caseKeys: ["default"],
+      targetId: "fallback_end",
+      insertIndex: 3,
+    },
+  });
+  expect(insertedDefault.ok).toBe(true);
+  const routeAfterDefault = insertedDefault.doc.steps[0];
+  expect(routeAfterDefault.cases).toBeUndefined();
+  expect(routeAfterDefault.default).toBe("llm_1");
+  expect(insertedDefault.doc.steps[3]?.id).toBe("llm_1");
+  expect(insertedDefault.doc.steps[3]?.next).toBe("fallback_end");
+  expect(insertedDefault.markdown).toContain("default: llm_1");
+  expect(insertedDefault.markdown).not.toContain("cases:");
+
+  // 2. Insert step at the head of rule arm (`arm_sequence`, prevStepId: null) updates `rules[idx].to`
+  const insertedRuleArm = editWorkflow(insertedDefault.doc, {
+    kind: "insert_step",
+    spec: { kind: "llm", title: "Precheck" },
+    at: {
+      kind: "arm_sequence",
+      armKind: "branch",
+      ownerStepId: "route",
+      caseKeys: ["input.score >= 80"],
+      insertIndex: 1,
+      prevStepId: null,
+      nextStepId: "fast_step",
+      joinTargetId: null,
+    },
+  });
+  expect(insertedRuleArm.ok).toBe(true);
+  expect(insertedRuleArm.doc.steps[0]?.rules?.[0]?.to).toBe("llm_2");
+  expect(insertedRuleArm.doc.steps[0]?.cases).toBeUndefined();
+  expect(insertedRuleArm.doc.steps[1]?.id).toBe("llm_2");
+  expect(insertedRuleArm.doc.steps[1]?.next).toBe("fast_step");
+
+  // 3. Reordering steps inside the rule arm (`moveStepInContext`) rewires `rules[0].to` to the new first step
+  const movedDown = editWorkflow(insertedRuleArm.doc, {
+    kind: "move_step",
+    stepId: "llm_2",
+    to: { kind: "sibling", delta: 1 },
+  });
+  expect(movedDown.ok).toBe(true);
+  expect(movedDown.doc.steps[0]?.rules?.[0]?.to).toBe("fast_step");
+  expect(movedDown.doc.steps[1]?.id).toBe("fast_step");
+  expect(movedDown.doc.steps[1]?.next).toBe("llm_2");
+  expect(movedDown.doc.steps[2]?.id).toBe("llm_2");
+  expect(movedDown.doc.steps[2]?.terminal).toBe(true);
+
+  // 4. Unnamed rule arm (`rule_2`) also updates `rules[1].to`
+  const insertedUnnamedRule = editWorkflow(movedDown.doc, {
+    kind: "insert_step",
+    spec: { kind: "llm", title: "Prep Review" },
+    at: {
+      kind: "arm_sequence",
+      armKind: "branch",
+      ownerStepId: "route",
+      caseKeys: ["rule_2"],
+      insertIndex: 3,
+      prevStepId: null,
+      nextStepId: "review_step",
+      joinTargetId: null,
+    },
+  });
+  expect(insertedUnnamedRule.ok).toBe(true);
+  expect(insertedUnnamedRule.doc.steps[0]?.rules?.[1]?.to).toBe("llm_3");
+
+  // 5. Shared "__end__" arms: inserting on ["default"] only updates `default`, not rules also pointing to "__end__"
+  const sharedEndDoc: WorkflowDocument = {
+    ...baseDoc,
+    name: "shared_end_rules_wf",
+    steps: [
+      {
+        id: "route",
+        type: "branch",
+        rules: [
+          { when: "input.fast == true", to: "__end__" },
+          { when: "input.skip == true", to: "__end__" },
+        ],
+        default: "__end__",
+      },
+    ],
+    prompts: {},
+  };
+
+  const insertedSharedDefault = editWorkflow(sharedEndDoc, {
+    kind: "insert_step",
+    spec: { kind: "llm", title: "Default Handler" },
+    at: {
+      kind: "branch_empty_arm",
+      branchStepId: "route",
+      caseKeys: ["default"],
+      targetId: "__end__",
+      insertIndex: 1,
+    },
+  });
+  expect(insertedSharedDefault.ok).toBe(true);
+  expect(insertedSharedDefault.doc.steps[0]?.default).toBe("llm_1");
+  expect(insertedSharedDefault.doc.steps[0]?.rules?.[0]?.to).toBe("__end__");
+  expect(insertedSharedDefault.doc.steps[0]?.rules?.[1]?.to).toBe("__end__");
+  expect(insertedSharedDefault.doc.steps[1]?.id).toBe("llm_1");
+  expect(insertedSharedDefault.doc.steps[1]?.terminal).toBe(true);
+
+  const insertedSingleRule = editWorkflow(insertedSharedDefault.doc, {
+    kind: "insert_step",
+    spec: { kind: "llm", title: "Fast Handler" },
+    at: {
+      kind: "branch_empty_arm",
+      branchStepId: "route",
+      caseKeys: ["input.fast == true"],
+      targetId: "__end__",
+      insertIndex: 1,
+    },
+  });
+  expect(insertedSingleRule.ok).toBe(true);
+  expect(insertedSingleRule.doc.steps[0]?.rules?.[0]?.to).toBe("llm_2");
+  expect(insertedSingleRule.doc.steps[0]?.rules?.[1]?.to).toBe("__end__");
+  expect(insertedSingleRule.doc.steps[0]?.default).toBe("llm_1");
+});
+
+test("mergeFieldDiagnosticSummaries combines multiple field diagnostics and keeps error severity over warning", () => {
+  expect(mergeFieldDiagnosticSummaries(undefined, null)).toBeNull();
+
+  const warnSummary: FieldDiagnosticSummary = {
+    severity: "warning",
+    messages: ["Missing default case", "Shared message"],
+    quickFixes: [{ kind: "open_model_settings", label: "Open model settings" }],
+  };
+  const errSummary: FieldDiagnosticSummary = {
+    severity: "error",
+    messages: ["Target step missing", "Shared message"],
+    quickFixes: [
+      { kind: "open_model_settings", label: "Open model settings" },
+      { kind: "set_terminal", label: "Set terminal", targetStepId: "s1" },
+    ],
+  };
+
+  const merged = mergeFieldDiagnosticSummaries(warnSummary, null, errSummary, undefined);
+  expect(merged).not.toBeNull();
+  expect(merged?.severity).toBe("error");
+  expect(merged?.messages).toEqual([
+    "Target step missing",
+    "Shared message",
+    "Missing default case",
+  ]);
+  expect(merged?.quickFixes.map((f) => f.kind)).toEqual([
+    "open_model_settings",
+    "set_terminal",
+  ]);
+
+  const warnOnly = mergeFieldDiagnosticSummaries(warnSummary);
+  expect(warnOnly?.severity).toBe("warning");
 });

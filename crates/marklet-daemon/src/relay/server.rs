@@ -1012,6 +1012,7 @@ async fn handle_ws_session(
                     auth_header: task.auth_header,
                     payload: task.payload,
                     enqueued_at: task.enqueued_at,
+                    workspace_id: task.workspace_id,
                     verified_actor: task.verified_actor,
                 };
                 if ws_tx.send(frame).await.is_err() {
@@ -1203,6 +1204,7 @@ async fn handle_client_ws_frame(
                                 auth_header: task.auth_header,
                                 payload: task.payload,
                                 enqueued_at: task.enqueued_at,
+                                workspace_id: task.workspace_id,
                                 verified_actor: task.verified_actor,
                             })
                             .await;
@@ -1788,12 +1790,13 @@ async fn handle_relay_agent_card(
         Err(e) => return (StatusCode::BAD_REQUEST, crate::Json(json!({ "error": e }))).into_response(),
     };
     state.wait_for_registering_peer(Some(&target_id)).await;
-    if let Err(msg) = state
+    let caller = match state
         .authenticate_caller(&headers, b"", Some(&target_id), true, false)
         .await
     {
-        return unauthorized_response(&msg);
-    }
+        Ok(c) => c,
+        Err(msg) => return unauthorized_response(&msg),
+    };
 
     let Some(agent) = state.store.get_agent(&target_id).await.unwrap_or(None) else {
         return (
@@ -1820,6 +1823,11 @@ async fn handle_relay_agent_card(
     let relay_url = format!("{hub_base}/relay/{target_id}");
 
     if state.is_agent_online(&target_id).await {
+        let verified_actor = if caller.via_hub_static_token {
+            Some(caller.actor.clone())
+        } else {
+            None
+        };
         if let Ok(resp) = forward_to_peer(
             &state,
             &target_id,
@@ -1827,8 +1835,8 @@ async fn handle_relay_agent_card(
             &fwd_path,
             &headers,
             Vec::new(),
-            None,
-            None,
+            Some(caller.caller_id.clone()),
+            verified_actor,
         )
         .await
         {
@@ -1853,18 +1861,56 @@ async fn handle_relay_agent_card(
         }
     }
 
+    let cat_opt = state.latest_catalogs.read().await.get(&target_id).cloned();
     let mut card = agent.card;
     if !card.is_object() || card.as_object().is_some_and(|o| o.is_empty()) {
         let name = agent.display_name.unwrap_or_else(|| target_id.clone());
         let version = marklet_core::engine_version().to_string();
+        let skills: Vec<AgentCardSkill> = match cat_opt.as_ref() {
+            Some(cat) => filter_catalog_workflows_for_caller(cat, None, &caller.actor)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|w| AgentCardSkill {
+                    id: w.exposed_name.clone(),
+                    name: w.title.clone().unwrap_or_else(|| w.workflow_name.clone()),
+                    description: w.description.clone(),
+                    can_pause_for_operator: w.can_pause_for_operator,
+                    has_conversation: w.has_conversation,
+                    input_schema: w.input_schema.clone(),
+                    output_schema: w.output_schema.clone(),
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         card = build_agent_card(&AgentCardSpec {
             name: &name,
             description: "Marklet Published Workflows A2A Gateway",
             version: &version,
             url: Some(&relay_url),
-            skills: &[],
+            skills: &skills,
         });
     } else {
+        match cat_opt.as_ref() {
+            Some(cat) => {
+                let permitted = filter_catalog_workflows_for_caller(cat, None, &caller.actor)
+                    .unwrap_or_default();
+                let permitted_ids: HashSet<&str> =
+                    permitted.iter().map(|w| w.exposed_name.as_str()).collect();
+                if let Some(skills_arr) = card.get_mut("skills").and_then(|v| v.as_array_mut()) {
+                    skills_arr.retain(|skill| {
+                        skill
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|sid| permitted_ids.contains(sid))
+                    });
+                }
+            }
+            None => {
+                if let Some(skills_arr) = card.get_mut("skills").and_then(|v| v.as_array_mut()) {
+                    skills_arr.clear();
+                }
+            }
+        }
         rewrite_agent_card_url(&mut card, relay_url);
     }
     crate::Json(card).into_response()
@@ -2386,6 +2432,7 @@ async fn handle_offline_send_message(
             exp_secs,
             exp_ms,
             now_ms,
+            workspace_id,
             verified_actor,
         )
         .await

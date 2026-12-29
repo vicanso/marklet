@@ -2265,27 +2265,20 @@ fn rpc_url_from_origin_and_card(origin: &str, configured_url: Option<&str>, card
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        && let Ok(origin_parsed) = reqwest::Url::parse(origin)
     {
-        if let Ok(origin_parsed) = reqwest::Url::parse(origin) {
-            if card_url_raw.starts_with('/') {
-                if let Ok(joined) = origin_parsed.join(card_url_raw) {
-                    return joined.to_string();
-                }
-            } else if let Ok(card_parsed) = reqwest::Url::parse(card_url_raw) {
-                // Keep same origin as probed peer (never trust stale bind IPs inside card.url).
-                if card_parsed.origin() == origin_parsed.origin() {
-                    let path = card_parsed.path();
-                    if path != "/" && !path.is_empty() {
-                        return card_parsed.to_string();
-                    }
-                } else {
-                    let path = card_parsed.path();
-                    if !path.is_empty() && path != "/" && !path.ends_with(".json") {
-                        if let Ok(mut rebuilt) = reqwest::Url::parse(origin) {
-                            rebuilt.set_path(path);
-                            return rebuilt.to_string();
-                        }
-                    }
+        if card_url_raw.starts_with('/') && !card_url_raw.starts_with("//") {
+            if let Ok(joined) = origin_parsed.join(card_url_raw)
+                && joined.origin() == origin_parsed.origin()
+            {
+                return joined.to_string();
+            }
+        } else if let Ok(card_parsed) = reqwest::Url::parse(card_url_raw) {
+            // Keep same origin as probed peer (never trust stale bind IPs or cross-origin paths inside card.url).
+            if card_parsed.origin() == origin_parsed.origin() {
+                let path = card_parsed.path();
+                if !path.is_empty() {
+                    return card_parsed.to_string();
                 }
             }
         }

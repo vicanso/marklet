@@ -1010,8 +1010,77 @@ function replaceTargetReferences(
   return changed ? updated : step;
 }
 
+/** Update branch routing targets (`rules` + `default` or `cases`) for matching arm keys or previous targets. */
+function updateBranchArmTargets(
+  step: StepDefinition,
+  caseKeys: readonly string[],
+  newTargetId: string,
+  prevTargetId?: string,
+): StepDefinition {
+  if (step.type !== "branch") return step;
+  const keySet = new Set(caseKeys);
+
+  if (Array.isArray(step.rules) && step.rules.length > 0) {
+    const seen = new Set<string>();
+    const ruleKeys = step.rules.map((rule, idx) => {
+      const base = rule.when?.trim() || `rule_${idx + 1}`;
+      const key = seen.has(base) ? `${base} (#${idx + 1})` : base;
+      seen.add(key);
+      return key;
+    });
+
+    const allowPrevMatch = keySet.size === 0;
+    let rulesChanged = false;
+    const nextRules = step.rules.map((rule, idx) => {
+      const matchedKey = keySet.has(ruleKeys[idx]) || keySet.has(`rule_${idx + 1}`);
+      const matchedPrev =
+        allowPrevMatch &&
+        prevTargetId !== undefined &&
+        (rule.to?.trim() || "") === prevTargetId;
+      if (matchedKey || matchedPrev) {
+        rulesChanged = true;
+        return { ...rule, to: newTargetId };
+      }
+      return rule;
+    });
+
+    const hasRuleNamedDefault = ruleKeys.some((k) => k === "default");
+    const shouldUpdateDefault =
+      (keySet.has("default") && !hasRuleNamedDefault) ||
+      (allowPrevMatch &&
+        prevTargetId !== undefined &&
+        (step.default?.trim() || "") === prevTargetId);
+    const nextDefault = shouldUpdateDefault ? newTargetId : step.default;
+
+    if (!rulesChanged && nextDefault === step.default) {
+      return step;
+    }
+    return {
+      ...step,
+      rules: rulesChanged ? nextRules : step.rules,
+      default: nextDefault,
+    };
+  }
+
+  const nextCases = { ...(step.cases ?? {}) };
+  let changed = false;
+  for (const k of caseKeys) {
+    nextCases[k] = newTargetId;
+    changed = true;
+  }
+  if (!changed && prevTargetId !== undefined) {
+    for (const [k, v] of Object.entries(nextCases)) {
+      if ((v?.trim() || "") === prevTargetId) {
+        nextCases[k] = newTargetId;
+        changed = true;
+      }
+    }
+  }
+  return changed ? { ...step, cases: nextCases } : step;
+}
+
 /**
- * Insert new steps into a workflow with full control-flow context wiring (`branch` cases,
+ * Insert new steps into a workflow with full control-flow context wiring (`branch` cases/rules,
  * `on_error` sub-blocks, `parallel` groups, or reconverging main-spine slots).
  */
 export function insertStepsInContext(
@@ -1033,11 +1102,7 @@ export function insertStepsInContext(
     );
     const updatedExisting = doc.steps.map((s) => {
       if (s.id !== ctx.branchStepId || s.type !== "branch") return s;
-      const nextCases = { ...(s.cases ?? {}) };
-      for (const k of ctx.caseKeys) {
-        nextCases[k] = firstId;
-      }
-      return { ...s, cases: nextCases };
+      return updateBranchArmTargets(s, ctx.caseKeys, firstId, ctx.targetId);
     });
     updatedExisting.splice(boundedInsertIdx, 0, ...newChain);
     return {
@@ -1062,22 +1127,17 @@ export function insertStepsInContext(
         if (ctx.armKind === "error") {
           return { ...s, on_error: firstId };
         }
-        const nextCases = { ...(s.cases ?? {}) };
-        for (const k of ctx.caseKeys ?? []) {
-          nextCases[k] = firstId;
-        }
-        return { ...s, cases: nextCases };
+        return updateBranchArmTargets(
+          s,
+          ctx.caseKeys ?? [],
+          firstId,
+          ctx.nextStepId?.trim() || undefined,
+        );
       }
       if (s.id !== ctx.prevStepId) return s;
       if (s.type === "branch") {
-        const nextCases = { ...(s.cases ?? {}) };
         const replaceTarget = ctx.nextStepId?.trim() || ctx.joinTargetId?.trim() || "__end__";
-        for (const [k, v] of Object.entries(nextCases)) {
-          if ((v?.trim() || "") === replaceTarget) {
-            nextCases[k] = firstId;
-          }
-        }
-        return { ...s, cases: nextCases };
+        return updateBranchArmTargets(s, [], firstId, replaceTarget);
       }
       if (s.type === "end") return s;
       return { ...s, terminal: false, next: firstId };
@@ -1126,18 +1186,8 @@ export function insertStepsInContext(
     if (out.next?.trim() === joinTarget) {
       out = { ...out, next: firstId };
     }
-    if (out.type === "branch" && out.cases) {
-      let cChanged = false;
-      const nextCases: Record<string, string> = {};
-      for (const [k, v] of Object.entries(out.cases)) {
-        if (v?.trim() === joinTarget) {
-          nextCases[k] = firstId;
-          cChanged = true;
-        } else {
-          nextCases[k] = v;
-        }
-      }
-      if (cChanged) out = { ...out, cases: nextCases };
+    if (out.type === "branch") {
+      out = updateBranchArmTargets(out, [], firstId, joinTarget);
     }
     return out;
   });
@@ -1269,14 +1319,13 @@ export function moveStepInContext(
         if (loc.sequenceKind === "error" && s.on_error?.trim() === firstSiblingId) {
           return { ...s, on_error: secondSiblingId };
         }
-        if (loc.sequenceKind === "branch" && s.type === "branch" && s.cases) {
-          const nextCases = { ...s.cases };
-          for (const k of loc.caseKeys ?? []) {
-            if (nextCases[k]?.trim() === firstSiblingId) {
-              nextCases[k] = secondSiblingId;
-            }
-          }
-          return { ...s, cases: nextCases };
+        if (loc.sequenceKind === "branch" && s.type === "branch") {
+          return updateBranchArmTargets(
+            s,
+            loc.caseKeys ?? [],
+            secondSiblingId,
+            firstSiblingId,
+          );
         }
       }
       return s;

@@ -489,7 +489,7 @@ pub fn format_evolve_finished_chat_message(
     let promoted = candidate.is_some_and(|d| d.status == CandidateStatus::Promoted);
     let subject = if is_revert { "工作流版本回退" } else { "工作流优化" };
 
-    if run.status == RunStatus::Completed && promoted {
+    if promoted {
         let summary = candidate
             .map(|d| d.summary.as_str())
             .filter(|s| !s.trim().is_empty())
