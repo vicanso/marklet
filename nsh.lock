@@ -3,7 +3,7 @@
   "packages": [
     {
       "name": "marklet-native",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "path": "ext/marklet-native",
       "module": "marklet-native"
     },

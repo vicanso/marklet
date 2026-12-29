@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/vicanso/marklet/releases"><img src="https://img.shields.io/badge/version-v0.1.0-blue.svg" alt="Version"></a>
+  <a href="https://github.com/vicanso/marklet/releases"><img src="https://img.shields.io/badge/version-v0.2.0-blue.svg" alt="Version"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-2024%20edition-orange.svg" alt="Rust 2024"></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg" alt="Platform"></a>
   <a href="./docs/specs/phase-5-connections-and-sandbox.md"><img src="https://img.shields.io/badge/MCP-stdio%20%26%20Streamable%20HTTP-blueviolet.svg" alt="MCP"></a>

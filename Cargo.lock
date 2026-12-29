@@ -2665,7 +2665,7 @@ dependencies = [
 
 [[package]]
 name = "marklet-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -2682,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "marklet-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2734,7 +2734,7 @@ dependencies = [
 
 [[package]]
 name = "marklet-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2761,7 +2761,7 @@ dependencies = [
 
 [[package]]
 name = "marklet-native"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures",
  "marklet-core",
