@@ -13,6 +13,7 @@ export class FakeDesktopHostAdapter implements DesktopHostPort {
   pickedDirectoryResult: string | null = null;
   registeredShortcuts: string[] = [];
   quitCount = 0;
+  restartCount = 0;
 
   private listeners = new Set<(event: DesktopHostEvent) => void>();
   private shortcutHandlers = new Map<string, () => void>();
@@ -86,5 +87,9 @@ export class FakeDesktopHostAdapter implements DesktopHostPort {
 
   quitApp(): void {
     this.quitCount += 1;
+  }
+
+  restartApp(): void {
+    this.restartCount += 1;
   }
 }

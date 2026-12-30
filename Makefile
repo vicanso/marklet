@@ -168,6 +168,7 @@ sync-version:
 		echo "invalid semver version: $(NORM_VERSION)" >&2; exit 1; \
 	}
 	@sed -i.bak -E 's/^(  "version": *")[^"]*(",?)$$/\1$(NORM_VERSION)\2/' nsh.json && rm -f nsh.json.bak
+	@sed -i.bak -E 's/^(export const APP_VERSION = ")[^"]*(";)$$/\1$(NORM_VERSION)\2/' src/lib/appVersion.ts && rm -f src/lib/appVersion.ts.bak
 	@sed -i.bak -E 's/^(version = ")[^"]*"$$/\1$(NORM_VERSION)"/' ext/marklet-native/Cargo.toml && rm -f ext/marklet-native/Cargo.toml.bak
 	@awk -v ver="$(NORM_VERSION)" '\
 		/"name": "marklet-native"/ { in_pkg = 1 } \
@@ -181,6 +182,7 @@ sync-version:
 		fi; \
 	done
 	@grep -q '^  "version": "$(NORM_VERSION)"' nsh.json || { echo "failed to set version in nsh.json" >&2; exit 1; }
+	@grep -q '^export const APP_VERSION = "$(NORM_VERSION)";$$' src/lib/appVersion.ts || { echo "failed to set version in src/lib/appVersion.ts" >&2; exit 1; }
 	@grep -q '^version = "$(NORM_VERSION)"$$' ext/marklet-native/Cargo.toml || { echo "failed to set version in ext/marklet-native/Cargo.toml" >&2; exit 1; }
 	@awk '/"name": "marklet-native"/{f=1} f&&/"version": "/{print; exit}' nsh.lock | grep -q '"$(NORM_VERSION)"' || { echo "failed to set version in nsh.lock" >&2; exit 1; }
 	@cargo metadata --format-version 1 $(CARGO_OFFLINE_FLAG) >/dev/null
@@ -226,7 +228,7 @@ endif
 		exit 1; \
 	fi
 	@$(MAKE) bump VERSION="$(NORM_VERSION)"
-	git add Cargo.toml Cargo.lock nsh.json nsh.lock ext/marklet-native/Cargo.toml README.md README-zh.md
+	git add Cargo.toml Cargo.lock nsh.json nsh.lock src/lib/appVersion.ts ext/marklet-native/Cargo.toml README.md README-zh.md
 	@if ! git diff --cached --quiet; then \
 		git commit -m "chore(release): bump version to $(NORM_VERSION)"; \
 	fi

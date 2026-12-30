@@ -206,5 +206,15 @@ export function createNshDesktopHostAdapter(opts?: NshDesktopHostOptions): Deskt
       }
       Application.quit();
     },
+
+    restartApp(): void {
+      if (!desktopAvailable) return;
+      try {
+        Menu.setDockMenu(null);
+      } catch {
+        // Ignore
+      }
+      Application.restart();
+    },
   };
 }

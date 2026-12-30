@@ -150,6 +150,40 @@ impl NotificationPrefsConfig {
     }
 }
 
+/// Auto-update check preferences stored in `config/preferences.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatePrefsConfig {
+    /// Whether to silently check for updates on launch at most once per 48 hours.
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    /// Unix timestamp (seconds) of the last update check (`0` if never checked).
+    #[serde(default)]
+    pub last_check_at: i64,
+    /// Exact release version the user asked to skip from automatic update prompts.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub skipped_version: String,
+}
+
+impl Default for UpdatePrefsConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            last_check_at: 0,
+            skipped_version: String::new(),
+        }
+    }
+}
+
+impl UpdatePrefsConfig {
+    pub fn sanitize(&mut self) {
+        if self.last_check_at < 0 {
+            self.last_check_at = 0;
+        }
+        self.skipped_version = self.skipped_version.trim().chars().take(64).collect();
+    }
+}
+
 fn normalize_enum(slot: &mut String, allowed: &[&str], fallback: &str) {
     let trimmed = slot.trim();
     if let Some(matched) = allowed.iter().find(|&&v| v == trimmed) {
@@ -257,6 +291,8 @@ pub struct UserPreferencesFile {
     pub web_search: GlobalWebSearchConfig,
     #[serde(default)]
     pub notifications: NotificationPrefsConfig,
+    #[serde(default)]
+    pub updates: UpdatePrefsConfig,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub quick_run_shortcut: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -301,6 +337,7 @@ impl Default for UserPreferencesFile {
             kv_cache: GlobalKvCacheConfig::default(),
             web_search: GlobalWebSearchConfig::default(),
             notifications: NotificationPrefsConfig::default(),
+            updates: UpdatePrefsConfig::default(),
             quick_run_shortcut: String::new(),
             quick_run_presets: Vec::new(),
             custom_templates: Vec::new(),
@@ -386,6 +423,7 @@ impl UserPreferencesFile {
         self.kv_cache.sanitize();
         self.web_search.sanitize();
         self.notifications.sanitize();
+        self.updates.sanitize();
         self.quick_run_shortcut = self
             .quick_run_shortcut
             .trim()
@@ -799,5 +837,42 @@ mod tests {
         let (reloaded, exists) = load_preferences_with_status(dir.path());
         assert!(exists);
         assert_eq!(reloaded.quick_run_shortcut, "mod+shift+m");
+    }
+
+    #[test]
+    fn update_preferences_roundtrip_legacy_compat_and_sanitize() {
+        let defaults = UserPreferencesFile::default().updates;
+        assert!(defaults.auto_check);
+        assert_eq!(defaults.last_check_at, 0);
+        assert!(defaults.skipped_version.is_empty());
+
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        // Legacy file without `updates` key should hydrate defaults cleanly.
+        fs::write(cfg_dir.join("preferences.yaml"), "language: en\n").unwrap();
+        let (legacy, legacy_exists) = load_preferences_with_status(dir.path());
+        assert!(legacy_exists);
+        assert_eq!(legacy.updates, UpdatePrefsConfig::default());
+
+        // Negative timestamp & padded skipped_version are sanitized.
+        fs::write(
+            cfg_dir.join("preferences.yaml"),
+            "updates:\n  auto_check: false\n  last_check_at: -42\n  skipped_version: '  0.3.0  '\n",
+        )
+        .unwrap();
+        let (loaded, exists) = load_preferences_with_status(dir.path());
+        assert!(exists);
+        assert!(!loaded.updates.auto_check);
+        assert_eq!(loaded.updates.last_check_at, 0);
+        assert_eq!(loaded.updates.skipped_version, "0.3.0");
+
+        let mut custom = loaded.clone();
+        custom.updates.last_check_at = 1_700_000_000;
+        save_preferences(dir.path(), &custom).unwrap();
+        let (reloaded, _) = load_preferences_with_status(dir.path());
+        assert!(!reloaded.updates.auto_check);
+        assert_eq!(reloaded.updates.last_check_at, 1_700_000_000);
+        assert_eq!(reloaded.updates.skipped_version, "0.3.0");
     }
 }

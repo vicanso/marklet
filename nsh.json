@@ -3,6 +3,9 @@
   "id": "dev.marklet.app",
   "version": "0.2.0",
   "build": 1,
+  "updater": {
+    "github": "vicanso/marklet"
+  },
   "singleInstance": true,
   "schemes": [
     "marklet"

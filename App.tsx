@@ -5,8 +5,10 @@ import {
   Window,
 } from "nsh/desktop";
 import trayIcon from "./assets/tray.svg";
+import { AboutDialog } from "./src/components/AboutDialog";
 import { NewRunDialog } from "./src/components/NewRunDialog";
 import { NewWorkspaceDialog } from "./src/components/NewWorkspaceDialog";
+import { TitlebarUpdateChip } from "./src/components/TitlebarUpdateChip";
 import { WorkflowEvolveDialog } from "./src/components/WorkflowEvolveDialog";
 import { WorkflowRevisionsDialog } from "./src/components/WorkflowRevisionsDialog";
 import { DetachedPanelWindow } from "./src/components/panels/DetachedPanelWindow";
@@ -212,6 +214,18 @@ function WorkbenchShell() {
         group: actionGroup,
         keywords: ["workspace", "new", "create", "工作区", "新建"],
       },
+      {
+        id: "action:check-updates",
+        label: L("Check for Updates…", "检查更新…"),
+        group: actionGroup,
+        keywords: ["update", "upgrade", "version", "release", "更新", "升级", "版本"],
+      },
+      {
+        id: "action:about",
+        label: L("About Marklet", "关于 Marklet"),
+        group: actionGroup,
+        keywords: ["about", "version", "info", "关于", "版本"],
+      },
       { id: "action:toggle-sidebar", label: L("Toggle sidebar", "切换侧栏"), group: actionGroup, shortcut: "mod+b" },
       { id: "action:toggle-panels", label: L("Toggle Workspace Panel", "切换工作区面板"), group: actionGroup, shortcut: "mod+\\" },
       { id: "action:new-panel", label: L("New Workspace Panel", "新建工作区面板"), group: actionGroup },
@@ -351,6 +365,10 @@ function WorkbenchShell() {
       });
     } else if (id === "action:new-workspace") {
       store.shell.setNewWorkspaceModalOpen(true);
+    } else if (id === "action:check-updates") {
+      void store.updater.checkManual();
+    } else if (id === "action:about") {
+      store.shell.setAboutModalOpen(true);
     } else if (id === "action:toggle-sidebar") {
       store.shell.setSidebarOpen(!store.shell.sidebarOpen());
     } else if (id === "action:toggle-panels") {
@@ -406,16 +424,22 @@ function WorkbenchShell() {
   return (
     <PageBarTrailingContext.Provider
       value={() =>
+        store.updater.isChipVisible() ||
         store.panels.isPanelCapableSection(store.shell.activeSection()) ? (
-          <IconButton
-            testID="toggle-workspace-panels-btn"
-            icon="panel-right"
-            size="sm"
-            selected={store.panels.isRightPanelVisible()}
-            shortcut={actionShortcutLabel(APP_ACTIONS.togglePanels, "mod+\\")}
-            label={L("Toggle Workspace Panel", "切换工作区面板")}
-            onPress={store.panels.toggleColumn}
-          />
+          <>
+            <TitlebarUpdateChip />
+            <If when={store.panels.isPanelCapableSection(store.shell.activeSection())}>
+              <IconButton
+                testID="toggle-workspace-panels-btn"
+                icon="panel-right"
+                size="sm"
+                selected={store.panels.isRightPanelVisible()}
+                shortcut={actionShortcutLabel(APP_ACTIONS.togglePanels, "mod+\\")}
+                label={L("Toggle Workspace Panel", "切换工作区面板")}
+                onPress={store.panels.toggleColumn}
+              />
+            </If>
+          </>
         ) : null
       }
     >
@@ -536,6 +560,7 @@ function WorkbenchShell() {
       </View>
 
       <NewRunDialog />
+      <AboutDialog />
       <WorkflowEvolveDialog />
       <WorkflowRevisionsDialog />
       <If when={store.shell.isNewWorkspaceModalOpen()}>
@@ -605,7 +630,32 @@ function App() {
         {
           label: "Marklet",
           submenu: [
-            { role: "about" },
+            {
+              label: L("About Marklet", "关于 Marklet"),
+              onSelect: () => {
+                store.shell.revealMainWindow();
+                store.shell.setAboutModalOpen(true);
+              },
+            },
+            {
+              label: store.updater.available()
+                ? L(
+                    `Update Available (v${store.updater.available()!.version})…`,
+                    `发现新版本 (v${store.updater.available()!.version})…`,
+                  )
+                : L("Check for Updates…", "检查更新…"),
+              disabled: store.updater.phase() !== "idle" && store.updater.phase() !== "ready",
+              onSelect: () => {
+                store.shell.revealMainWindow();
+                if (store.updater.phase() === "ready") {
+                  void store.updater.restartToApplyUpdate();
+                } else if (store.updater.available()) {
+                  store.updater.setPopoverOpen(true);
+                } else {
+                  void store.updater.checkManual();
+                }
+              },
+            },
             { type: "separator" },
             {
               label: L("Settings…", "设置…"),
@@ -801,6 +851,7 @@ function App() {
         nowMs,
         notificationMode,
         detachedPanels: trayDetachedPanels,
+        availableUpdateVersion: store.updater.available()?.version ?? null,
       };
       const trayCallbacks: TrayMenuCallbacks = {
         onShowWindow: store.shell.revealMainWindow,
@@ -859,6 +910,14 @@ function App() {
         onFocusDetachedPanel: (workspaceId, panelName) =>
           store.panels.focusDetached(panelName, workspaceId),
         onDockAllDetachedPanels: () => void store.panels.dockAll({ focusMain: true }),
+        onOpenUpdate: () => {
+          store.shell.revealMainWindow();
+          if (store.updater.phase() === "ready") {
+            void store.updater.restartToApplyUpdate();
+          } else {
+            store.updater.setPopoverOpen(true);
+          }
+        },
         onQuit: () => void store.shell.shutdownAndQuit(),
       };
 

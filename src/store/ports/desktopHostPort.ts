@@ -33,4 +33,5 @@ export interface DesktopHostPort {
   pickWorkspaceDirectory(title?: string): Promise<string | null>;
   setGlobalShortcut(shortcut: string | null, onTrigger: () => void): () => void;
   quitApp(): void;
+  restartApp(): void;
 }

@@ -21,9 +21,11 @@ import { isTerminalRunStatus } from "../lib/statusFormat";
 import { dismissToast, pushToast, setToastSuppressed } from "../ui";
 import { createMarkletNativeDaemonAdapter } from "./adapters/markletNativeDaemonAdapter";
 import { createNshDesktopHostAdapter } from "./adapters/nshDesktopHostAdapter";
+import { createNshUpdaterAdapter } from "./adapters/nshUpdaterAdapter";
 import { type BackgroundDirtyFlags, InvalidationBus } from "./internal/invalidationBus";
 import type { DaemonPort } from "./ports/daemonRoutes";
 import type { DesktopHostEvent, DesktopHostPort } from "./ports/desktopHostPort";
+import type { UpdaterPort } from "./ports/updaterPort";
 import {
   type ConversationSession,
   ConversationSessionRegistry,
@@ -49,6 +51,7 @@ import type {
 import { createCatalogAndConnectionsFacet } from "./slices/catalogAndConnectionsFacet";
 import { createPanelsFacet } from "./slices/panelsFacet";
 import { createTrayAndRunTracker } from "./slices/trayAndRunTracker";
+import { createUpdaterFacet } from "./slices/updaterFacet";
 import { createWorkflowsQualityEvolutionFacet } from "./slices/workflowsQualityEvolutionFacet";
 import type {
   AppSection,
@@ -68,6 +71,7 @@ export function isToastSuppressedByStore(): boolean {
 export interface WorkbenchStoreOptions {
   daemon?: DaemonPort;
   host?: DesktopHostPort;
+  updater?: UpdaterPort;
   now?: () => number;
 }
 
@@ -79,6 +83,7 @@ export interface WorkbenchStoreOptions {
 export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
   const daemon = opts.daemon ?? createMarkletNativeDaemonAdapter();
   const host = opts.host ?? createNshDesktopHostAdapter();
+  const updaterPort = opts.updater ?? createNshUpdaterAdapter();
   const now = opts.now ?? Date.now;
 
   // ── Core Shell & Connection Signals ──
@@ -99,6 +104,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
   const newWorkspaceModalOpen = signal(false);
   const newRunModalOpen = signal(false);
   const commandPaletteOpen = signal(false);
+  const aboutModalOpen = signal(false);
   const quickRunLaunchIntent = signal<QuickRunLaunchIntent | null>(null);
   const lastQuickRunWorkflow = signal<string | null>(null);
 
@@ -1357,22 +1363,34 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
     }
   };
 
-  const shutdownAndQuit = async () => {
-    if (disposed) return;
+  const flushAndStopDaemon = async () => {
     markOverviewVisitedIfActive();
     cancelPendingMemoryReclaim();
     try {
       await flushPreferencesSave();
     } catch {
-      // Best-effort preferences flush before shutdown
+      // Best-effort preferences flush before shutdown/restart
     }
     try {
       await daemon.shutdown();
     } catch {
       // Best-effort engine shutdown
     }
+  };
+
+  const shutdownAndQuit = async () => {
+    if (disposed) return;
+    await flushAndStopDaemon();
     host.quitApp();
   };
+
+  const updater = createUpdaterFacet({
+    updater: updaterPort,
+    host,
+    now,
+    prepareForRestart: flushAndStopDaemon,
+    isDisposed: () => disposed,
+  });
 
   // ── Bootstrap ──
   const boot = async () => {
@@ -1489,6 +1507,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
           trayTracker.syncTraySnapshotFromStats(activeStats.active_runs);
         }
         syncDockBadge();
+        updater.scheduleStartupCheck();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         bootError.set(msg);
@@ -1516,6 +1535,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
     disposePrefsReset();
     disposePrefsSaver();
     invalidationBus.dispose();
+    updater.dispose();
     trayTracker.dispose();
     panels.dispose();
     catalog.dispose();
@@ -1564,6 +1584,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
       isNewWorkspaceModalOpen: newWorkspaceModalOpen as Accessor<boolean>,
       isNewRunModalOpen: newRunModalOpen as Accessor<boolean>,
       isCommandPaletteOpen: commandPaletteOpen as Accessor<boolean>,
+      isAboutModalOpen: aboutModalOpen as Accessor<boolean>,
       quickRunLaunchIntent: quickRunLaunchIntent as Accessor<QuickRunLaunchIntent | null>,
       lastQuickRunWorkflow: lastQuickRunWorkflow as Accessor<string | null>,
       isRunDetailOpen: runDetailOpen as Accessor<boolean>,
@@ -1577,6 +1598,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
       setNewWorkspaceModalOpen: (open: boolean) => newWorkspaceModalOpen.set(open),
       setNewRunModalOpen: (open: boolean) => newRunModalOpen.set(open),
       setCommandPaletteOpen: (open: boolean) => commandPaletteOpen.set(open),
+      setAboutModalOpen: (open: boolean) => aboutModalOpen.set(open),
       setLastQuickRunWorkflow: (wfName: string | null) => lastQuickRunWorkflow.set(wfName),
       openQuickRunModal,
       openRunDetail,
@@ -1757,6 +1779,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
     },
 
     panels,
+    updater,
   };
 }
 

@@ -44,6 +44,7 @@ export interface TrayMenuState {
   recentRunMaxAgeMs?: number;
   notificationMode?: NotificationModePref;
   detachedPanels?: readonly TrayMenuDetachedPanel[];
+  availableUpdateVersion?: string | null;
 }
 
 export interface TrayMenuCallbacks {
@@ -59,6 +60,7 @@ export interface TrayMenuCallbacks {
   onSetNotificationMode?: (mode: NotificationModePref) => void;
   onFocusDetachedPanel?: (workspaceId: string, panelName: string) => void;
   onDockAllDetachedPanels?: () => void;
+  onOpenUpdate?: () => void;
   onQuit: () => void;
 }
 
@@ -339,6 +341,17 @@ function buildMenuDescriptor(
     },
     statusItem,
   ];
+
+  const cleanUpdateVer = state.availableUpdateVersion?.trim().replace(/^v/i, "");
+  if (cleanUpdateVer && actions.onOpenUpdate) {
+    menu.push({
+      label: L(
+        `Update Available: v${cleanUpdateVer} — View…`,
+        `发现新版本 v${cleanUpdateVer} — 查看…`,
+      ),
+      onSelect: actions.onOpenUpdate,
+    });
+  }
 
   if (problemCount > 0) {
     menu.push({

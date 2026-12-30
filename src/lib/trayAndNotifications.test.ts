@@ -1730,3 +1730,81 @@ test("resolveWorkspaceName, isExternalActor, formatExternalActorLabel, and cross
     setLangPref(prevLang);
   }
 });
+
+test("buildTrayDescriptor includes bilingual Update Available item when availableUpdateVersion is present", () => {
+  const prevLang = getLangPref();
+  const opened: string[] = [];
+  const cb: TrayMenuCallbacks = {
+    onShowWindow: () => {},
+    onOpenOverview: () => {},
+    onOpenRunsList: () => {},
+    onOpenRunDetail: () => {},
+    onOpenEngineSettings: () => {},
+    onOpenBackgroundServices: () => {},
+    onNewRun: () => {},
+    onLaunchPreset: () => {},
+    onOpenUpdate: () => opened.push("update"),
+    onQuit: () => {},
+  };
+  const baseState = {
+    workspaceName: "Starter",
+    daemonHealth: {
+      status: "ok",
+      version: "0.2.0",
+      pid: 101,
+      uptime_secs: 10,
+      workspaces_count: 1,
+      active_runs: 0,
+      pending_approvals: 0,
+      mcp_connected: 0,
+      mcp_total: 0,
+    },
+    bootError: null,
+    runningCount: 0,
+    serviceStatuses: [],
+    pendingApprovals: [],
+    pendingHumanInputs: [],
+    pinnedPresets: [],
+    sessions: [],
+    workflows: [],
+  };
+
+  try {
+    setLangPref("en");
+    const none = buildTrayDescriptor({ ...baseState, availableUpdateVersion: null }, cb);
+    expect(
+      none.menu.some(
+        (m) =>
+          typeof m === "object" &&
+          m !== null &&
+          "label" in m &&
+          String(m.label).includes("Update Available"),
+      ),
+    ).toBe(false);
+
+    const enDesc = buildTrayDescriptor({ ...baseState, availableUpdateVersion: "v0.3.0" }, cb);
+    const enItem = enDesc.menu.find(
+      (m): m is Extract<MenuItem, { label?: string }> =>
+        typeof m === "object" &&
+        m !== null &&
+        "label" in m &&
+        m.label === "Update Available: v0.3.0 — View…",
+    );
+    expect(enItem).toBeDefined();
+    enItem?.onSelect?.();
+    expect(opened).toEqual(["update"]);
+
+    setLangPref("zh");
+    const zhDesc = buildTrayDescriptor({ ...baseState, availableUpdateVersion: "0.3.0" }, cb);
+    const zhItem = zhDesc.menu.find(
+      (m): m is Extract<MenuItem, { label?: string }> =>
+        typeof m === "object" &&
+        m !== null &&
+        "label" in m &&
+        m.label === "发现新版本 v0.3.0 — 查看…",
+    );
+    expect(zhItem).toBeDefined();
+  } finally {
+    setLangPref(prevLang);
+  }
+});

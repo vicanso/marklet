@@ -17,6 +17,7 @@ import {
   getShowDevGallery,
   getSidebarSections,
   getUiDensity,
+  getUpdatePrefs,
   type NotificationModePref,
   type QuickRunPreset,
   removeCustomTemplate,
@@ -35,7 +36,9 @@ import {
   setUiDensity,
   type UiDensity,
   updateNotificationPrefs,
+  updateUpdatePrefs,
 } from "../../lib/preferences";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import {
   Badge,
   Button,
@@ -66,7 +69,49 @@ export function isValidShortcutChord(raw: string): boolean {
 }
 
 export function GeneralSettingsTab() {
+  const store = useWorkbenchStore();
+  const updater = store.updater;
   const notif = () => getNotificationPrefs();
+
+  const updateStatusText = () => {
+    const phase = updater.phase();
+    const cur = updater.available();
+    if (phase === "checking") {
+      return L("Checking GitHub Releases for newer versions…", "正在检查 GitHub Releases 最新版本…");
+    }
+    if (phase === "downloading") {
+      const pct = updater.downloadPercent();
+      const ver = cur?.version ?? "";
+      return pct !== null
+        ? L(`Downloading v${ver} (${pct}%)…`, `正在下载 v${ver}（${pct}%）…`)
+        : L(`Downloading v${ver}…`, `正在下载 v${ver}…`);
+    }
+    if (phase === "installing") {
+      return L("Verifying and staging update…", "正在校验并准备更新…");
+    }
+    if (phase === "ready") {
+      return L(
+        `Update v${cur?.version ?? ""} is ready — restart Marklet to apply.`,
+        `新版本 v${cur?.version ?? ""} 已准备就绪，重启 Marklet 即可生效。`,
+      );
+    }
+    if (updater.error()) {
+      return L(`Last update failed: ${updater.error()!}`, `上次更新失败：${updater.error()!}`);
+    }
+    if (cur) {
+      return L(
+        `Marklet v${cur.version} is available.`,
+        `发现新版本 Marklet v${cur.version}。`,
+      );
+    }
+    return (
+      updater.statusNote() ??
+      L(
+        "Checks GitHub Releases for newer stable versions.",
+        "自动检测 GitHub Releases 上的最新正式版本。",
+      )
+    );
+  };
   const savedShortcut = computed(() => getQuickRunShortcut());
   const shortcutError = linkedSignal<string | null>(() => {
     void savedShortcut();
@@ -378,6 +423,135 @@ export function GeneralSettingsTab() {
               <Text style={{ fontFamily: mono, fontSize: 12, color: colors.muted }}>
                 {"marklet://run/<workflow>?workspace=<id>&clipboard=1"}
               </Text>
+            </View>
+          </SettingsItem>
+        </>
+      </SettingsGroup>
+
+      <SettingsGroup
+        testID="settings-updates-group"
+        title={L("Software Updates", "软件更新")}
+        hint={L(
+          "Keep Marklet up to date with signed releases from GitHub.",
+          "从 GitHub Releases 自动获取并校验最新正式版更新。",
+        )}
+      >
+        <>
+          <SettingsItem first>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text, fontVariant: ["tabular-nums"] }}>
+                  {L(`Current version: v${updater.currentVersion()}`, `当前版本：v${updater.currentVersion()}`)}
+                </Text>
+                <Text testID="settings-updates-status" style={{ fontSize: 12.5, color: updater.error() ? colors.danger : colors.muted }}>
+                  {updateStatusText()}
+                </Text>
+              </View>
+              <If
+                when={updater.phase() === "ready"}
+                else={
+                  <If
+                    when={updater.phase() === "downloading"}
+                    else={
+                      <If
+                        when={updater.phase() === "idle" && Boolean(updater.available())}
+                        else={
+                          <Button
+                            testID="settings-check-updates-btn"
+                            size="sm"
+                            variant="outline"
+                            loading={updater.phase() === "checking" || updater.phase() === "installing"}
+                            disabled={updater.phase() !== "idle"}
+                            label={
+                              updater.phase() === "checking"
+                                ? L("Checking…", "正在检查…")
+                                : updater.phase() === "installing"
+                                  ? L("Installing…", "正在安装…")
+                                  : L("Check for Updates", "检查更新")
+                            }
+                            onPress={() => void updater.checkManual()}
+                          />
+                        }
+                      >
+                        <Button
+                          testID="settings-install-update-btn"
+                          size="sm"
+                          variant="primary"
+                          icon={updater.available()?.canInstall ? "download" : "popout"}
+                          label={
+                            updater.available()?.canInstall
+                              ? L("Update & Restart", "更新并重启")
+                              : L("Download Update", "前往下载")
+                          }
+                          onPress={() => void updater.downloadAndInstall()}
+                        />
+                      </If>
+                    }
+                  >
+                    <Button
+                      testID="settings-cancel-update-btn"
+                      size="sm"
+                      variant="outline"
+                      label={L("Cancel", "取消下载")}
+                      onPress={() => updater.cancelDownload()}
+                    />
+                  </If>
+                }
+              >
+                <Button
+                  testID="settings-restart-update-btn"
+                  size="sm"
+                  variant="primary"
+                  icon="refresh"
+                  label={L("Restart to Update", "重启完成更新")}
+                  onPress={() => void updater.restartToApplyUpdate()}
+                />
+              </If>
+            </View>
+          </SettingsItem>
+
+          <SettingsItem>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
+                  {L("Automatically check for updates", "自动检查更新")}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                  {L(
+                    "Check silently in the background every 48 hours after launch.",
+                    "启动后每 48 小时在后台静默检查一次新版本。",
+                  )}
+                </Text>
+              </View>
+              <Switch
+                testID="pref-auto-update-switch"
+                label={L("Automatically check for updates", "自动检查更新")}
+                checked={getUpdatePrefs().autoCheck}
+                onChange={(checked) => updateUpdatePrefs({ autoCheck: checked })}
+              />
+            </View>
+          </SettingsItem>
+
+          <SettingsItem>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
+                  {L("About Marklet", "关于 Marklet")}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                  {L(
+                    "View runtime version, platform details, and project links.",
+                    "查看应用与运行时版本、运行平台及开源仓库信息。",
+                  )}
+                </Text>
+              </View>
+              <Button
+                testID="settings-open-about-btn"
+                size="sm"
+                variant="ghost"
+                label={L("About Marklet…", "关于 Marklet…")}
+                onPress={() => store.shell.setAboutModalOpen(true)}
+              />
             </View>
           </SettingsItem>
         </>

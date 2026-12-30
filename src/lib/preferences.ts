@@ -55,6 +55,14 @@ export interface NotificationPrefs {
   onApproval: boolean;
 }
 
+export const UPDATE_CHECK_INTERVAL_SECS = 2 * 24 * 60 * 60;
+
+export interface UpdatePrefs {
+  autoCheck: boolean;
+  lastCheckAt: number;
+  skippedVersion: string;
+}
+
 export interface DetachedPanelPref {
   workspaceId: string;
   panelName: string;
@@ -141,6 +149,11 @@ export interface PreferencesFilePayload {
     mode: NotificationModePref;
     on_failure: boolean;
     on_approval: boolean;
+  };
+  updates?: {
+    auto_check: boolean;
+    last_check_at: number;
+    skipped_version?: string;
   };
   quick_run_shortcut?: string;
   quick_run_presets: {
@@ -253,6 +266,7 @@ interface PersistedPrefs {
   kvCache: GlobalKvCachePrefs;
   webSearch: GlobalWebSearchPrefs;
   notifications: NotificationPrefs;
+  updates: UpdatePrefs;
   quickRunShortcut: string;
   detachedPanels: DetachedPanelPref[];
 }
@@ -283,6 +297,12 @@ const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
   mode: "enabled",
   onFailure: true,
   onApproval: true,
+};
+
+const DEFAULT_UPDATE_PREFS: UpdatePrefs = {
+  autoCheck: true,
+  lastCheckAt: 0,
+  skippedVersion: "",
 };
 
 const DEFAULT_SIDEBAR_SECTIONS: SidebarSectionVisibility = {
@@ -322,6 +342,7 @@ const DEFAULT_PREFS: PersistedPrefs = {
   kvCache: { ...DEFAULT_KV_CACHE_PREFS },
   webSearch: { ...DEFAULT_WEB_SEARCH_PREFS },
   notifications: { ...DEFAULT_NOTIFICATION_PREFS },
+  updates: { ...DEFAULT_UPDATE_PREFS },
   quickRunShortcut: "",
   detachedPanels: [],
 };
@@ -360,6 +381,7 @@ const retentionPolicy = signal<RetentionPolicyPrefs>({ ...DEFAULT_RETENTION_POLI
 const kvCachePrefs = signal<GlobalKvCachePrefs>({ ...DEFAULT_KV_CACHE_PREFS });
 const webSearchPrefs = signal<GlobalWebSearchPrefs>({ ...DEFAULT_WEB_SEARCH_PREFS });
 const notificationPrefs = signal<NotificationPrefs>({ ...DEFAULT_NOTIFICATION_PREFS });
+const updatePrefs = signal<UpdatePrefs>({ ...DEFAULT_UPDATE_PREFS });
 const quickRunShortcutPref = signal<string>(DEFAULT_PREFS.quickRunShortcut);
 const detachedPanelsPref = signal<DetachedPanelPref[]>([]);
 const preferencesFilePath = signal<string>("");
@@ -416,6 +438,7 @@ function snapshotPrefs(): PersistedPrefs {
     kvCache: { ...kvCachePrefs() },
     webSearch: { ...webSearchPrefs() },
     notifications: { ...notificationPrefs() },
+    updates: { ...updatePrefs() },
     quickRunShortcut: quickRunShortcutPref(),
     detachedPanels: detachedPanelsPref().map((d) => ({ ...d })),
   };
@@ -427,6 +450,7 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
   const kv = kvCachePrefs();
   const ws = webSearchPrefs();
   const notif = notificationPrefs();
+  const upd = updatePrefs();
   return {
     language: getLangPref(),
     theme: getThemePref(),
@@ -483,6 +507,11 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
       mode: notif.mode,
       on_failure: notif.onFailure,
       on_approval: notif.onApproval,
+    },
+    updates: {
+      auto_check: upd.autoCheck,
+      last_check_at: upd.lastCheckAt,
+      ...(upd.skippedVersion ? { skipped_version: upd.skippedVersion } : {}),
     },
     ...(quickRunShortcutPref().trim() ? { quick_run_shortcut: quickRunShortcutPref().trim() } : {}),
     quick_run_presets: quickRunPresets().map((p) => ({
@@ -692,6 +721,25 @@ function sanitizeNotificationPrefs(raw?: Partial<NotificationPrefs> | null): Not
   };
 }
 
+function sanitizeUpdatePrefs(raw?: Partial<UpdatePrefs> | null): UpdatePrefs {
+  const lastRaw =
+    typeof raw?.lastCheckAt === "number" && Number.isFinite(raw.lastCheckAt) && raw.lastCheckAt > 0
+      ? Math.floor(raw.lastCheckAt)
+      : 0;
+  const skipped =
+    typeof raw?.skippedVersion === "string"
+      ? raw.skippedVersion.trim().replace(/^v/i, "").slice(0, 64)
+      : "";
+  return {
+    autoCheck:
+      typeof raw?.autoCheck === "boolean"
+        ? raw.autoCheck
+        : DEFAULT_UPDATE_PREFS.autoCheck,
+    lastCheckAt: lastRaw,
+    skippedVersion: skipped,
+  };
+}
+
 function sanitizeDetachedPanels(raw: unknown): DetachedPanelPref[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -820,6 +868,9 @@ export async function initUserPreferences(): Promise<void> {
         }
         if (parsed.notifications && typeof parsed.notifications === "object") {
           notificationPrefs.set(sanitizeNotificationPrefs(parsed.notifications));
+        }
+        if (parsed.updates && typeof parsed.updates === "object") {
+          updatePrefs.set(sanitizeUpdatePrefs(parsed.updates));
         }
         if (typeof parsed.quickRunShortcut === "string") {
           quickRunShortcutPref.set(parsed.quickRunShortcut.trim());
@@ -1018,6 +1069,15 @@ export function hydratePreferencesFromFile(
             mode: normalizeNotificationMode(filePrefs.notifications.mode),
             onFailure: filePrefs.notifications.on_failure,
             onApproval: filePrefs.notifications.on_approval,
+          }),
+        );
+      }
+      if (filePrefs.updates && typeof filePrefs.updates === "object") {
+        updatePrefs.set(
+          sanitizeUpdatePrefs({
+            autoCheck: filePrefs.updates.auto_check,
+            lastCheckAt: filePrefs.updates.last_check_at,
+            skippedVersion: filePrefs.updates.skipped_version ?? "",
           }),
         );
       }
@@ -1274,6 +1334,24 @@ export function setNotificationMode(mode: NotificationModePref): void {
   updateNotificationPrefs({ mode });
 }
 
+export function getUpdatePrefs(): UpdatePrefs {
+  return updatePrefs();
+}
+
+export function updateUpdatePrefs(patch: Partial<UpdatePrefs>): void {
+  updatePrefs.set(sanitizeUpdatePrefs({ ...updatePrefs(), ...patch }));
+  persistPrefs();
+}
+
+/** Whether a background update check is due (never checked, clock moved backwards, or >= interval elapsed). */
+export function isUpdateCheckDue(
+  lastCheckAtSec: number,
+  nowSec: number,
+  intervalSec: number = UPDATE_CHECK_INTERVAL_SECS,
+): boolean {
+  return lastCheckAtSec <= 0 || nowSec < lastCheckAtSec || nowSec - lastCheckAtSec >= intervalSec;
+}
+
 export function getQuickRunShortcut(): string {
   return quickRunShortcutPref();
 }
@@ -1446,6 +1524,7 @@ export function resetPreferences(): void {
     kvCachePrefs.set({ ...DEFAULT_KV_CACHE_PREFS });
     webSearchPrefs.set({ ...DEFAULT_WEB_SEARCH_PREFS });
     notificationPrefs.set({ ...DEFAULT_NOTIFICATION_PREFS });
+    updatePrefs.set({ ...DEFAULT_UPDATE_PREFS });
     quickRunShortcutPref.set(DEFAULT_PREFS.quickRunShortcut);
     detachedPanelsPref.set([]);
   });

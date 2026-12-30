@@ -536,15 +536,20 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     steps:
-      - name: SHA256SUMS and publish release
+      - uses: actions/checkout@v7
+
+      - name: SHA256SUMS, update manifest, and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           rm -rf downloaded
           gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --dir downloaded
-          rm -f downloaded/SHA256SUMS
-          (cd downloaded && sha256sum -- * | sort -k2 > ../SHA256SUMS)
+          rm -f downloaded/SHA256SUMS downloaded/latest.json
+          gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json body -q .body > release-notes.md || true
+          ./scripts/generate-update-manifest.sh downloaded "$GITHUB_REF_NAME" latest.json release-notes.md
+          (cd downloaded && sha256sum -- * | LC_ALL=C sort -k2 > ../SHA256SUMS)
           cat SHA256SUMS
-          gh release upload "$GITHUB_REF_NAME" SHA256SUMS -R "$GITHUB_REPOSITORY" --clobber
+          cat latest.json
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS latest.json -R "$GITHUB_REPOSITORY" --clobber
           gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft=false
