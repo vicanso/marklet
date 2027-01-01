@@ -601,6 +601,35 @@ async fn run_evolution_terminal_hooks(
     }
 }
 
+const EVOLVE_GATE_NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn dispatch_evolve_gate_notification(
+    sup: &Arc<RunSupervisor>,
+    workspace_id: &str,
+    candidate_id: &str,
+    target: &ChatNotifyTarget,
+    format_msg: impl FnOnce(Option<&crate::evolution::CandidateDetail>) -> String,
+) {
+    let _ = tokio::time::timeout(EVOLVE_GATE_NOTIFY_TIMEOUT, async {
+        let detail = get_candidate(sup.store(), sup.marklet_home(), workspace_id, candidate_id)
+            .await
+            .ok();
+        let msg = format_msg(detail.as_ref());
+        if let Ok(snap) = sup.host().load_workspace_snapshot(workspace_id).await {
+            let _ = send_evolve_chat_notification(
+                &snap.registry,
+                &snap.resolver,
+                &snap.redactor,
+                &target.notify_tool,
+                target.notify_args.as_ref(),
+                &msg,
+            )
+            .await;
+        }
+    })
+    .await;
+}
+
 pub(crate) fn spawn_evolution_event_forwarder(
     sup: &Arc<RunSupervisor>,
     expected_trace_id: String,
@@ -627,37 +656,22 @@ pub(crate) fn spawn_evolution_event_forwarder(
                             && let Some(ref target) = cfg.notify_chat
                             && let Some(ref cand_id) = cfg.candidate_id
                         {
-                            let sup_n = sup_fwd.clone();
-                            let ws_id = cfg.workspace_id.clone();
-                            let cand_id_c = cand_id.clone();
-                            let target_c = target.clone();
-                            let approval_c = approval.clone();
-                            tokio::spawn(async move {
-                                let detail = get_candidate(
-                                    sup_n.store(),
-                                    sup_n.marklet_home(),
-                                    &ws_id,
-                                    &cand_id_c,
-                                )
-                                .await
-                                .ok();
-                                let msg = format_evolve_approval_chat_message(
-                                    &approval_c,
-                                    detail.as_ref(),
-                                    Some(&target_c.label_workflow),
-                                );
-                                if let Ok(snap) = sup_n.host().load_workspace_snapshot(&ws_id).await {
-                                    let _ = send_evolve_chat_notification(
-                                        &snap.registry,
-                                        &snap.resolver,
-                                        &snap.redactor,
-                                        &target_c.notify_tool,
-                                        target_c.notify_args.as_ref(),
-                                        &msg,
+                            // Deliver before forwarding so subscribers (and terminal hooks)
+                            // observe the gate prompt ahead of downstream events.
+                            dispatch_evolve_gate_notification(
+                                &sup_fwd,
+                                &cfg.workspace_id,
+                                cand_id,
+                                target,
+                                |detail| {
+                                    format_evolve_approval_chat_message(
+                                        approval,
+                                        detail,
+                                        Some(&target.label_workflow),
                                     )
-                                    .await;
-                                }
-                            });
+                                },
+                            )
+                            .await;
                         }
                         let _ = sup_fwd.events_sender().send(evt);
                     }
@@ -674,43 +688,23 @@ pub(crate) fn spawn_evolution_event_forwarder(
                             && let Some(ref target) = cfg.notify_chat
                             && let Some(ref cand_id) = cfg.candidate_id
                         {
-                            let sup_n = sup_fwd.clone();
-                            let ws_id = cfg.workspace_id.clone();
-                            let cand_id_c = cand_id.clone();
-                            let target_c = target.clone();
-                            let req_id = request_id.clone();
-                            let tid = trace_id.clone();
-                            let sid = step_id.clone();
-                            let prompt_c = prompt.clone();
-                            tokio::spawn(async move {
-                                let detail = get_candidate(
-                                    sup_n.store(),
-                                    sup_n.marklet_home(),
-                                    &ws_id,
-                                    &cand_id_c,
-                                )
-                                .await
-                                .ok();
-                                let msg = format_evolve_human_input_chat_message(
-                                    &req_id,
-                                    &tid,
-                                    &sid,
-                                    prompt_c.as_deref(),
-                                    detail.as_ref(),
-                                    Some(&target_c.label_workflow),
-                                );
-                                if let Ok(snap) = sup_n.host().load_workspace_snapshot(&ws_id).await {
-                                    let _ = send_evolve_chat_notification(
-                                        &snap.registry,
-                                        &snap.resolver,
-                                        &snap.redactor,
-                                        &target_c.notify_tool,
-                                        target_c.notify_args.as_ref(),
-                                        &msg,
+                            dispatch_evolve_gate_notification(
+                                &sup_fwd,
+                                &cfg.workspace_id,
+                                cand_id,
+                                target,
+                                |detail| {
+                                    format_evolve_human_input_chat_message(
+                                        request_id,
+                                        trace_id,
+                                        step_id,
+                                        prompt.as_deref(),
+                                        detail,
+                                        Some(&target.label_workflow),
                                     )
-                                    .await;
-                                }
-                            });
+                                },
+                            )
+                            .await;
                         }
                         let _ = sup_fwd.events_sender().send(evt);
                     }

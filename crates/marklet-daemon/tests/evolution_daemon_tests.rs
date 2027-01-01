@@ -3481,5 +3481,171 @@ ok
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn evolve_gate_notifications_complete_before_forwarding_approval_and_human_input_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let chat_messages: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let chat_messages_c = chat_messages.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let messages_req = chat_messages_c.clone();
+            tokio::spawn(async move {
+                let body = read_http_request_body(&mut socket)
+                    .await
+                    .unwrap_or_else(|| json!({}));
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                messages_req.lock().unwrap().push(body);
+                let resp_body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let slow_chat_probe_url = format!("http://{addr}/chat");
+
+    let reply_clarify = json!({
+        "content": json!({
+            "action": "clarify",
+            "clarification_question": "请确认是否提取 trace_id？",
+            "summary": "",
+            "files_to_write": [],
+            "files_to_delete": [],
+            "trial_input_json": ""
+        }).to_string()
+    });
+    let reply_apply = json!({
+        "content": json!({
+            "action": "apply",
+            "clarification_question": "",
+            "summary": "Include trace_id in scripts/triage.ts",
+            "files_to_write": [
+                {
+                    "path": "scripts/triage.ts",
+                    "content": "export default async function(input: { query: string }) {\n  return { report: `status=timeout trace_id=trc-42 query=${input.query}` };\n}\n"
+                }
+            ],
+            "files_to_delete": [],
+            "trial_input_json": "{\"query\":\"probe\"}"
+        }).to_string()
+    });
+
+    let (_home, state, ws_id, ws_path_str, _recorded_llm) =
+        init_daemon_with_scripted_llm(vec![reply_clarify, reply_apply]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    setup_composable_su_workspace(&ws_path, &slow_chat_probe_url);
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    // Subscribe before dispatching `/su` so we observe exact causal event ordering on `events_tx`.
+    let mut evt_rx = state.events_tx.subscribe();
+    let (_watcher_trace, watcher_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su 把超时日志的 trace_id 也提取出来",
+            "sender": "alice",
+            "allowed_senders": ["alice"]
+        }),
+    )
+    .await;
+    assert_eq!(watcher_det["detail"]["run"]["status"], "completed", "{watcher_det}");
+    let su_res: Value =
+        serde_json::from_str(watcher_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(su_res["dispatched"], true, "{su_res}");
+    let evolve_trace_id = su_res["trace_id"].as_str().unwrap().to_string();
+
+    // Wait directly on `evt_rx` for `HumanInputRequested` without polling delays.
+    let mut human_req_id = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), evt_rx.recv()).await {
+            Ok(Ok(RunEvent::HumanInputRequested {
+                request_id,
+                trace_id,
+                ..
+            })) if trace_id == evolve_trace_id => {
+                human_req_id = Some(request_id);
+                break;
+            }
+            Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            _ => break,
+        }
+    }
+    let request_id = human_req_id.expect("did not observe HumanInputRequested on events_tx");
+
+    // Zero sleep/polling: `[AI] 💬` MUST already be delivered before `HumanInputRequested` is forwarded.
+    {
+        let msgs = chat_messages.lock().unwrap();
+        assert_eq!(
+            msgs.len(),
+            1,
+            "expected [AI] clarification push before HumanInputRequested event, got: {msgs:?}"
+        );
+        let msg_text = msgs[0]["message"].as_str().unwrap_or("");
+        assert!(msg_text.starts_with("[AI] 💬"), "{msg_text}");
+    }
+
+    let (sub_st, sub_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/human-inputs/{request_id}/submit"),
+            Some(json!({ "values": { "answer": "确认提取 trace_id" } }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub_st, 200, "{sub_raw}");
+
+    // Wait directly on `evt_rx` for `ApprovalRequested` without polling delays.
+    let mut approval_id_opt = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), evt_rx.recv()).await {
+            Ok(Ok(RunEvent::ApprovalRequested { approval, .. }))
+                if approval.trace_id == evolve_trace_id =>
+            {
+                approval_id_opt = Some(approval.approval_id);
+                break;
+            }
+            Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            _ => break,
+        }
+    }
+    let approval_id = approval_id_opt.expect("did not observe ApprovalRequested on events_tx");
+
+    // Zero sleep/polling: `[AI] 🔔` MUST already be delivered before `ApprovalRequested` is forwarded.
+    {
+        let msgs = chat_messages.lock().unwrap();
+        assert_eq!(
+            msgs.len(),
+            2,
+            "expected [AI] approval push before ApprovalRequested event, got: {msgs:?}"
+        );
+        let msg_text = msgs[1]["message"].as_str().unwrap_or("");
+        assert!(msg_text.starts_with("[AI] 🔔"), "{msg_text}");
+    }
+
+    let (dec_st, dec_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/approvals/{approval_id}/decide"),
+            Some(json!({ "approved": false, "reason": "regression check complete" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec_st, 200, "{dec_raw}");
+    let done = wait_for_run_terminal(&state, &evolve_trace_id).await;
+    assert_eq!(done["detail"]["run"]["status"], "rejected", "{done}");
+
+    state.shutdown().await;
+}
+
 
 

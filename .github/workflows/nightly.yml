@@ -28,7 +28,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.100.0
-  NSH_VERSION: v0.11.1
+  NSH_VERSION: v0.12.0
   APP_BUNDLE_NAME: Marklet
   ASSET_PREFIX: marklet
   NIGHTLY_TAG: nightly
@@ -201,6 +201,8 @@ jobs:
           export CARGO_PROFILE_RUNNER_OPT_LEVEL=s
           export CARGO_PROFILE_RUNNER_PANIC=abort
           export CARGO_PROFILE_RUNNER_STRIP=symbols
+
+          ./scripts/build-macos-widgets.sh --arch universal
 
           nsh package --target macos --arch universal \
             --app-version "$APP_VERSION" \
