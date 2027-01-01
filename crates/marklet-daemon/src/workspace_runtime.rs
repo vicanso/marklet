@@ -365,6 +365,8 @@ impl DaemonState {
                 active_panel_workspace: RwLock::new(None),
                 active_panel_workbench: RwLock::new(HashMap::new()),
                 _panel_events_stop: RwLock::new(None),
+                widget_sync_notify: Arc::new(tokio::sync::Notify::new()),
+                _widget_sync_stop: RwLock::new(None),
             }
         });
         let _ = state.self_weak.set(Arc::downgrade(&state));
@@ -384,6 +386,7 @@ impl DaemonState {
         state.start_file_watcher().await;
         state.start_knowledge_watcher().await;
         state.start_panel_event_forwarder().await;
+        state.start_widget_snapshot_sync().await;
         state.start_identity_event_forwarder().await;
         state.adopt_expired_runs().await;
         state.start_lease_adoption_sweep().await;
@@ -473,6 +476,13 @@ impl DaemonState {
                 let _ = tx.send(());
             }
         }
+        {
+            let mut widget_stop = self._widget_sync_stop.write().await;
+            if let Some(tx) = widget_stop.take() {
+                let _ = tx.send(());
+            }
+        }
+        let _ = self.rebuild_and_write_widget_snapshot(false).await;
         {
             let mut id_stop = self._identity_events_stop.write().await;
             if let Some(tx) = id_stop.take() {
@@ -1035,6 +1045,7 @@ impl DaemonState {
                 .marklet_home(self.marklet_home.clone())
                 .models(cfg.models.clone())
                 .a2a_client(self.a2a_client.clone())
+                .widget_change_hook(self.make_widget_change_hook())
                 .build(),
         );
         registry
@@ -1233,6 +1244,7 @@ impl DaemonState {
                     .marklet_home(self.marklet_home.clone())
                     .models(cfg.models.clone())
                     .a2a_client(self.a2a_client.clone())
+                    .widget_change_hook(self.make_widget_change_hook())
                     .build(),
             )
         };

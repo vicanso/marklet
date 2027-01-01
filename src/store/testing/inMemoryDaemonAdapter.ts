@@ -51,6 +51,7 @@ import type {
   TestFileDiagnostic,
   ToolsOverviewResponse,
   TriggerSkipEvent,
+  WidgetCardRecord,
   WorkflowDetail,
   WorkflowSummary,
   WorkflowTestSuiteSummary,
@@ -197,6 +198,7 @@ export class InMemoryDaemonAdapter implements DaemonPort {
   panelsByWs = new Map<string, PanelEntry[]>();
   panelSourcesByKey = new Map<string, PanelSourceResponse>();
   panelSnapshotsByKey = new Map<string, PanelStateSnapshot>();
+  widgetCards: WidgetCardRecord[] = [];
   attachmentsByFilename = new Map<string, AttachmentPreviewResponse>();
   overviewProblemsByWs = new Map<string, OverviewProblemsResponse>();
   overviewSinceByWs = new Map<string, OverviewSinceResponse>();
@@ -208,6 +210,7 @@ export class InMemoryDaemonAdapter implements DaemonPort {
   readonly calls: Array<{ route: DaemonRouteKey; req: unknown }> = [];
   readonly uiVisibleCalls: boolean[] = [];
   reclaimMemoryCalls = 0;
+  reloadWidgetsCalls = 0;
   shutdownCalls = 0;
 
   private listeners = new Set<(event: RunEvent) => void>();
@@ -475,6 +478,18 @@ export class InMemoryDaemonAdapter implements DaemonPort {
     this.reclaimMemoryCalls += 1;
   }
 
+  reloadWidgets(): void {
+    this.reloadWidgetsCalls += 1;
+  }
+
+  seedWidgetCard(card: WidgetCardRecord): this {
+    this.widgetCards = [
+      card,
+      ...this.widgetCards.filter((c) => c.compositeId !== card.compositeId),
+    ];
+    return this;
+  }
+
   async shutdown(): Promise<void> {
     this.shutdownCalls += 1;
   }
@@ -495,6 +510,9 @@ export class InMemoryDaemonAdapter implements DaemonPort {
       },
       "MarkletNative.reclaimMemory": () => {
         self.reclaimMemory();
+      },
+      "MarkletNative.reloadWidgets": () => {
+        self.reloadWidgets();
       },
       "MarkletNative.request": async (method: string, path: string, body?: string | null) => {
         const decoded = decodeDaemonRequest(method, path, body);
@@ -1373,6 +1391,44 @@ export class InMemoryDaemonAdapter implements DaemonPort {
       case "panels.workbench":
       case "panels.dispose":
         return { ok: true } as DaemonRouteMap[K]["res"];
+      case "widgets.list": {
+        const r = (req as DaemonRouteMap["widgets.list"]["req"]) ?? {};
+        const wsFilter = r.workspaceId?.trim();
+        const cards = wsFilter && wsFilter !== "all"
+          ? this.widgetCards.filter((c) => c.workspaceId === wsFilter)
+          : [...this.widgetCards];
+        return {
+          cards,
+          snapshot_path: `${this.markletHome}/widgets/snapshot.json`,
+        } as DaemonRouteMap[K]["res"];
+      }
+      case "widgets.reload":
+        return {
+          ok: true,
+          generated_at: new Date().toISOString(),
+          card_count: this.widgetCards.length,
+          snapshot_path: `${this.markletHome}/widgets/snapshot.json`,
+        } as DaemonRouteMap[K]["res"];
+      case "widgets.refreshCard": {
+        const r = req as DaemonRouteMap["widgets.refreshCard"]["req"];
+        const found = this.widgetCards.find(
+          (c) => c.workspaceId === r.workspaceId && c.widgetId === r.widgetId,
+        );
+        return {
+          started: Boolean(found),
+          trace_id: `trc_widget_refresh_${this.seq++}`,
+          status: "completed",
+          ...(found ? { card: found } : {}),
+        } as DaemonRouteMap[K]["res"];
+      }
+      case "widgets.remove": {
+        const r = req as DaemonRouteMap["widgets.remove"]["req"];
+        const before = this.widgetCards.length;
+        this.widgetCards = this.widgetCards.filter(
+          (c) => !(c.workspaceId === r.workspaceId && c.widgetId === r.widgetId),
+        );
+        return { deleted: this.widgetCards.length < before } as DaemonRouteMap[K]["res"];
+      }
     }
   }
 }

@@ -514,6 +514,7 @@ pub(super) async fn execute_ts_sandbox(
         store: exec_ctx.store,
         sandbox: exec_ctx.sandbox,
         collector: collector.clone(),
+        widget_change_hook: exec_ctx.widget_change_hook,
         rt_handle: tokio::runtime::Handle::current(),
     });
 
@@ -1065,5 +1066,306 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["ok"], true);
         let _ = evict_all_sandbox_runtimes();
+    }
+
+    #[tokio::test]
+    async fn ctx_widgets_crud_validation_and_overlay_isolation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use crate::engine::runner::{
+            make_eval_sandbox_port_for_test, make_test_sandbox_port_for_test,
+        };
+        use crate::evals::types::{EvalCase, EvalExpectation};
+        use crate::evals::EvalSandbox;
+        use crate::store::turso::{TursoStore, WorkspaceRecord};
+        use crate::testing::{TestSandbox, WorkflowTestCase, WorkflowTestExpectation, WorkflowTestMocks};
+
+        let _lock = pool_test_guard().lock().await;
+        let _ = evict_all_sandbox_runtimes();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("marklet.db");
+        let store = Arc::new(TursoStore::open(&db_path).await.unwrap());
+        store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws_test".to_string(),
+                name: "Widget Test".to_string(),
+                path: dir.path().to_string_lossy().to_string(),
+                created_at: "2027-01-01T00:00:00Z".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let resolver = SecretResolver::new(dir.path().to_path_buf(), None);
+        let redactor = SecretRedactor::new();
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_counter = hook_calls.clone();
+
+        let crud_tool = inline_tool(
+            "widget_crud_test",
+            r#"
+export default async function (_input: Record<string, unknown>, ctx: { widgets: any }) {
+  const saved = await ctx.widgets.upsert("ops-status", {
+    title: "Ops Status",
+    template: "status",
+    staleAfter: "15m",
+    url: "marklet://overview?focus=problems",
+    statuses: [{ label: "API", state: "ok", detail: "All nominal" }],
+  });
+  const got = await ctx.widgets.get("ops-status");
+  const listed = await ctx.widgets.list();
+  const removed = await ctx.widgets.remove("ops-status");
+  const afterRemove = await ctx.widgets.list();
+  return { saved, got, listedCount: listed.length, removed, afterCount: afterRemove.length };
+}
+"#,
+            5_000,
+        );
+
+        let live_ctx = TsExecContext {
+            workspace_id: "ws_test".to_string(),
+            store: Some(store.clone()),
+            widget_change_hook: Some(Arc::new(move |ws, wid| {
+                assert_eq!(ws, "ws_test");
+                assert_eq!(wid, Some("ops-status"));
+                hook_counter.fetch_add(1, Ordering::SeqCst);
+            })),
+            ..TsExecContext::default()
+        };
+        let res = execute_ts_sandbox(
+            &crud_tool,
+            &json!({}),
+            dir.path(),
+            &resolver,
+            &redactor,
+            &[],
+            live_ctx,
+            json!({}),
+        )
+        .await;
+        let ToolExecOutcome::Success(out) = res.outcome else {
+            panic!("expected live widget crud success, got {:?}", res.outcome);
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["saved"]["widgetId"], "ops-status");
+        assert_eq!(parsed["got"]["spec"]["title"], "Ops Status");
+        assert_eq!(parsed["listedCount"], 1);
+        assert_eq!(parsed["removed"], true);
+        assert_eq!(parsed["afterCount"], 0);
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+        assert!(store.list_widget_cards(Some("ws_test")).await.unwrap().is_empty());
+
+        // Validation rejects path traversal IDs and unsafe URLs
+        let bad_id_tool = inline_tool(
+            "widget_bad_id_test",
+            r#"export default async function (_input: unknown, ctx: { widgets: any }) {
+                return await ctx.widgets.upsert("../bad", { title: "Bad", template: "text", summary: "x" });
+            }"#,
+            5_000,
+        );
+        let bad_id_res = execute_ts_sandbox(
+            &bad_id_tool,
+            &json!({}),
+            dir.path(),
+            &resolver,
+            &redactor,
+            &[],
+            TsExecContext {
+                workspace_id: "ws_test".to_string(),
+                store: Some(store.clone()),
+                ..TsExecContext::default()
+            },
+            json!({}),
+        )
+        .await;
+        assert!(
+            matches!(bad_id_res.outcome, ToolExecOutcome::Error(_)),
+            "expected invalid widget ID error, got {:?}",
+            bad_id_res.outcome
+        );
+
+        let bad_url_tool = inline_tool(
+            "widget_bad_url_test",
+            r#"export default async function (_input: unknown, ctx: { widgets: any }) {
+                return await ctx.widgets.upsert("ok-id", { title: "Bad URL", template: "text", summary: "x", url: "javascript:alert(1)" });
+            }"#,
+            5_000,
+        );
+        let bad_url_res = execute_ts_sandbox(
+            &bad_url_tool,
+            &json!({}),
+            dir.path(),
+            &resolver,
+            &redactor,
+            &[],
+            TsExecContext {
+                workspace_id: "ws_test".to_string(),
+                store: Some(store.clone()),
+                ..TsExecContext::default()
+            },
+            json!({}),
+        )
+        .await;
+        assert!(
+            matches!(bad_url_res.outcome, ToolExecOutcome::Error(_)),
+            "expected disallowed URL scheme error, got {:?}",
+            bad_url_res.outcome
+        );
+
+        // EvalSandbox + TestSandbox overlay isolation never mutates SQLite
+        let test_case = WorkflowTestCase {
+            name: "widget_test_isolation".to_string(),
+            description: None,
+            conversation: None,
+            input: json!({}),
+            allow_real: Vec::new(),
+            allow_real_llm: false,
+            checkpoints: Vec::new(),
+            fixtures: Default::default(),
+            mocks: WorkflowTestMocks::default(),
+            expect: WorkflowTestExpectation::default(),
+        };
+        let test_sandbox = Arc::new(TestSandbox::new(&test_case, store.clone()));
+        let hook_before = hook_calls.load(Ordering::SeqCst);
+        let hook_calls_shadow = hook_calls.clone();
+        let ts_res = execute_ts_sandbox(
+            &crud_tool,
+            &json!({}),
+            dir.path(),
+            &resolver,
+            &redactor,
+            &[],
+            TsExecContext {
+                workspace_id: "ws_test".to_string(),
+                store: Some(store.clone()),
+                sandbox: Some(make_test_sandbox_port_for_test(test_sandbox)),
+                widget_change_hook: Some(Arc::new(move |_, _| {
+                    hook_calls_shadow.fetch_add(1, Ordering::SeqCst);
+                })),
+                ..TsExecContext::default()
+            },
+            json!({}),
+        )
+        .await;
+        assert!(matches!(ts_res.outcome, ToolExecOutcome::Success(_)), "{:?}", ts_res.outcome);
+        assert!(store.list_widget_cards(Some("ws_test")).await.unwrap().is_empty());
+        assert_eq!(hook_calls.load(Ordering::SeqCst), hook_before);
+
+        let eval_case = EvalCase {
+            id: "eval_widget_iso".to_string(),
+            input: json!({}),
+            actor: None,
+            conversation: None,
+            inputs: BTreeMap::new(),
+            expect: EvalExpectation::default(),
+        };
+        let eval_sandbox = Arc::new(EvalSandbox::new(
+            &eval_case,
+            None,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            None,
+        ));
+        let eval_res = execute_ts_sandbox(
+            &crud_tool,
+            &json!({}),
+            dir.path(),
+            &resolver,
+            &redactor,
+            &[],
+            TsExecContext {
+                workspace_id: "ws_test".to_string(),
+                store: Some(store.clone()),
+                sandbox: Some(make_eval_sandbox_port_for_test(eval_sandbox.clone())),
+                ..TsExecContext::default()
+            },
+            json!({}),
+        )
+        .await;
+        assert!(matches!(eval_res.outcome, ToolExecOutcome::Success(_)), "{:?}", eval_res.outcome);
+        assert!(store.list_widget_cards(Some("ws_test")).await.unwrap().is_empty());
+        let intercepted: Vec<String> = eval_sandbox
+            .intercepted_calls()
+            .into_iter()
+            .map(|c| c.tool)
+            .collect();
+        assert_eq!(intercepted, vec!["widgets.upsert", "widgets.remove"]);
+
+        let _ = evict_all_sandbox_runtimes();
+    }
+
+    #[tokio::test]
+    async fn ctx_widgets_host_runtime_and_type_declarations() {
+        use std::sync::Arc;
+
+        use crate::registry::ts::{detect_ts_host_runtime, execute_ts_tool_with_context};
+        use crate::registry::ts_types::generate_marklet_env_dts;
+        use crate::store::turso::{TursoStore, WorkspaceRecord};
+
+        let dts = generate_marklet_env_dts();
+        assert!(dts.contains("interface MarkletWidgetStore"));
+        assert!(dts.contains("readonly widgets: MarkletWidgetStore"));
+
+        if detect_ts_host_runtime().is_err() {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("marklet.db");
+        let store = Arc::new(TursoStore::open(&db_path).await.unwrap());
+        store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws_host".to_string(),
+                name: "Host Widget WS".to_string(),
+                path: dir.path().to_string_lossy().to_string(),
+                created_at: "2027-01-01T00:00:00Z".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let resolver = SecretResolver::new(dir.path().to_path_buf(), None);
+        let redactor = SecretRedactor::new();
+        let mut host_tool = inline_tool(
+            "widget_host_test",
+            r#"
+export default async function (_input: unknown, ctx: { widgets: any }) {
+  const saved = await ctx.widgets.upsert("host-card", {
+    title: "Host Card",
+    template: "text",
+    summary: "Published from host TS runtime",
+  });
+  const got = await ctx.widgets.get("host-card");
+  return { savedId: saved.widgetId, gotTitle: got?.spec?.title ?? null };
+}
+"#,
+            15_000,
+        );
+        host_tool.runtime = Some(TsRuntime::Host);
+
+        let res = execute_ts_tool_with_context(
+            &host_tool,
+            &json!({}),
+            dir.path(),
+            &resolver,
+            &redactor,
+            &[],
+            None,
+            TsExecContext {
+                workspace_id: "ws_host".to_string(),
+                store: Some(store.clone()),
+                ..TsExecContext::default()
+            },
+        )
+        .await;
+        let ToolExecOutcome::Success(out) = res.outcome else {
+            panic!("expected host widget tool success, got {:?}", res.outcome);
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["savedId"], "host-card");
+        assert_eq!(parsed["gotTitle"], "Host Card");
+        assert!(store
+            .get_widget_card("ws_host", "host-card")
+            .await
+            .unwrap()
+            .is_some());
     }
 }

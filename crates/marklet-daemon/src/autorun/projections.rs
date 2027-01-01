@@ -10,6 +10,7 @@ use marklet_core::config::workspace::load_workspace_config;
 use marklet_core::engine::runner::apply_input_defaults;
 use serde_json::Value;
 
+use super::networks::NETWORK_EVAL_CACHE_TTL;
 use super::{AutorunEngine, AutorunError, EphemeralScheduleState};
 use crate::types::{
     HealthyAutorunItem, OverviewProblemsResponse, ProblemWorkflowItem, ProblemWorkflowKind,
@@ -196,6 +197,25 @@ impl AutorunEngine {
         &self,
         workspace_id: Option<&str>,
     ) -> Result<OverviewProblemsResponse, AutorunError> {
+        self.collect_overview_problems(workspace_id, true).await
+    }
+
+    /// Passive problem projection for background snapshot builders: inspects config and
+    /// read-only network cache without triggering probes or mutating `network_eval_cache`.
+    pub async fn overview_problems_without_probing(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<Vec<ProblemWorkflowItem>, AutorunError> {
+        self.collect_overview_problems(workspace_id, false)
+            .await
+            .map(|r| r.problems)
+    }
+
+    async fn collect_overview_problems(
+        &self,
+        workspace_id: Option<&str>,
+        include_healthy_and_probe: bool,
+    ) -> Result<OverviewProblemsResponse, AutorunError> {
         let ws_filter = workspace_id
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "all");
@@ -216,7 +236,11 @@ impl AutorunEngine {
             .await
             .unwrap_or_default();
         let networks_file = self.load_networks_yaml_best_effort();
-        let interfaces = self.probe.list_interfaces();
+        let interfaces = if include_healthy_and_probe {
+            self.probe.list_interfaces()
+        } else {
+            Vec::new()
+        };
         let now_local = self.clock.now_local();
 
         let mut problems: Vec<ProblemWorkflowItem> = Vec::new();
@@ -266,8 +290,41 @@ impl AutorunEngine {
 
                 let (network_status, _, unconfigured_networks, _, _) =
                     if let Some(sched) = &parsed.schedule {
-                        self.evaluate_schedule_network_gate(&networks_file, &sched.network, &interfaces)
-                            .await
+                        if include_healthy_and_probe {
+                            self.evaluate_schedule_network_gate(&networks_file, &sched.network, &interfaces)
+                                .await
+                        } else {
+                            let unconfigured: Vec<String> = sched
+                                .network
+                                .iter()
+                                .filter(|n| !networks_file.networks.contains_key(*n))
+                                .cloned()
+                                .collect();
+                            if unconfigured.is_empty() {
+                                (None, None, Vec::new(), 0, 0)
+                            } else {
+                                let now_mono = self.clock.now_mono();
+                                let cache = self.network_eval_cache.read().await;
+                                let has_fresh_match = sched.network.iter().any(|net_name| {
+                                    networks_file.networks.get(net_name).is_some_and(|entry| {
+                                        cache.entries.get(net_name).is_some_and(
+                                            |(checked_at, cached_entry, cached_res)| {
+                                                cached_entry == entry
+                                                    && now_mono.saturating_duration_since(*checked_at)
+                                                        < NETWORK_EVAL_CACHE_TTL
+                                                    && cached_res.matched
+                                            },
+                                        )
+                                    })
+                                });
+                                let status = if has_fresh_match {
+                                    Some(ScheduleNetworkStatus::Matched)
+                                } else {
+                                    Some(ScheduleNetworkStatus::Unconfigured)
+                                };
+                                (status, None, unconfigured, 0, 0)
+                            }
+                        }
                     } else {
                         (None, None, Vec::new(), 0, 0)
                     };
@@ -357,7 +414,7 @@ impl AutorunEngine {
                     continue;
                 }
 
-                if has_active_autorun {
+                if include_healthy_and_probe && has_active_autorun {
                     let latest_run = self
                         .store
                         .latest_run_for_workflow(&ws.id, &wf_name)

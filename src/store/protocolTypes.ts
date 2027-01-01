@@ -1310,6 +1310,10 @@ export type RunEvent =
       data: { workspace_id: string; panel_name: string };
     }
   | {
+      event: "widget_updated";
+      data: { workspace_id: string; widget_id?: string | null };
+    }
+  | {
       event: "service_status_changed";
       data: { workspace_id: string; service_id: string };
     };
@@ -1851,4 +1855,73 @@ export interface DismissKnowledgeGapResult {
   dismissed: boolean;
   gap_key: string;
   feedback_resolved: number;
+}
+
+export type WidgetTone = "neutral" | "info" | "accent" | "success" | "up" | "warn" | "danger";
+export type WidgetHealthState = "ok" | "warn" | "error" | "unknown";
+export type WidgetTemplateKind = "list" | "metrics" | "status" | "text";
+
+export interface WidgetRefreshBinding {
+  name: string;
+  input?: Record<string, unknown>;
+}
+
+export interface WidgetListItem {
+  id?: string;
+  title: string;
+  subtitle?: string;
+  trailing?: string;
+  badge?: string;
+  tone?: WidgetTone;
+  url?: string;
+}
+
+export interface WidgetMetricItem {
+  label: string;
+  value: string;
+  delta?: string;
+  hint?: string;
+  tone?: WidgetTone;
+  sparkline?: number[];
+  url?: string;
+}
+
+export interface WidgetStatusItem {
+  label: string;
+  state: WidgetHealthState;
+  detail?: string;
+  checkedAt?: string;
+  url?: string;
+}
+
+export interface WidgetCardSpec {
+  template: WidgetTemplateKind;
+  title: string;
+  subtitle?: string;
+  icon?: string;
+  tone?: WidgetTone;
+  badge?: string;
+  url?: string;
+  staleAfter?: string;
+  refreshWorkflow?: WidgetRefreshBinding;
+  items?: WidgetListItem[];
+  emptyText?: string;
+  metrics?: WidgetMetricItem[];
+  statuses?: WidgetStatusItem[];
+  summary?: string;
+  headline?: string;
+  body?: string;
+  bullets?: string[];
+  footer?: string;
+}
+
+export interface WidgetCardRecord {
+  workspaceId: string;
+  workspaceName?: string | null;
+  widgetId: string;
+  compositeId: string;
+  spec: WidgetCardSpec;
+  staleAfterMs?: number | null;
+  createdAt: string;
+  updatedAt: string;
 }

@@ -1,5 +1,6 @@
 import { computed, linkedSignal, signal, Text, View } from "nsh";
 import { getLangPref, getThemePref, L, type LangPref, setLangPref, setThemePref, type ThemePref } from "../../lib/i18n";
+import { since } from "../../lib/time";
 import {
   type DefaultEditorMode,
   type DefaultHomeTab,
@@ -38,6 +39,7 @@ import {
   updateNotificationPrefs,
   updateUpdatePrefs,
 } from "../../lib/preferences";
+import type { WidgetCardRecord } from "../../store/types";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import {
   Badge,
@@ -593,6 +595,30 @@ export function CustomizeSettingsTab(props: {
   onNewPreset: () => void;
   onEditPreset: (preset: QuickRunPreset) => void;
 }) {
+  const store = useWorkbenchStore();
+
+  const isWidgetCardStale = (card: WidgetCardRecord): boolean => {
+    if (!card.staleAfterMs || card.staleAfterMs <= 0) return false;
+    const updatedMs = Date.parse(card.updatedAt);
+    if (!Number.isFinite(updatedMs)) return false;
+    return Date.now() - updatedMs > card.staleAfterMs;
+  };
+
+  const handleRemoveWidgetCard = async (card: WidgetCardRecord) => {
+    const confirmed = await confirmDestructiveAction({
+      title: L(
+        `Remove widget card "${card.spec.title}"?`,
+        `移除桌面小组件卡片“${card.spec.title}”？`,
+      ),
+      description: L(
+        `Removes card "${card.compositeId}" from macOS WidgetKit custom cards.`,
+        `将从 macOS 桌面小组件可选卡片中移除“${card.compositeId}”，后续工作流运行可重新生成。`,
+      ),
+      confirmLabel: L("Remove", "移除"),
+    });
+    if (!confirmed) return;
+    await store.widgets.removeCard(card.workspaceId, card.widgetId);
+  };
   const handleResetPreferences = () => {
     resetPreferences();
     pushToast({
@@ -876,6 +902,114 @@ export function CustomizeSettingsTab(props: {
                     label={L("Remove", "移除")}
                     accessibilityLabel={L(`Remove template ${tpl().name}`, `移除模板 ${tpl().name}`)}
                     onPress={() => void handleRemoveTemplate(tpl())}
+                  />
+                </View>
+              </SettingsItem>
+            )}
+          </Each>
+        </>
+      </SettingsGroup>
+
+      <SettingsGroup
+        title={L("macOS Widgets", "macOS 桌面小组件")}
+        hint={L(
+          "Add Marklet Pulse, Quick Runs, Usage & Activity, or Custom Card from macOS Notification Center or Desktop (Edit Widgets → Marklet). Workflows can publish custom cards via ctx.widgets.upsert().",
+          "可在 macOS 通知中心或桌面（编辑小组件 → Marklet）添加运行态总览、快捷触发、统计趋势及自定义业务卡片；工作流与脚本可通过 ctx.widgets.upsert() 发布自定义卡片。",
+        )}
+      >
+        <>
+          <SettingsItem first>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
+                  {L("Published Custom Cards", "已发布的自定义卡片")}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                  {store.widgets.cards().length === 0
+                    ? L("Sync snapshot and reload macOS WidgetKit timelines manually.", "同步小组件快照并通知 macOS WidgetKit 立即刷新时间线。")
+                    : L(
+                        `${store.widgets.cards().length} card(s) available to bind in macOS Widget configuration.`,
+                        `当前有 ${store.widgets.cards().length} 张卡片可在 macOS 小组件编辑界面绑定。`,
+                      )}
+                </Text>
+              </View>
+              <Button
+                size="sm"
+                variant="outline"
+                icon="refresh"
+                label={L("Refresh Widgets", "刷新小组件")}
+                loading={store.widgets.isReloading()}
+                testID="settings-widgets-reload-btn"
+                onPress={() => void store.widgets.reloadTimeline(true)}
+              />
+            </View>
+          </SettingsItem>
+
+          <If when={store.widgets.cards().length === 0}>
+            <SettingsItem first={false}>
+              <Text testID="settings-widgets-empty" style={{ fontSize: 13.5, color: colors.faint }}>
+                {L(
+                  "No custom widget cards published yet. Built-in Pulse, Quick Runs, and Usage widgets work out of the box.",
+                  "暂未发布自定义业务卡片（内置运行态总览、快捷触发与统计趋势小组件可直接添加到桌面）。",
+                )}
+              </Text>
+            </SettingsItem>
+          </If>
+
+          <Each of={store.widgets.cards()} key={(c) => c.compositeId}>
+            {(card) => (
+              <SettingsItem first={false}>
+                <View
+                  testID={`widget-card-row-${card().compositeId}`}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 10 }}
+                >
+                  <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                      <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
+                        {card().spec.title}
+                      </Text>
+                      <Badge size="sm" variant="neutral" label={card().spec.template} />
+                      <If when={Boolean(card().workspaceName?.trim() || card().workspaceId)}>
+                        <Badge
+                          size="sm"
+                          variant="info"
+                          label={card().workspaceName?.trim() || card().workspaceId}
+                        />
+                      </If>
+                      <If when={isWidgetCardStale(card())}>
+                        <Badge
+                          size="sm"
+                          variant="warn"
+                          testID={`widget-card-stale-${card().compositeId}`}
+                          label={L("Stale", "数据陈旧")}
+                        />
+                      </If>
+                    </View>
+                    <Text style={{ fontFamily: mono, fontSize: 12, color: colors.faint, numberOfLines: 1 }}>
+                      {`${card().widgetId}${card().updatedAt ? ` · ${since(card().updatedAt)}` : ""}`}
+                    </Text>
+                  </View>
+                  <If when={Boolean(card().spec.refreshWorkflow?.name)}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon="refresh"
+                      loading={store.widgets.refreshingCompositeId() === card().compositeId}
+                      testID={`widget-card-refresh-btn-${card().compositeId}`}
+                      label={L("Sync", "同步")}
+                      accessibilityLabel={L(
+                        `Sync card ${card().spec.title} via ${card().spec.refreshWorkflow!.name}`,
+                        `通过 ${card().spec.refreshWorkflow!.name} 同步卡片 ${card().spec.title}`,
+                      )}
+                      onPress={() => void store.widgets.refreshCard(card().workspaceId, card().widgetId)}
+                    />
+                  </If>
+                  <IconButton
+                    icon="trash"
+                    size="sm"
+                    testID={`widget-card-remove-btn-${card().compositeId}`}
+                    label={L(`Remove card ${card().spec.title}`, `移除卡片 ${card().spec.title}`)}
+                    onPress={() => void handleRemoveWidgetCard(card())}
                   />
                 </View>
               </SettingsItem>

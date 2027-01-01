@@ -219,6 +219,7 @@ damping   = 2 · ζ · ω₀
 | Side-effect unknown re-run confirmation | Platform `AlertDialog` (`confirmDestructiveAction`); system owns motion | System-handled |
 | `TitlebarUpdateChip` (`PageBar` update indicator & `Popover`) | Press response `press.control` (`0.97`, `spring.press`) on version/retry/restart chips and dismiss/cancel icon buttons; `Checking` / `Downloading` `Spinner` continuous rotation + `tabular-nums` percentage/meter updates without layout bounce; trigger-anchored `Popover` (`spring.control`, `scale [0.96, 1]`, glass `blur` materialize) | `160ms` opacity cross-fade and static state swaps with zero scale |
 | `AboutDialog` (`ModalDialog`) | `spring.control` modal materialization over `token("scrim")`, `press.control` on external link and update buttons | `160ms` opacity cross-fade |
+| `Settings -> Customize -> macOS Widgets` (`CustomizeSettingsTab`) | Press response `press.control` (`0.97`, `spring.press`) on Refresh Widgets / card Sync / Delete controls; `Spinner` active loading state in-place without row height bounce; destructive card removal confirmation via system `AlertDialog` | `150ms` opacity/fill transitions with zero scale |
 
 ---
 

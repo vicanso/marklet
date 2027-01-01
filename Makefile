@@ -51,7 +51,7 @@ CARGO_VERSION := $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | hea
 VERSION ?= $(CARGO_VERSION)
 NORM_VERSION := $(patsubst v%,%,$(strip $(VERSION)))
 
-.PHONY: help dev dev-isolated example-db check test test-rust test-ui test-native build cli daemon bundle-app bundle bloat bench sync-version bump tag release nightly clean
+.PHONY: help dev dev-isolated example-db check test test-rust test-ui test-native build cli daemon widgets-macos bundle-app bundle bloat bench sync-version bump tag release nightly clean
 
 help:
 	@printf "Marklet Makefile (host target: %s, version: %s)\n\n" "$(TARGET)" "$(NORM_VERSION)"
@@ -132,8 +132,14 @@ cli:
 daemon:
 	MARKLET_ENV=dev MARKLET_HOME="$(DEV_HOME)" MARKLET_PORT="$(DEV_PORT)" cargo run -p marklet-cli $(CARGO_OFFLINE_FLAG) -- serve --port $(DEV_PORT)
 
+widgets-macos:
+	./scripts/build-macos-widgets.sh $(if $(strip $(ARCH)),--arch "$(ARCH)",)
+
 bundle-app:
 	@mkdir -p $(OUT_DIR)
+	@if [ "$(TARGET)" = "macos" ]; then \
+		./scripts/build-macos-widgets.sh $(if $(strip $(ARCH)),--arch "$(ARCH)",); \
+	fi
 	@cargo_home="$${CARGO_HOME:-$$HOME/.cargo}"; \
 	rustup_home="$${RUSTUP_HOME:-$$HOME/.rustup}"; \
 	RUSTFLAGS="--remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$$cargo_home=/cargo --remap-path-prefix=$$rustup_home=/rustup $(RELEASE_RUSTFLAGS) $${RUSTFLAGS:-}" \
@@ -148,7 +154,11 @@ bundle-app:
 		fi; \
 		sign_id="$${SIGN:-}"; \
 		if [ -z "$$sign_id" ]; then sign_id="-"; fi; \
-		codesign --force --deep --sign "$$sign_id" "$(OUT_DIR)/Marklet.app"; \
+		if [ -d "$(OUT_DIR)/Marklet.app/Contents/PlugIns/MarkletWidgets.appex" ]; then \
+			codesign --force --sign "$$sign_id" --entitlements "macos/MarkletWidgets/MarkletWidgets.entitlements" "$(OUT_DIR)/Marklet.app/Contents/PlugIns/MarkletWidgets.appex"; \
+		fi; \
+		codesign --force --sign "$$sign_id" "$(OUT_DIR)/Marklet.app"; \
+		codesign --verify --deep --strict "$(OUT_DIR)/Marklet.app"; \
 	fi
 
 bundle:

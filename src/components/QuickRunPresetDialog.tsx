@@ -155,8 +155,10 @@ export function QuickRunPresetDialog(props: QuickRunPresetDialogProps) {
       id: props.initial?.id,
       title: trimmedTitle,
       workflow: wfName,
+      workspace: props.initial?.workspace ?? (store.workspaces.activeWorkspaceId() || undefined),
       input: payload,
       pinned: pinned(),
+      useClipboard: props.initial?.useClipboard,
     });
     pushToast({
       title: props.initial

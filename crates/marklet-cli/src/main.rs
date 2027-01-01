@@ -20,7 +20,8 @@ use commands::{
     cmd_approve, cmd_check, cmd_export, cmd_hub_agents, cmd_hub_allow, cmd_hub_revoke,
     cmd_human_input, cmd_identity_init, cmd_identity_show, cmd_import, cmd_index,
     cmd_migrate_jobs, cmd_relay, cmd_runs, cmd_schema, cmd_serve, cmd_sessions, cmd_test,
-    cmd_trace, cmd_types,
+    cmd_trace, cmd_types, cmd_widget_list, cmd_widget_reload, cmd_widget_remove,
+    cmd_widget_upsert,
 };
 use eval_cmd::cmd_eval;
 use evolve_cmd::{
@@ -281,6 +282,40 @@ enum Commands {
         #[command(subcommand)]
         action: HubCommands,
     },
+    /// Manage macOS custom widget cards (`ctx.widgets`) and refresh widget timelines
+    Widget {
+        #[command(subcommand)]
+        action: WidgetCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum WidgetCommands {
+    /// List published custom widget cards
+    List {
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Publish or update a custom widget card from a JSON file (or `-` for stdin)
+    Upsert {
+        widget_id: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a custom widget card
+    Remove {
+        widget_id: String,
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+    /// Rebuild the widget snapshot and notify macOS WidgetKit timelines
+    Reload,
 }
 
 #[derive(Subcommand)]
@@ -597,6 +632,20 @@ async fn main() {
                 json,
             } => cmd_hub_agents(hub_url, admin_token, json).await,
         },
+        Commands::Widget { action } => match action {
+            WidgetCommands::List { workspace, json } => cmd_widget_list(workspace, json).await,
+            WidgetCommands::Upsert {
+                widget_id,
+                file,
+                workspace,
+                json,
+            } => cmd_widget_upsert(&widget_id, &file, workspace, json).await,
+            WidgetCommands::Remove {
+                widget_id,
+                workspace,
+            } => cmd_widget_remove(&widget_id, workspace).await,
+            WidgetCommands::Reload => cmd_widget_reload().await,
+        },
     };
 
     if let Err(err) = res {
@@ -730,6 +779,25 @@ mod tests {
                     json: true,
                     ..
                 }
+            }
+        ));
+
+        let w_up = Cli::try_parse_from([
+            "marklet",
+            "widget",
+            "upsert",
+            "todos",
+            "--file",
+            "card.json",
+            "--workspace",
+            "starter",
+            "--json",
+        ])
+        .expect("parse widget upsert");
+        assert!(matches!(
+            w_up.command,
+            Commands::Widget {
+                action: WidgetCommands::Upsert { json: true, .. }
             }
         ));
     }

@@ -97,7 +97,7 @@ impl DaemonState {
         workspace_id: Option<&str>,
     ) -> Result<StatsOverview, String> {
         let norm_range = match range {
-            "today" | "7d" | "30d" | "all" => range,
+            "24h" | "today" | "7d" | "30d" | "all" => range,
             _ => "7d",
         };
         let ws_filter = workspace_id
@@ -110,6 +110,7 @@ impl DaemonState {
         };
 
         let since_iso: Option<String> = match norm_range {
+            "24h" => Some((Utc::now() - ChronoDuration::hours(24)).to_rfc3339()),
             "today" => Local::now()
                 .date_naive()
                 .and_hms_opt(0, 0, 0)

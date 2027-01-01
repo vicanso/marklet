@@ -12,6 +12,7 @@ pub mod shell_env;
 pub mod store;
 pub mod supervisor;
 pub mod testing;
+pub mod widgets;
 
 pub fn engine_version() -> &'static str {
     env!("CARGO_PKG_VERSION")

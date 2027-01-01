@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -21,6 +21,37 @@ use serde_json::{json, Value};
 static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static ENGINE_HANDLE: OnceLock<tokio::sync::Mutex<Option<NativeEngineHandle>>> = OnceLock::new();
 static UI_VISIBLE: AtomicBool = AtomicBool::new(true);
+static WIDGET_RELOAD_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(has_macos_widgetkit)]
+unsafe extern "C" {
+    fn marklet_widgetkit_reload_all();
+}
+
+fn reload_macos_widgets_native() -> bool {
+    #[cfg(has_macos_widgetkit)]
+    {
+        unsafe { marklet_widgetkit_reload_all() };
+        true
+    }
+    #[cfg(not(has_macos_widgetkit))]
+    {
+        false
+    }
+}
+
+fn schedule_macos_widget_reload() {
+    #[cfg(has_macos_widgetkit)]
+    {
+        let seq = WIDGET_RELOAD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        tokio_rt().spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            if WIDGET_RELOAD_GEN.load(Ordering::SeqCst) == seq {
+                let _ = tokio::task::spawn_blocking(reload_macos_widgets_native).await;
+            }
+        });
+    }
+}
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -138,6 +169,12 @@ impl MarkletNative {
             let _ = marklet_core::registry::evict_idle_sandbox_runtimes();
             marklet_core::memory::reclaim_process_memory();
         }
+    }
+
+    /// Requests macOS WidgetKit to reload all Marklet widget timelines (`false` on non-macOS targets).
+    pub fn reload_widgets() -> bool {
+        let _ = WIDGET_RELOAD_GEN.fetch_add(1, Ordering::SeqCst);
+        reload_macos_widgets_native()
     }
 
     /// Dispatches a REST API request (`GET`, `POST`, `PUT`, `DELETE`) against the local
@@ -545,6 +582,9 @@ async fn run_event_forwarder(
                         evt_res = rx.recv() => {
                             match evt_res {
                                 Ok(evt) => {
+                                    if matches!(evt, RunEvent::WidgetUpdated { .. }) {
+                                        schedule_macos_widget_reload();
+                                    }
                                     if !should_forward_event(&evt) {
                                         continue;
                                     }
@@ -628,6 +668,13 @@ async fn run_event_forwarder(
                                 buf.drain(..=nl_idx);
                                 if let Some(data) = line.strip_prefix("data:") {
                                     let trimmed = data.trim();
+                                    if trimmed.contains("\"widget_updated\"") {
+                                        if let Ok(RunEvent::WidgetUpdated { .. }) =
+                                            serde_json::from_str::<RunEvent>(trimmed)
+                                        {
+                                            schedule_macos_widget_reload();
+                                        }
+                                    }
                                     if trimmed.is_empty() || !should_forward_sse_json(trimmed) {
                                         continue;
                                     }

@@ -274,6 +274,21 @@ package_macos() {
   fi
   verify_universal_archs "$bin_path" "app binary"
 
+  local widget_appex="${APP_PATH}/Contents/PlugIns/MarkletWidgets.appex"
+  local widget_entitlements="${repo_root}/macos/MarkletWidgets/MarkletWidgets.entitlements"
+  if [ -d "$widget_appex" ]; then
+    local widget_bin="${widget_appex}/Contents/MacOS/MarkletWidgets"
+    if [ ! -f "$widget_bin" ]; then
+      echo "::error::Missing widget extension executable at ${widget_bin}" >&2
+      exit 1
+    fi
+    verify_universal_archs "$widget_bin" "widget extension binary"
+    if [ ! -f "$widget_entitlements" ]; then
+      echo "::error::Missing widget entitlements at ${widget_entitlements}" >&2
+      exit 1
+    fi
+  fi
+
   # Copy custom icon before signing so it is sealed inside the signature.
   if [ -f "${repo_root}/assets/icon.icns" ] && [ -d "${APP_PATH}/Contents/Resources" ]; then
     cp "${repo_root}/assets/icon.icns" "${APP_PATH}/Contents/Resources/AppIcon.icns"
@@ -283,9 +298,61 @@ package_macos() {
   local cert_id="$RESOLVED_CERT_ID"
 
   xattr -cr "$APP_PATH"
+
+  if [ -d "${APP_PATH}/Contents/Frameworks" ]; then
+    while IFS= read -r -d '' fw_item; do
+      codesign_with_retry \
+        --force \
+        --verbose \
+        --options runtime \
+        --timestamp \
+        --keychain "$keychain_path" \
+        --sign "$cert_id" \
+        "$fw_item"
+    done < <(find "${APP_PATH}/Contents/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0)
+  fi
+
+  if [ -d "$widget_appex" ]; then
+    if [ -d "${widget_appex}/Contents/Frameworks" ]; then
+      while IFS= read -r -d '' nested_item; do
+        codesign_with_retry \
+          --force \
+          --verbose \
+          --options runtime \
+          --timestamp \
+          --keychain "$keychain_path" \
+          --sign "$cert_id" \
+          "$nested_item"
+      done < <(find "${widget_appex}/Contents/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0)
+    fi
+    codesign_with_retry \
+      --force \
+      --verbose \
+      --options runtime \
+      --timestamp \
+      --keychain "$keychain_path" \
+      --sign "$cert_id" \
+      --entitlements "$widget_entitlements" \
+      "$widget_appex"
+  fi
+
+  if [ -d "${APP_PATH}/Contents/PlugIns" ]; then
+    while IFS= read -r -d '' other_appex; do
+      if [ "$other_appex" != "$widget_appex" ]; then
+        codesign_with_retry \
+          --force \
+          --verbose \
+          --options runtime \
+          --timestamp \
+          --keychain "$keychain_path" \
+          --sign "$cert_id" \
+          "$other_appex"
+      fi
+    done < <(find "${APP_PATH}/Contents/PlugIns" -maxdepth 1 -name "*.appex" -print0)
+  fi
+
   codesign_with_retry \
     --force \
-    --deep \
     --verbose \
     --options runtime \
     --timestamp \
@@ -293,6 +360,12 @@ package_macos() {
     --sign "$cert_id" \
     "$APP_PATH"
   codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+  if [ -d "$widget_appex" ]; then
+    if ! codesign -d --entitlements :- "$widget_appex" 2>&1 | grep -q "com.apple.security.app-sandbox"; then
+      echo "::error::Widget extension missing com.apple.security.app-sandbox entitlement after signing" >&2
+      exit 1
+    fi
+  fi
 
   if ! codesign -dvv "$APP_PATH" 2>&1 | grep -q "^Timestamp="; then
     echo "::error::No secure timestamp embedded in signed ${APP_PATH}" >&2

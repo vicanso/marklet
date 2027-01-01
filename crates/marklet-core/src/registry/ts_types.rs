@@ -150,6 +150,96 @@ interface MarkletKvStore {
   delete(key: string, opts?: { readonly scope?: "tool" | "workspace" }): Promise<void>;
 }
 
+type MarkletWidgetTone = "neutral" | "info" | "accent" | "success" | "up" | "warn" | "danger";
+type MarkletWidgetHealthState = "ok" | "warn" | "error" | "unknown";
+
+interface MarkletWidgetRefreshBinding {
+  readonly name: string;
+  readonly input?: Readonly<Record<string, unknown>>;
+}
+
+interface MarkletWidgetListItem {
+  readonly id?: string;
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly trailing?: string;
+  readonly badge?: string;
+  readonly tone?: MarkletWidgetTone;
+  readonly url?: string;
+}
+
+interface MarkletWidgetMetricItem {
+  readonly label: string;
+  readonly value: string;
+  readonly delta?: string;
+  readonly hint?: string;
+  readonly tone?: MarkletWidgetTone;
+  readonly sparkline?: readonly number[];
+  readonly url?: string;
+}
+
+interface MarkletWidgetStatusItem {
+  readonly label: string;
+  readonly state: MarkletWidgetHealthState;
+  readonly detail?: string;
+  readonly checkedAt?: string;
+  readonly url?: string;
+}
+
+interface MarkletWidgetCardBase {
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly icon?: string;
+  readonly tone?: MarkletWidgetTone;
+  readonly badge?: string;
+  readonly url?: string;
+  readonly staleAfter?: string;
+  readonly refreshWorkflow?: MarkletWidgetRefreshBinding;
+  readonly footer?: string;
+}
+
+type MarkletWidgetCardSpec =
+  | (MarkletWidgetCardBase & {
+      readonly template: "list";
+      readonly items: readonly MarkletWidgetListItem[];
+      readonly emptyText?: string;
+    })
+  | (MarkletWidgetCardBase & {
+      readonly template: "metrics";
+      readonly metrics: readonly MarkletWidgetMetricItem[];
+      readonly emptyText?: string;
+    })
+  | (MarkletWidgetCardBase & {
+      readonly template: "status";
+      readonly statuses: readonly MarkletWidgetStatusItem[];
+      readonly emptyText?: string;
+    })
+  | (MarkletWidgetCardBase & {
+      readonly template: "text";
+      readonly headline?: string;
+      readonly summary?: string;
+      readonly body?: string;
+      readonly bullets?: readonly string[];
+    });
+
+interface MarkletWidgetCardRecord {
+  readonly workspaceId: string;
+  readonly workspaceName?: string;
+  readonly widgetId: string;
+  readonly compositeId: string;
+  readonly spec: MarkletWidgetCardSpec;
+  readonly staleAfterMs?: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+interface MarkletWidgetStore {
+  upsert(id: string, spec: MarkletWidgetCardSpec): Promise<MarkletWidgetCardRecord>;
+  get(id: string): Promise<MarkletWidgetCardRecord | null>;
+  list(): Promise<MarkletWidgetCardRecord[]>;
+  remove(id: string): Promise<boolean>;
+}
+
 interface MarkletCtx {
   readonly toolName: string;
   readonly runtime: "sandbox" | "host";
@@ -163,6 +253,7 @@ interface MarkletCtx {
   readonly signal: AbortSignal;
   conn(name: "http" | string): HttpConn | SqlConn | FilesConn | KnowledgeConn;
   readonly kv: MarkletKvStore;
+  readonly widgets: MarkletWidgetStore;
 }
 
 // Web Standard Globals available in Sandbox Runtime
@@ -431,6 +522,7 @@ interface PanelCtx {
     ): Promise<boolean>;
     delete(key: string, opts?: { readonly scope?: "panel" | "workspace" }): Promise<void>;
   };
+  readonly widgets: MarkletWidgetStore;
   fetch(input: string | URL | { url: string }, init?: RequestInit): Promise<Response>;
   readonly runs: {
     list(opts?: { limit?: number; status?: string; origin?: string; includeDebug?: boolean }): Promise<

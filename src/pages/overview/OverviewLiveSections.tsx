@@ -93,10 +93,12 @@ export function OverviewServiceAlertBanner(props: {
   serviceActionId: string | null;
   onRestartService: (svc: ManagedServiceStatus) => void;
   onManageServices: () => void;
+  sectionRef?: (ref: ViewRef) => void;
 }) {
   return (
     <If when={props.crashedServices.length > 0}>
       <View
+        ref={props.sectionRef}
         testID="overview-service-alert"
         style={{
           borderRadius: corner.field + 2,
@@ -193,7 +195,9 @@ export function OverviewServiceAlertBanner(props: {
  * Triage list of pending Approval Gates and Human Input Steps sorted soonest-deadline first.
  * Each item is an Accordion collapsed by default; expanding embeds ApprovalCard / HumanInputCard + Open run.
  */
-export function OverviewNeedsMeSection() {
+export function OverviewNeedsMeSection(props: {
+  sectionRef?: (ref: ViewRef) => void;
+}) {
   const store = useWorkbenchStore();
   const openKeys = signal<string[]>([]);
   const nowMs = signal(Date.now());
@@ -322,7 +326,7 @@ export function OverviewNeedsMeSection() {
   const totalCount = () => sortedLiveEntries().length;
 
   return (
-    <View testID="overview-needs-me-section" style={{ gap: 8 }}>
+    <View ref={props.sectionRef} testID="overview-needs-me-section" style={{ gap: 8 }}>
       <View
         style={{
           flexDirection: "row",

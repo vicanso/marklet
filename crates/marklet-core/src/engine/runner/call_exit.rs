@@ -85,6 +85,34 @@ impl ToolSandboxPort for TestSandboxPortAdapter {
     fn kv_delete(&self, tool: &str, scope: KvScope, key: &str) -> Result<(), String> {
         self.0.kv_delete_scoped(tool, scope, key)
     }
+
+    fn widget_upsert(
+        &self,
+        workspace_id: &str,
+        widget_id: &str,
+        spec: &crate::widgets::WidgetCardSpec,
+    ) -> Result<crate::widgets::WidgetCardRecord, String> {
+        self.0.widget_upsert(workspace_id, widget_id, spec)
+    }
+
+    fn widget_get(
+        &self,
+        workspace_id: &str,
+        widget_id: &str,
+    ) -> Result<Option<crate::widgets::WidgetCardRecord>, String> {
+        self.0.widget_get(workspace_id, widget_id)
+    }
+
+    fn widget_list(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<crate::widgets::WidgetCardRecord>, String> {
+        self.0.widget_list(workspace_id)
+    }
+
+    fn widget_remove(&self, workspace_id: &str, widget_id: &str) -> Result<bool, String> {
+        self.0.widget_remove(workspace_id, widget_id)
+    }
 }
 
 struct EvalSandboxPortAdapter(Arc<EvalSandbox>);
@@ -119,6 +147,65 @@ impl ToolSandboxPort for EvalSandboxPortAdapter {
         self.0
             .record_sql_rows(connection.to_string(), rows.to_vec());
     }
+
+    fn widget_upsert(
+        &self,
+        workspace_id: &str,
+        widget_id: &str,
+        spec: &crate::widgets::WidgetCardSpec,
+    ) -> Result<crate::widgets::WidgetCardRecord, String> {
+        let record = self.0.widget_upsert(workspace_id, widget_id, spec)?;
+        self.0.record_intercepted_call(
+            "widgets.upsert".to_string(),
+            serde_json::json!({
+                "workspaceId": workspace_id,
+                "widgetId": widget_id,
+                "spec": serde_json::to_value(&record.spec).unwrap_or(Value::Null),
+            }),
+        );
+        Ok(record)
+    }
+
+    fn widget_get(
+        &self,
+        workspace_id: &str,
+        widget_id: &str,
+    ) -> Result<Option<crate::widgets::WidgetCardRecord>, String> {
+        self.0.widget_get(workspace_id, widget_id)
+    }
+
+    fn widget_list(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<crate::widgets::WidgetCardRecord>, String> {
+        self.0.widget_list(workspace_id)
+    }
+
+    fn widget_remove(&self, workspace_id: &str, widget_id: &str) -> Result<bool, String> {
+        let removed = self.0.widget_remove(workspace_id, widget_id)?;
+        self.0.record_intercepted_call(
+            "widgets.remove".to_string(),
+            serde_json::json!({
+                "workspaceId": workspace_id,
+                "widgetId": widget_id,
+            }),
+        );
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn make_test_sandbox_port_for_test(
+    sandbox: Arc<TestSandbox>,
+) -> Arc<dyn ToolSandboxPort> {
+    Arc::new(TestSandboxPortAdapter(sandbox))
+}
+
+#[cfg(test)]
+pub(crate) fn make_eval_sandbox_port_for_test(
+    sandbox: Arc<EvalSandbox>,
+) -> Arc<dyn ToolSandboxPort> {
+    Arc::new(EvalSandboxPortAdapter(sandbox))
 }
 
 struct RunEventStreamSink {

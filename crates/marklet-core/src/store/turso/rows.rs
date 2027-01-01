@@ -146,6 +146,15 @@ pub(super) fn row_i64(row: &Row, idx: usize) -> Result<i64, String> {
     }
 }
 
+pub(super) fn row_opt_i64(row: &Row, idx: usize) -> Result<Option<i64>, String> {
+    match row.get_value(idx).map_err(|e| e.to_string())? {
+        Value::Null => Ok(None),
+        Value::Integer(i) => Ok(Some(i)),
+        Value::Real(f) => Ok(Some(f as i64)),
+        other => Err(format!("column {idx} expected optional integer, got {other:?}")),
+    }
+}
+
 pub(super) fn row_to_workspace(row: &Row) -> Result<WorkspaceRecord, String> {
     Ok(WorkspaceRecord {
         id: row_str(row, 0)?,

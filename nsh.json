@@ -39,6 +39,21 @@
       "target"
     ]
   },
+  "macos": {
+    "extensions": [
+      {
+        "path": ".nsh/macos/MarkletWidgets.appex",
+        "entitlements": {
+          "com.apple.security.app-sandbox": true,
+          "com.apple.security.network.client": true,
+          "com.apple.security.temporary-exception.files.home-relative-path.read-only": [
+            "/.marklet/",
+            "/.marklet-dev/"
+          ]
+        }
+      }
+    ]
+  },
   "dependencies": {
     "marklet-native": {
       "path": "ext/marklet-native"

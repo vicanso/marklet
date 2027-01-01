@@ -89,6 +89,14 @@ export function createMarkletNativeDaemonAdapter(): DaemonPort {
       }
     },
 
+    reloadWidgets(): void {
+      try {
+        MarkletNative.reloadWidgets?.();
+      } catch {
+        // Ignore on headless/mocked module stubs or non-macOS targets
+      }
+    },
+
     async shutdown(): Promise<void> {
       try {
         await MarkletNative.shutdown();

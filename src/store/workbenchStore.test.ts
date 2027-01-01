@@ -4,6 +4,8 @@ import {
   flushPreferencesSave,
   getLastOverviewVisitAt,
   getUiDensity,
+  isCustomizeTabActive,
+  setCustomizeTabActive,
   setLastOverviewVisitAt,
   setUiDensity,
 } from "../lib/preferences";
@@ -1263,5 +1265,129 @@ test("dispose() preserves newer store preferencesFileSaver, restores previous sa
     setUiDensity(prevDensity);
     a.store.dispose();
     b.store.dispose();
+  }
+});
+
+test("workbenchStore routes marklet:// deep links and manages store.widgets state and reloads", async () => {
+  const { daemon, host, store } = makeTestStore({ namespace: "widgets_store_1:" });
+  daemon.seedWorkspace({ id: "ws_ops", name: "Ops Team" });
+  daemon.seedWorkflow("starter", {
+    name: "after_sale_qa",
+    title: "After Sale QA",
+    file_name: "after_sale_qa.md",
+    raw_markdown: "---\nname: after_sale_qa\nsteps: []\n---\n",
+    inputs: [],
+    diagnostics: [],
+  });
+  daemon.seedRunDetail({
+    run: {
+      trace_id: "trc_404_check",
+      session_id: "sess_1",
+      workspace_id: "starter",
+      workspace_name: "Starter",
+      workflow_name: "after_sale_qa",
+      source: "studio",
+      status: "completed",
+      input_json: {},
+      total_tokens: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      latency_ms: 10,
+      started_at: "2027-01-01T00:00:00Z",
+      finished_at: "2027-01-01T00:00:01Z",
+    },
+    steps: [],
+    approvals: [],
+    sibling_runs: [],
+  });
+  daemon.seedPanel("ws_ops", {
+    name: "ops_board",
+    file_name: "ops_board.tsx",
+    title: "Ops Board",
+    icon: "activity",
+    order: 1,
+    default_width: 340,
+    connections: [],
+    allowed_hosts: [],
+    diagnostics: [],
+    has_errors: false,
+    mounted: false,
+  });
+  daemon.seedWidgetCard({
+    workspaceId: "ws_ops",
+    workspaceName: "Ops Team",
+    widgetId: "ops-health",
+    compositeId: "ws_ops:ops-health",
+    spec: {
+      template: "status",
+      title: "Ops Health",
+      refreshWorkflow: { name: "after_sale_qa", input: {} },
+      statuses: [{ label: "API", state: "ok", detail: "Healthy" }],
+    },
+    staleAfterMs: 300_000,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+
+  try {
+    await store.boot();
+    expect(store.widgets.cards().length).toBe(1);
+    expect(store.widgets.cards()[0].compositeId).toBe("ws_ops:ops-health");
+
+    // 1. url_open -> overview with workspace switch + focus target
+    host.emit({ kind: "url_open", url: "marklet://overview?workspace=ws_ops&focus=needs-me" });
+    await wait(40);
+    expect(store.workspaces.activeWorkspaceId()).toBe("ws_ops");
+    expect(store.shell.activeSection()).toBe("overview");
+    expect(store.catalog.overviewFocusTarget()).toBe("needs-me");
+
+    // 2. url_open -> panel, workflows, runs, and settings/customize
+    host.emit({ kind: "url_open", url: "marklet://panels/ops_board?workspace=ws_ops" });
+    await wait(40);
+    expect(store.panels.activePanelName()).toBe("ops_board");
+
+    host.emit({ kind: "url_open", url: "marklet://workflows/after_sale_qa?workspace=starter" });
+    await wait(40);
+    expect(store.shell.activeSection()).toBe("workflows");
+
+    host.emit({ kind: "url_open", url: "marklet://runs/trc_404_check?workspace=starter" });
+    await wait(40);
+    expect(store.shell.activeSection()).toBe("sessions");
+
+    host.emit({ kind: "url_open", url: "marklet://settings/customize" });
+    await wait(40);
+    expect(store.shell.activeSection()).toBe("settings");
+    expect(isCustomizeTabActive()).toBe(true);
+
+    // 3. widget_updated SSE refreshes card list; reloadTimeline, refreshCard, and removeCard call daemon + native reloadWidgets
+    const reloadBefore = daemon.reloadWidgetsCalls;
+    await store.widgets.reloadTimeline(false);
+    expect(daemon.reloadWidgetsCalls).toBe(reloadBefore + 1);
+    expect(daemon.calls.some((c) => c.route === "widgets.reload")).toBe(true);
+
+    await store.widgets.refreshCard("ws_ops", "ops-health");
+    expect(daemon.reloadWidgetsCalls).toBe(reloadBefore + 2);
+    expect(daemon.calls.some((c) => c.route === "widgets.refreshCard")).toBe(true);
+
+    daemon.seedWidgetCard({
+      workspaceId: "starter",
+      workspaceName: "Starter",
+      widgetId: "daily-brief",
+      compositeId: "starter:daily-brief",
+      spec: { template: "text", title: "Daily Brief", summary: "All good" },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    daemon.emitEvent({
+      event: "widget_updated",
+      data: { workspace_id: "starter", widget_id: "daily-brief" },
+    });
+    await wait(30);
+    expect(store.widgets.cards().some((c) => c.compositeId === "starter:daily-brief")).toBe(true);
+
+    await store.widgets.removeCard("ws_ops", "ops-health");
+    expect(store.widgets.cards().some((c) => c.compositeId === "ws_ops:ops-health")).toBe(false);
+    expect(daemon.reloadWidgetsCalls).toBe(reloadBefore + 3);
+  } finally {
+    setCustomizeTabActive(false);
+    store.dispose();
   }
 });

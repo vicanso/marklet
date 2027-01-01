@@ -120,6 +120,24 @@ pub(super) const SANDBOX_BOOTSTRAP_JS: &str = r#"(function(global) {
       },
     });
 
+    const __widgets = Object.freeze({
+      async upsert(id, spec) {
+        if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+          throw new Error("widget_invalid_spec: ctx.widgets.upsert(id, spec) requires a spec object");
+        }
+        return unwrapBridge(global.__marklet_widget_upsert(String(id ?? ""), JSON.stringify(spec)));
+      },
+      async get(id) {
+        return unwrapBridge(global.__marklet_widget_get(String(id ?? "")));
+      },
+      async list() {
+        return unwrapBridge(global.__marklet_widget_list());
+      },
+      async remove(id) {
+        return Boolean(unwrapBridge(global.__marklet_widget_remove(String(id ?? ""))));
+      },
+    });
+
     const __ctx = Object.freeze({
       toolName: String(toolName || "ts_tool"),
       runtime: "sandbox",
@@ -130,6 +148,7 @@ pub(super) const SANDBOX_BOOTSTRAP_JS: &str = r#"(function(global) {
         return makeConn(String(name ?? ""));
       },
       kv: __kv,
+      widgets: __widgets,
       fetch(input, init) {
         return global.fetch(input, init);
       },

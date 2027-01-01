@@ -9,6 +9,7 @@ import {
   savePersistedSessionFilters,
   savePersistedSidebarOpen,
   savePersistedWorkspaceId,
+  setCustomizeTabActive,
   setLastOverviewVisitAt,
   setPreferencesFileSaver,
   setPreferencesResetListener,
@@ -16,7 +17,7 @@ import {
   type StatsRangePref,
   type StatsScopePref,
 } from "../lib/preferences";
-import { parseQuickTriggerUrl } from "../lib/quickTriggerUrl";
+import { parseMarkletDeepLink } from "../lib/quickTriggerUrl";
 import { isTerminalRunStatus } from "../lib/statusFormat";
 import { dismissToast, pushToast, setToastSuppressed } from "../ui";
 import { createMarkletNativeDaemonAdapter } from "./adapters/markletNativeDaemonAdapter";
@@ -52,6 +53,7 @@ import { createCatalogAndConnectionsFacet } from "./slices/catalogAndConnections
 import { createPanelsFacet } from "./slices/panelsFacet";
 import { createTrayAndRunTracker } from "./slices/trayAndRunTracker";
 import { createUpdaterFacet } from "./slices/updaterFacet";
+import { createWidgetsFacet } from "./slices/widgetsFacet";
 import { createWorkflowsQualityEvolutionFacet } from "./slices/workflowsQualityEvolutionFacet";
 import type {
   AppSection,
@@ -1252,6 +1254,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
 
       case "workspace_changed": {
         invalidationBus.scheduleWorkspaceChanged(evt.data.workspace_id);
+        void widgets.refresh();
         return;
       }
 
@@ -1266,6 +1269,11 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
 
       case "panel_disposed": {
         panels.handlePanelDisposed(evt.data.workspace_id, evt.data.panel_name);
+        return;
+      }
+
+      case "widget_updated": {
+        void widgets.refresh();
         return;
       }
 
@@ -1335,15 +1343,10 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
       return;
     }
     if (ev.kind === "url_open") {
-      const parsed = parseQuickTriggerUrl(ev.url);
+      const parsed = parseMarkletDeepLink(ev.url);
       if (!parsed) return;
       revealMainWindow();
-      void openQuickRunModal({
-        workflow: parsed.workflow,
-        workspace: parsed.workspace,
-        input: parsed.input,
-        autoFillClipboard: parsed.clipboard,
-      });
+      void handleParsedDeepLink(parsed);
       return;
     }
     if (ev.kind === "notification_press") {
@@ -1391,6 +1394,73 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
     prepareForRestart: flushAndStopDaemon,
     isDisposed: () => disposed,
   });
+
+  const widgets = createWidgetsFacet({ daemon });
+
+  const handleParsedDeepLink = async (parsed: NonNullable<ReturnType<typeof parseMarkletDeepLink>>) => {
+    const switchWsIfRegistered = async (wsId: string | null) => {
+      if (!wsId) return;
+      if (untracked(workspaces).some((w) => w.id === wsId) && wsId !== untracked(activeWorkspaceId)) {
+        await selectWorkspace(wsId);
+      }
+    };
+
+    switch (parsed.kind) {
+      case "quick_run": {
+        await openQuickRunModal({
+          workflow: parsed.params.workflow,
+          workspace: parsed.params.workspace,
+          input: parsed.params.input,
+          autoFillClipboard: parsed.params.clipboard,
+        });
+        return;
+      }
+      case "overview": {
+        await switchWsIfRegistered(parsed.workspace);
+        if (parsed.focus) {
+          catalog.setOverviewFocusTarget(parsed.focus);
+        }
+        selectSection("overview");
+        return;
+      }
+      case "runs": {
+        await switchWsIfRegistered(parsed.workspace);
+        if (parsed.traceId) {
+          await openRunDetail(parsed.traceId);
+        } else {
+          selectSection("sessions");
+        }
+        return;
+      }
+      case "workflows": {
+        if (parsed.workflow) {
+          await openWorkflowEditor(parsed.workflow, parsed.workspace ?? undefined);
+        } else {
+          await switchWsIfRegistered(parsed.workspace);
+          selectSection("workflows");
+        }
+        return;
+      }
+      case "panel": {
+        await switchWsIfRegistered(parsed.workspace);
+        if (!panels.isPanelCapableSection(untracked(activeSection))) {
+          selectSection("overview");
+        }
+        await panels.openOrFocusPanel(parsed.panelName, parsed.workspace ?? untracked(activeWorkspaceId));
+        return;
+      }
+      case "settings": {
+        if (parsed.tab === "customize") {
+          setCustomizeTabActive(true);
+        } else {
+          setCustomizeTabActive(false);
+          settingsTab.set(parsed.tab);
+        }
+        selectSection("settings");
+        return;
+      }
+    }
+  };
 
   // ── Bootstrap ──
   const boot = async () => {
@@ -1501,6 +1571,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
           catalog.refreshNodeIdentity(),
           catalog.refreshStorageStats(),
           panels.fetchMarkletEnvDts(),
+          widgets.refresh(),
         ]);
         const activeStats = untracked(catalog.statsOverview);
         if (activeStats?.active_runs) {
@@ -1780,6 +1851,7 @@ export function createWorkbenchStore(opts: WorkbenchStoreOptions = {}) {
 
     panels,
     updater,
+    widgets,
   };
 }
 

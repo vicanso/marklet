@@ -224,12 +224,20 @@ pub struct QuickRunPresetConfig {
     pub id: String,
     pub title: String,
     pub workflow: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     #[serde(default = "default_empty_object")]
     pub input: serde_json::Value,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_clipboard: bool,
     #[serde(default)]
     pub created_at: String,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Saved reusable workflow template entry persisted in `config/preferences.yaml`.
@@ -432,6 +440,12 @@ impl UserPreferencesFile {
             .collect();
 
         for preset in &mut self.quick_run_presets {
+            preset.workspace = preset
+                .workspace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if !preset.input.is_object() {
                 preset.input = default_empty_object();
             }
@@ -611,8 +625,10 @@ mod tests {
             id: "preset_1".to_string(),
             title: "Check QA".to_string(),
             workflow: "after_sale_qa".to_string(),
+            workspace: None,
             input: serde_json::json!({"question": "hi"}),
             pinned: true,
+            use_clipboard: false,
             created_at: "2026-12-03T00:00:00Z".to_string(),
         });
         let (saved, path) = save_preferences(dir.path(), &modified).unwrap();

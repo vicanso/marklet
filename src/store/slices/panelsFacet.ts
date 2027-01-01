@@ -882,6 +882,24 @@ export function createPanelsFacet(deps: PanelsFacetDeps) {
     inFlightReloads.clear();
   };
 
+  const openOrFocusPanel = async (
+    panelName: string,
+    wsId: string = untracked(deps.getActiveWorkspaceId),
+  ): Promise<void> => {
+    if (!wsId || !panelName) return;
+    if (!panelsByWorkspace()[wsId]) {
+      await refresh(wsId);
+    }
+    if (isDetached(panelName, wsId)) {
+      await focusDetached(wsId, panelName);
+      return;
+    }
+    autoCollapsed.set(false);
+    columnOpen.set(true);
+    savePersistedPanelColumnOpen(true);
+    await selectTab(panelName, wsId);
+  };
+
   return {
     panelsForActiveWorkspace: computed(() => panelsForWorkspace(deps.getActiveWorkspaceId())),
     panels: computed(() => panelsForWorkspace(deps.getActiveWorkspaceId())),
@@ -936,6 +954,7 @@ export function createPanelsFacet(deps: PanelsFacetDeps) {
     dockAll,
     restorePersistedDetached,
     focusDetached,
+    openOrFocusPanel,
     toggleDetachedAlwaysOnTop,
     syncWorkbenchContext,
     disposeNonDetached,

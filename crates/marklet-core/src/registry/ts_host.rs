@@ -22,6 +22,7 @@ use super::ts::{
 };
 use super::ts_conn::{
     handle_conn_call, handle_conn_resolve, handle_kv_delete, handle_kv_get, handle_kv_set,
+    handle_widget_get, handle_widget_list, handle_widget_remove, handle_widget_upsert,
     SandboxBridgeDeps,
 };
 
@@ -222,6 +223,23 @@ async fn handle_bridge_connection(
                 let scope = req.get("scope").and_then(|v| v.as_str()).unwrap_or("");
                 handle_kv_delete(&deps, key, scope)
             }
+            "widget_upsert" => {
+                let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let spec_json = req
+                    .get("specJson")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("{}");
+                handle_widget_upsert(&deps, id, spec_json)
+            }
+            "widget_get" => {
+                let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                handle_widget_get(&deps, id)
+            }
+            "widget_list" => handle_widget_list(&deps),
+            "widget_remove" => {
+                let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                handle_widget_remove(&deps, id)
+            }
             other => json!({ "ok": false, "error": format!("unknown bridge op `{other}`") }).to_string(),
         }
     })
@@ -371,6 +389,7 @@ pub(super) async fn execute_ts_host_detailed(
         store: exec_ctx.store,
         sandbox: exec_ctx.sandbox,
         collector: collector.clone(),
+        widget_change_hook: exec_ctx.widget_change_hook,
         rt_handle: tokio::runtime::Handle::current(),
     });
     let mut conn_kinds_map = Map::new();
@@ -835,6 +854,24 @@ const __kv = Object.freeze({
   },
 });
 
+const __widgets = Object.freeze({
+  async upsert(id, spec) {
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      throw new Error("widget_invalid_spec: ctx.widgets.upsert(id, spec) requires a spec object");
+    }
+    return callBridge({ op: "widget_upsert", id: String(id ?? ""), specJson: JSON.stringify(spec) });
+  },
+  async get(id) {
+    return callBridge({ op: "widget_get", id: String(id ?? "") });
+  },
+  async list() {
+    return callBridge({ op: "widget_list" });
+  },
+  async remove(id) {
+    return Boolean(await callBridge({ op: "widget_remove", id: String(id ?? "") }));
+  },
+});
+
 const ac = new AbortController();
 process.on("SIGTERM", () => {
   const err = new Error("The operation was aborted");
@@ -874,6 +911,7 @@ try {
       return makeConn(name);
     },
     kv: __kv,
+    widgets: __widgets,
     fetch: (...args) => globalThis.fetch(...args),
     hash(algo, text) {
       const kind = String(algo || "").toLowerCase();

@@ -378,6 +378,20 @@ pub trait ToolSandboxPort: Send + Sync {
     fn kv_set(&self, tool: &str, key: &str, val: &Value, opts: KvSetOptions) -> Result<bool, String>;
     fn kv_delete(&self, tool: &str, scope: KvScope, key: &str) -> Result<(), String>;
 
+    fn widget_upsert(
+        &self,
+        workspace_id: &str,
+        widget_id: &str,
+        spec: &crate::widgets::WidgetCardSpec,
+    ) -> Result<crate::widgets::WidgetCardRecord, String>;
+    fn widget_get(
+        &self,
+        workspace_id: &str,
+        widget_id: &str,
+    ) -> Result<Option<crate::widgets::WidgetCardRecord>, String>;
+    fn widget_list(&self, workspace_id: &str) -> Result<Vec<crate::widgets::WidgetCardRecord>, String>;
+    fn widget_remove(&self, workspace_id: &str, widget_id: &str) -> Result<bool, String>;
+
     /// `Eval Suite` write barrier for `TypeScript Tool` `ctx.conn(...)` mutations.
     fn intercept_connection_write(&self, _qualified_op: String, _redacted_args: Value) -> bool {
         false

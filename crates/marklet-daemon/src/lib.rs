@@ -16,6 +16,7 @@ mod state_panels;
 mod state_recovery;
 mod state_registry;
 mod state_runs_and_services;
+mod state_widgets;
 mod state_workflows;
 mod supervisor_host;
 mod types;
@@ -56,6 +57,11 @@ pub use relay::{
 };
 
 pub use state_panels::{DaemonPanelEntry, PanelSourceResponse};
+pub use state_widgets::{
+    WidgetDailyPoint, WidgetNeedsMeItem, WidgetProblemItem, WidgetPulseSection,
+    WidgetQuickRunItem, WidgetRunItem, WidgetSnapshotPayload, WidgetUsageSlice,
+    WidgetWorkspaceSummary,
+};
 pub use types::{
     default_daemon_port, DaemonConfig, DaemonDiscovery, EvolveWorkflowRequest,
     EvolveWorkflowResponse, HealthyAutorunItem, ManagedServicesOverview, ModelUsageStats,
@@ -114,6 +120,8 @@ pub struct DaemonState {
     pub(crate) active_panel_workbench:
         RwLock<HashMap<String, marklet_core::panels::PanelWorkbenchState>>,
     pub(crate) _panel_events_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub(crate) widget_sync_notify: Arc<tokio::sync::Notify>,
+    pub(crate) _widget_sync_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 /// Binds and spawns the daemon HTTP/SSE server, writing `daemon.json` discovery metadata.
@@ -154,6 +162,7 @@ pub async fn start_http_server(
     if let Ok(json_str) = serde_json::to_string_pretty(&discovery) {
         let _ = std::fs::write(&discovery_path, json_str);
     }
+    state.notify_widget_snapshot_dirty();
 
     let router = routes::router(state);
     let handle = tokio::spawn(async move {

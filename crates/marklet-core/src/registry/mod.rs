@@ -141,6 +141,7 @@ pub struct ToolRegistryBuilder {
     store: Option<Arc<TursoStore>>,
     models: BTreeMap<String, ModelConfig>,
     a2a_client: Option<Arc<self::a2a::HybridA2AClient>>,
+    widget_change_hook: Option<Arc<dyn Fn(&str, Option<&str>) + Send + Sync>>,
 }
 
 impl ToolRegistryBuilder {
@@ -177,6 +178,14 @@ impl ToolRegistryBuilder {
         self
     }
 
+    pub fn widget_change_hook(
+        mut self,
+        hook: Arc<dyn Fn(&str, Option<&str>) + Send + Sync>,
+    ) -> Self {
+        self.widget_change_hook = Some(hook);
+        self
+    }
+
     pub fn build(self) -> ToolRegistry {
         crate::ensure_tls_provider();
         let workspace_id = self
@@ -202,6 +211,7 @@ impl ToolRegistryBuilder {
             sandbox_allowed_hosts: RwLock::new(Vec::new()),
             mcp_pool: Arc::new(McpPool::new()),
             a2a_pool,
+            widget_change_hook: self.widget_change_hook,
             http_client: ts_http::shared_http_client(),
             rebuild_lock: AsyncMutex::new(()),
         }
@@ -221,6 +231,7 @@ pub struct ToolRegistry {
     sandbox_allowed_hosts: RwLock<Vec<String>>,
     mcp_pool: Arc<McpPool>,
     a2a_pool: Arc<A2aPeerPool>,
+    widget_change_hook: Option<Arc<dyn Fn(&str, Option<&str>) + Send + Sync>>,
     http_client: reqwest::Client,
     rebuild_lock: AsyncMutex<()>,
 }
@@ -240,6 +251,7 @@ impl ToolRegistry {
             store: None,
             models: BTreeMap::new(),
             a2a_client: None,
+            widget_change_hook: None,
         }
     }
 
@@ -1305,6 +1317,7 @@ impl ToolRegistry {
                         sandbox: ctx.sandbox,
                         run_meta: ctx.run_meta,
                         collector: collector.clone(),
+                        widget_change_hook: self.widget_change_hook.clone(),
                         stream_sink: ctx.stream_sink,
                         cancel_token: ctx.cancel_token,
                     },

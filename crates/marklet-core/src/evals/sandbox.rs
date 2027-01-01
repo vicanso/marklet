@@ -11,6 +11,7 @@ use crate::engine::conversation::{
 };
 use crate::store::turso::tool_kv::{InMemoryKvOverlay, KvScope, KvSetOptions};
 use crate::testing::TestConversationTurn;
+use crate::widgets::{InMemoryWidgetOverlay, WidgetCardRecord, WidgetCardSpec};
 
 use super::types::{EvalCase, EvalInterceptedCall};
 
@@ -23,6 +24,7 @@ pub struct EvalSandbox {
     suite_tokens: Arc<AtomicU64>,
     max_tokens: Option<u64>,
     kv_overlay: Mutex<InMemoryKvOverlay>,
+    widget_overlay: Mutex<InMemoryWidgetOverlay>,
     conversation_turns: Mutex<HashMap<(String, String), Vec<ConversationTurnView>>>,
     conversation_summaries: Mutex<HashMap<(String, String), String>>,
 }
@@ -43,6 +45,7 @@ impl EvalSandbox {
             suite_tokens,
             max_tokens,
             kv_overlay: Mutex::new(InMemoryKvOverlay::default()),
+            widget_overlay: Mutex::new(InMemoryWidgetOverlay::default()),
             conversation_turns: Mutex::new(HashMap::new()),
             conversation_summaries: Mutex::new(HashMap::new()),
         }
@@ -83,6 +86,43 @@ impl EvalSandbox {
             .lock()
             .expect("eval kv_overlay mutex")
             .delete(tool_name, scope, key)
+    }
+
+    pub fn widget_upsert(
+        &self,
+        workspace_id: &str,
+        widget_id: &str,
+        spec: &WidgetCardSpec,
+    ) -> Result<WidgetCardRecord, String> {
+        self.widget_overlay
+            .lock()
+            .expect("eval widget_overlay mutex")
+            .upsert(workspace_id, widget_id, spec.clone())
+    }
+
+    pub fn widget_get(
+        &self,
+        workspace_id: &str,
+        widget_id: &str,
+    ) -> Result<Option<WidgetCardRecord>, String> {
+        self.widget_overlay
+            .lock()
+            .expect("eval widget_overlay mutex")
+            .get(workspace_id, widget_id)
+    }
+
+    pub fn widget_list(&self, workspace_id: &str) -> Result<Vec<WidgetCardRecord>, String> {
+        self.widget_overlay
+            .lock()
+            .expect("eval widget_overlay mutex")
+            .list(workspace_id)
+    }
+
+    pub fn widget_remove(&self, workspace_id: &str, widget_id: &str) -> Result<bool, String> {
+        self.widget_overlay
+            .lock()
+            .expect("eval widget_overlay mutex")
+            .remove(workspace_id, widget_id)
     }
 
     pub fn get_input(&self, workflow_name: &str, depth: usize, step_id: &str) -> Option<Value> {

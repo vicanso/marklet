@@ -526,7 +526,8 @@ pub(super) async fn start_run(
                 | RunEvent::WorkspaceChanged { .. }
                 | RunEvent::PanelUpdated { .. }
                 | RunEvent::PanelDisposed { .. }
-                | RunEvent::ServiceStatusChanged { .. } => false,
+                | RunEvent::ServiceStatusChanged { .. }
+                | RunEvent::WidgetUpdated { .. } => false,
             };
             if !matches {
                 return None;

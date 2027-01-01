@@ -2,7 +2,7 @@ import { expect, test } from "nsh/test";
 import type { MenuItem } from "nsh/desktop";
 import { computeEffectiveRunMetrics } from "../components/RunExecutionView";
 import { getLangPref, setLangPref } from "../lib/i18n";
-import { parseQuickTriggerUrl } from "../lib/quickTriggerUrl";
+import { parseMarkletDeepLink, parseQuickTriggerUrl } from "../lib/quickTriggerUrl";
 import { isValidShortcutChord } from "../pages/settings/GeneralAndCustomizeTabs";
 import { cleanSingleLinePreview, formatCompactTokens, formatExternalActorLabel, formatIntComma, formatTokenUsageParts, isExternalActor, localizeOriginKind, resolveWorkspaceName } from "../lib/statusFormat";
 import { formatLocalClock } from "../lib/time";
@@ -1807,4 +1807,60 @@ test("buildTrayDescriptor includes bilingual Update Available item when availabl
   } finally {
     setLangPref(prevLang);
   }
+});
+
+test("parseMarkletDeepLink parses overview, runs, workflows, panel, settings, and quick_run deep links safely", () => {
+  expect(parseMarkletDeepLink("marklet://overview?workspace=ops&focus=needs-me")).toEqual({
+    kind: "overview",
+    workspace: "ops",
+    focus: "needs-me",
+  });
+  expect(parseMarkletDeepLink("marklet://overview?focus=problems")).toEqual({
+    kind: "overview",
+    workspace: null,
+    focus: "problems",
+  });
+  expect(parseMarkletDeepLink("marklet://overview?focus=services")).toEqual({
+    kind: "overview",
+    workspace: null,
+    focus: "services",
+  });
+  expect(parseMarkletDeepLink("marklet://overview?focus=invalid")).toEqual({
+    kind: "overview",
+    workspace: null,
+    focus: null,
+  });
+
+  expect(parseMarkletDeepLink("marklet://runs/trc_123?workspace=ops")).toEqual({
+    kind: "runs",
+    traceId: "trc_123",
+    workspace: "ops",
+  });
+  expect(parseMarkletDeepLink("marklet://workflows/daily_digest?workspace=ops")).toEqual({
+    kind: "workflows",
+    workflow: "daily_digest",
+    workspace: "ops",
+  });
+  expect(parseMarkletDeepLink("marklet://panels/ops_board?workspace=ops")).toEqual({
+    kind: "panel",
+    panelName: "ops_board",
+    workspace: "ops",
+  });
+  expect(parseMarkletDeepLink("marklet://settings/customize")).toEqual({
+    kind: "settings",
+    tab: "customize",
+  });
+  expect(parseMarkletDeepLink("marklet://settings/unknown_tab")).toEqual({
+    kind: "settings",
+    tab: "general",
+  });
+
+  // Legacy quick-trigger helper keeps matching only run/workflow links
+  expect(parseQuickTriggerUrl("marklet://overview?focus=needs-me")).toBeNull();
+  expect(parseQuickTriggerUrl("marklet://run/daily_digest?workspace=ops&clipboard=1")).toEqual({
+    workflow: "daily_digest",
+    workspace: "ops",
+    input: null,
+    clipboard: true,
+  });
 });

@@ -7,6 +7,7 @@ mod networks;
 mod panels;
 mod registry_and_secrets;
 mod runs_and_schedules;
+mod widgets;
 mod workspaces_and_workflows;
 
 use std::sync::Arc;
@@ -66,6 +67,11 @@ use runs_and_schedules::{
     preview_schedule_route, restart_service_route, save_schedules_yaml_route, start_run,
     start_service_route, stop_service_route, submit_human_input, toggle_service_route,
     upload_attachment_route, upsert_service_route, webhook_trigger_route,
+};
+use widgets::{
+    delete_widget_card_route, get_widget_card_route, get_widget_snapshot_route,
+    list_widgets_route, refresh_widget_card_route, reload_widgets_route, run_widget_preset_route,
+    upsert_widget_card_route,
 };
 use workspaces_and_workflows::{
     create_workflow, create_workspace, delete_workflow_route, delete_workspace, events_sse,
@@ -427,6 +433,23 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             post(update_panel_viewport_route),
         )
         .route("/api/v1/panels/dispose", post(dispose_panels_route))
+        .route("/api/v1/widgets", get(list_widgets_route))
+        .route("/api/v1/widgets/snapshot", get(get_widget_snapshot_route))
+        .route("/api/v1/widgets/reload", post(reload_widgets_route))
+        .route(
+            "/api/v1/widgets/actions/run-preset",
+            post(run_widget_preset_route),
+        )
+        .route(
+            "/api/v1/widgets/actions/refresh-card",
+            post(refresh_widget_card_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/widgets/{widget_id}",
+            get(get_widget_card_route)
+                .put(upsert_widget_card_route)
+                .delete(delete_widget_card_route),
+        )
         .layer(CorsLayer::permissive())
         .with_state(state)
 }

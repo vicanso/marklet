@@ -41,6 +41,7 @@ pub struct TsExecContext {
     pub sandbox: Option<Arc<dyn ToolSandboxPort>>,
     pub run_meta: Option<ToolRunMeta>,
     pub collector: Arc<ToolCallCollector>,
+    pub widget_change_hook: Option<Arc<dyn Fn(&str, Option<&str>) + Send + Sync>>,
     pub stream_sink: Option<Arc<dyn ToolStreamSink>>,
     pub cancel_token: Option<CancellationToken>,
 }

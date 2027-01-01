@@ -18,6 +18,7 @@ use marklet_core::store::pack::{export_workspace_pack, import_workspace_pack, lo
 use marklet_core::store::starter::default_marklet_home;
 use marklet_core::store::turso::{preview_run_input, RunListFilter, TursoStore, WorkspaceRecord};
 use marklet_core::testing::{run_workspace_tests, RunWorkspaceTestsOptions};
+use marklet_core::widgets::{validate_widget_id, WidgetCardRecord, WidgetCardSpec};
 use marklet_daemon::{discover_healthy_daemon, start_http_server, DaemonConfig, DaemonState};
 use serde_json::json;
 
@@ -1264,5 +1265,243 @@ pub(super) async fn cmd_hub_agents(
             }
         );
     }
+    Ok(())
+}
+
+async fn resolve_widget_workspace_id(
+    store: Option<&TursoStore>,
+    marklet_home: &Path,
+    workspace: Option<String>,
+) -> Result<String, String> {
+    if let Some(raw) = workspace
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "all")
+    {
+        if let Some(st) = store {
+            if let Some(id) = resolve_workspace_filter_id(st, Some(raw.clone())).await? {
+                return Ok(id);
+            }
+        }
+        return Ok(raw);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let canon = cwd.canonicalize().unwrap_or(cwd);
+        if let Some(st) = store {
+            if let Some(ws) = st.get_workspace_by_path(&canon.to_string_lossy()).await? {
+                return Ok(ws.id);
+            }
+        }
+    }
+    if let Some(st) = store {
+        if let Some(first) = st.list_workspaces().await?.into_iter().next() {
+            return Ok(first.id);
+        }
+    }
+    let _ = marklet_home;
+    Ok("starter".to_string())
+}
+
+pub(super) async fn cmd_widget_list(
+    workspace: Option<String>,
+    json_out: bool,
+) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let cards: Vec<WidgetCardRecord> = if let Some(daemon) = discover_healthy_daemon(&marklet_home).await {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut endpoint = reqwest::Url::parse(&format!("{}/api/v1/widgets", daemon.url))
+            .map_err(|e| e.to_string())?;
+        if let Some(ws) = workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
+            endpoint.query_pairs_mut().append_pair("workspace_id", ws);
+        }
+        let resp = client.get(endpoint).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("daemon returned error: {txt}"));
+        }
+        let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        serde_json::from_value(val.get("cards").cloned().unwrap_or_else(|| json!([])))
+            .map_err(|e| e.to_string())?
+    } else {
+        let store = TursoStore::open(&marklet_home.join("state.db")).await?;
+        let ws_id = resolve_workspace_filter_id(&store, workspace).await?;
+        store.list_widget_cards(ws_id.as_deref()).await?
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&cards).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    if cards.is_empty() {
+        println!("No widget cards found.");
+        return Ok(());
+    }
+    println!(
+        "{:<16} {:<24} {:<10} {:<20} {}",
+        "WORKSPACE", "WIDGET_ID", "TEMPLATE", "UPDATED_AT", "TITLE"
+    );
+    for card in cards {
+        println!(
+            "{:<16} {:<24} {:<10} {:<20} {}",
+            card.workspace_id,
+            card.widget_id,
+            card.spec.template.as_str(),
+            card.updated_at,
+            card.spec.title
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn cmd_widget_upsert(
+    widget_id: &str,
+    file: &Path,
+    workspace: Option<String>,
+    json_out: bool,
+) -> Result<(), String> {
+    validate_widget_id(widget_id)?;
+    let raw = if file.as_os_str() == "-" {
+        std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?
+    } else {
+        std::fs::read_to_string(file)
+            .map_err(|e| format!("failed to read `{}`: {e}", file.display()))?
+    };
+    let spec: WidgetCardSpec =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid widget card JSON: {e}"))?;
+    let marklet_home = default_marklet_home();
+
+    let card: WidgetCardRecord = if let Some(daemon) = discover_healthy_daemon(&marklet_home).await {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let ws_id = if let Some(explicit) = workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
+            explicit.to_string()
+        } else {
+            let store = TursoStore::open(&marklet_home.join("state.db")).await?;
+            resolve_widget_workspace_id(Some(&store), &marklet_home, None).await?
+        };
+        let resp = client
+            .put(format!(
+                "{}/api/v1/workspaces/{}/widgets/{}",
+                daemon.url, ws_id, widget_id
+            ))
+            .json(&spec)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("daemon returned error: {txt}"));
+        }
+        let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        serde_json::from_value(val.get("card").cloned().unwrap_or(serde_json::Value::Null))
+            .map_err(|e| e.to_string())?
+    } else {
+        let store = TursoStore::open(&marklet_home.join("state.db")).await?;
+        let ws_id = resolve_widget_workspace_id(Some(&store), &marklet_home, workspace).await?;
+        store.upsert_widget_card(&ws_id, widget_id, spec).await?
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&card).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Upserted widget `{}` ({})",
+            card.composite_id,
+            card.spec.template.as_str()
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn cmd_widget_remove(
+    widget_id: &str,
+    workspace: Option<String>,
+) -> Result<(), String> {
+    validate_widget_id(widget_id)?;
+    let marklet_home = default_marklet_home();
+    let deleted = if let Some(daemon) = discover_healthy_daemon(&marklet_home).await {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let ws_id = if let Some(explicit) = workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
+            explicit.to_string()
+        } else {
+            let store = TursoStore::open(&marklet_home.join("state.db")).await?;
+            resolve_widget_workspace_id(Some(&store), &marklet_home, None).await?
+        };
+        let resp = client
+            .delete(format!(
+                "{}/api/v1/workspaces/{}/widgets/{}",
+                daemon.url, ws_id, widget_id
+            ))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("daemon returned error: {txt}"));
+        }
+        let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        val.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false)
+    } else {
+        let store = TursoStore::open(&marklet_home.join("state.db")).await?;
+        let ws_id = resolve_widget_workspace_id(Some(&store), &marklet_home, workspace).await?;
+        store.delete_widget_card(&ws_id, widget_id).await?
+    };
+
+    if deleted {
+        println!("Removed widget `{widget_id}`");
+    } else {
+        println!("Widget `{widget_id}` was not present");
+    }
+    Ok(())
+}
+
+pub(super) async fn cmd_widget_reload() -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let Some(daemon) = discover_healthy_daemon(&marklet_home).await else {
+        return Err("no running marklet daemon found; start `marklet serve` or open Marklet first".to_string());
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(format!("{}/api/v1/widgets/reload", daemon.url))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(format!("daemon returned error: {txt}"));
+    }
+    let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+    );
     Ok(())
 }

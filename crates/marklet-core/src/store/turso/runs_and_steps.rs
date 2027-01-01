@@ -147,6 +147,12 @@ impl TursoStore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM widget_cards WHERE workspace_id = ?1",
+            params![id],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM workspaces WHERE id = ?1", params![id])
             .await
             .map_err(|e| e.to_string())?;

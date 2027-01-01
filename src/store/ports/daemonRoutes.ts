@@ -80,6 +80,7 @@ import type {
   TriggerSkipEvent,
   UnifiedToolInfo,
   WeekStart,
+  WidgetCardRecord,
   WorkflowAutorunState,
   WorkflowDetail,
   WorkflowSummary,
@@ -339,6 +340,22 @@ export interface DaemonRouteMap {
     req: { workspaceId?: string; panelName?: string; keep_panels?: PanelSessionKeyPayload[] } | void;
     res: { ok?: boolean };
   };
+  "widgets.list": {
+    req: { workspaceId?: string } | void;
+    res: { cards: WidgetCardRecord[]; snapshot_path?: string };
+  };
+  "widgets.reload": {
+    req: void;
+    res: { ok: boolean; generated_at: string; card_count: number; snapshot_path: string };
+  };
+  "widgets.refreshCard": {
+    req: { workspaceId: string; widgetId: string };
+    res: { started: boolean; trace_id: string; status: string; card?: WidgetCardRecord };
+  };
+  "widgets.remove": {
+    req: { workspaceId: string; widgetId: string };
+    res: { deleted: boolean };
+  };
 }
 
 export type DaemonRouteKey = keyof DaemonRouteMap;
@@ -360,6 +377,7 @@ export interface DaemonPort {
   subscribe(onEvent: (event: RunEvent) => void): () => void;
   setUiVisible(visible: boolean): void;
   reclaimMemory(): void;
+  reloadWidgets(): void;
   shutdown(): Promise<void>;
 }
 
@@ -1021,6 +1039,34 @@ export function encodeDaemonRoute<K extends DaemonRouteKey>(
         },
       };
     }
+    case "widgets.list": {
+      const r = (req as DaemonRouteMap["widgets.list"]["req"]) ?? {};
+      return {
+        method: "GET",
+        path: `/api/v1/widgets${buildQuery([["workspace_id", r.workspaceId]])}`,
+      };
+    }
+    case "widgets.reload": {
+      return {
+        method: "POST",
+        path: "/api/v1/widgets/reload",
+      };
+    }
+    case "widgets.refreshCard": {
+      const r = req as DaemonRouteMap["widgets.refreshCard"]["req"];
+      return {
+        method: "POST",
+        path: "/api/v1/widgets/actions/refresh-card",
+        body: { workspace_id: r.workspaceId, widget_id: r.widgetId },
+      };
+    }
+    case "widgets.remove": {
+      const r = req as DaemonRouteMap["widgets.remove"]["req"];
+      return {
+        method: "DELETE",
+        path: `/api/v1/workspaces/${enc(r.workspaceId)}/widgets/${enc(r.widgetId)}`,
+      };
+    }
   }
 }
 
@@ -1089,6 +1135,20 @@ export function decodeDaemonRequest(
   }
   if (rest[0] === "schedules" && rest[1] === "preview" && rest.length === 2 && method === "POST") {
     return { route: "system.schedulePreview", req: { schedule: body.schedule, count: typeof body.count === "number" ? body.count : undefined } };
+  }
+  if (rest[0] === "widgets") {
+    if (rest.length === 1 && method === "GET") {
+      return { route: "widgets.list", req: query.workspace_id ? { workspaceId: query.workspace_id } : undefined };
+    }
+    if (rest.length === 2 && rest[1] === "reload" && method === "POST") {
+      return { route: "widgets.reload", req: undefined };
+    }
+    if (rest.length === 3 && rest[1] === "actions" && rest[2] === "refresh-card" && method === "POST") {
+      return {
+        route: "widgets.refreshCard",
+        req: { workspaceId: String(body.workspace_id ?? ""), widgetId: String(body.widget_id ?? "") },
+      };
+    }
   }
   if (rest[0] === "networks") {
     if (rest.length === 1 && method === "GET") return { route: "system.networksOverview", req: undefined };
@@ -1541,6 +1601,9 @@ export function decodeDaemonRequest(
       if (rest.length === 5 && rest[4] === "viewport" && method === "POST") {
         return { route: "panels.viewport", req: { workspaceId, panelName, viewport: body as unknown as PanelViewportState } };
       }
+    }
+    if (rest[2] === "widgets" && rest.length === 4 && method === "DELETE") {
+      return { route: "widgets.remove", req: { workspaceId, widgetId: rest[3] } };
     }
   }
 

@@ -16,6 +16,7 @@ use crate::engine::conversation::{
 use crate::registry::ToolRegistry;
 use crate::store::turso::tool_kv::{InMemoryKvOverlay, KvScope, KvSetOptions};
 use crate::store::turso::{TursoStore, WorkspaceRecord};
+use crate::widgets::{InMemoryWidgetOverlay, WidgetCardRecord, WidgetCardSpec};
 
 fn default_empty_obj() -> Value {
     Value::Object(serde_json::Map::new())
@@ -251,6 +252,7 @@ pub struct TestSandbox {
     approvals_triggered: Mutex<Vec<String>>,
     captured_root_context: Mutex<Option<Value>>,
     kv_overlay: Mutex<InMemoryKvOverlay>,
+    widget_overlay: Mutex<InMemoryWidgetOverlay>,
     conversation_turns: Mutex<HashMap<(String, String), Vec<ConversationTurnView>>>,
     conversation_summaries: Mutex<HashMap<(String, String), String>>,
     root_conversation_appended: Mutex<bool>,
@@ -269,6 +271,7 @@ impl TestSandbox {
             approvals_triggered: Mutex::new(Vec::new()),
             captured_root_context: Mutex::new(None),
             kv_overlay: Mutex::new(InMemoryKvOverlay::new(case.fixtures.kv.clone())),
+            widget_overlay: Mutex::new(InMemoryWidgetOverlay::default()),
             conversation_turns: Mutex::new(HashMap::new()),
             conversation_summaries: Mutex::new(HashMap::new()),
             root_conversation_appended: Mutex::new(false),
@@ -505,6 +508,43 @@ impl TestSandbox {
 
     pub fn kv_delete(&self, tool_name: &str, key: &str) -> Result<(), String> {
         self.kv_delete_scoped(tool_name, KvScope::Tool, key)
+    }
+
+    pub fn widget_upsert(
+        &self,
+        workspace_id: &str,
+        widget_id: &str,
+        spec: &WidgetCardSpec,
+    ) -> Result<WidgetCardRecord, String> {
+        self.widget_overlay
+            .lock()
+            .expect("widget_overlay mutex")
+            .upsert(workspace_id, widget_id, spec.clone())
+    }
+
+    pub fn widget_get(
+        &self,
+        workspace_id: &str,
+        widget_id: &str,
+    ) -> Result<Option<WidgetCardRecord>, String> {
+        self.widget_overlay
+            .lock()
+            .expect("widget_overlay mutex")
+            .get(workspace_id, widget_id)
+    }
+
+    pub fn widget_list(&self, workspace_id: &str) -> Result<Vec<WidgetCardRecord>, String> {
+        self.widget_overlay
+            .lock()
+            .expect("widget_overlay mutex")
+            .list(workspace_id)
+    }
+
+    pub fn widget_remove(&self, workspace_id: &str, widget_id: &str) -> Result<bool, String> {
+        self.widget_overlay
+            .lock()
+            .expect("widget_overlay mutex")
+            .remove(workspace_id, widget_id)
     }
 
     pub fn next_tool_mock(&self, tool_name: &str) -> Option<TestMockOutcome> {

@@ -88,8 +88,10 @@ export interface QuickRunPreset {
   id: string;
   title: string;
   workflow: string;
+  workspace?: string;
   input: Record<string, unknown>;
   pinned: boolean;
+  useClipboard?: boolean;
   createdAt: string;
 }
 
@@ -160,8 +162,10 @@ export interface PreferencesFilePayload {
     id: string;
     title: string;
     workflow: string;
+    workspace?: string;
     input: Record<string, unknown>;
     pinned: boolean;
+    use_clipboard?: boolean;
     created_at: string;
   }[];
   custom_templates: {
@@ -518,8 +522,10 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
       id: p.id,
       title: p.title,
       workflow: p.workflow,
+      ...(p.workspace ? { workspace: p.workspace } : {}),
       input: p.input ?? {},
       pinned: p.pinned,
+      ...(p.useClipboard ? { use_clipboard: true } : {}),
       created_at: p.createdAt,
     })),
     custom_templates: customTemplates().map((t) => ({
@@ -1100,11 +1106,17 @@ export function hydratePreferencesFromFile(
               id: item.id,
               title: item.title,
               workflow: item.workflow,
+              ...(typeof item.workspace === "string" && item.workspace.trim()
+                ? { workspace: item.workspace.trim() }
+                : {}),
               input:
                 item.input && typeof item.input === "object" && !Array.isArray(item.input)
                   ? item.input
                   : {},
               pinned: Boolean(item.pinned),
+              ...(typeof item.use_clipboard === "boolean" && item.use_clipboard
+                ? { useClipboard: true }
+                : {}),
               createdAt: typeof item.created_at === "string" ? item.created_at : "",
             })),
         );
@@ -1472,12 +1484,16 @@ export function upsertQuickRunPreset(
   preset: Omit<QuickRunPreset, "id" | "createdAt"> & { id?: string },
 ): QuickRunPreset {
   const existing = preset.id ? quickRunPresets().find((p) => p.id === preset.id) : undefined;
+  const trimmedWs = preset.workspace?.trim() || undefined;
+  const useClipboard = Boolean(preset.useClipboard);
   const saved: QuickRunPreset = {
     id: existing?.id ?? preset.id ?? makeId("preset"),
     title: preset.title.trim(),
     workflow: preset.workflow,
+    ...(trimmedWs ? { workspace: trimmedWs } : {}),
     input: { ...preset.input },
     pinned: Boolean(preset.pinned),
+    ...(useClipboard ? { useClipboard: true } : {}),
     createdAt: existing?.createdAt ?? new Date().toISOString(),
   };
   if (existing) {

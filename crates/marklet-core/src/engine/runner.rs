@@ -23,3 +23,5 @@ pub(crate) use orchestrator::execute_workflow_run_with_options;
 pub(crate) use orchestrator::{
     execute_workflow_run, execute_workflow_run_with_origin, execute_workflow_run_with_ticket,
 };
+#[cfg(test)]
+pub(crate) use call_exit::{make_eval_sandbox_port_for_test, make_test_sandbox_port_for_test};

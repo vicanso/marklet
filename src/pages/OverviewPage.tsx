@@ -56,7 +56,9 @@ export function OverviewPage() {
   const usageCostOpen = signal(false);
   const scrollY = signal(0);
   const isScrolled = computed(() => scrollY() > 2);
+  let needsMeSectionRef: ViewRef | null = null;
   let problemsSectionRef: ViewRef | null = null;
+  let servicesSectionRef: ViewRef | null = null;
 
   effect(() => {
     void store.workspaces.activeWorkspaceId();
@@ -66,10 +68,20 @@ export function OverviewPage() {
   });
 
   effect(() => {
-    if (store.catalog.overviewFocusTarget() === "problems") {
+    const focusTarget = store.catalog.overviewFocusTarget();
+    if (!focusTarget) return;
+    const targetRef =
+      focusTarget === "problems"
+        ? problemsSectionRef
+        : focusTarget === "needs-me"
+          ? needsMeSectionRef
+          : focusTarget === "services"
+            ? servicesSectionRef
+            : null;
+    if (focusTarget === "problems" || focusTarget === "needs-me" || focusTarget === "services") {
       store.catalog.setOverviewFocusTarget(null);
       queueMicrotask(() => {
-        problemsSectionRef?.reveal({ vertical: "start", animated: !reduceMotion() });
+        targetRef?.reveal({ vertical: "start", animated: !reduceMotion() });
       });
     }
   });
@@ -279,6 +291,9 @@ export function OverviewPage() {
             serviceActionId={serviceActionId()}
             onRestartService={(svc) => void handleRestartService(svc)}
             onManageServices={handleManageServices}
+            sectionRef={(r) => {
+              servicesSectionRef = r;
+            }}
           />
 
           {/* Conditional Onboarding Banner */}
@@ -287,7 +302,11 @@ export function OverviewPage() {
           </If>
 
           {/* 1. Needs me (Accordion items collapsed by default, sorted soonest deadline first) */}
-          <OverviewNeedsMeSection />
+          <OverviewNeedsMeSection
+            sectionRef={(r) => {
+              needsMeSectionRef = r;
+            }}
+          />
 
           {/* 2. Problem workflows (state-derived, 1 row per Workflow, no dismiss) */}
           <OverviewProblemWorkflowsSection

@@ -17,6 +17,7 @@ use crate::config::workspace::WorkspaceConfig;
 use crate::store::kv_engine::{kv_engine_delete, kv_engine_get, kv_engine_set};
 use crate::store::turso::tool_kv::{serialize_kv_value, validate_kv_key, KvScope, KvSetOptions};
 use crate::store::turso::TursoStore;
+use crate::widgets::WidgetCardSpec;
 
 use super::connections::files::{
     files_append_raw, files_delete_raw, files_list_raw, files_move_raw, files_read_raw,
@@ -46,6 +47,7 @@ pub struct SandboxBridgeDeps {
     pub store: Option<Arc<TursoStore>>,
     pub sandbox: Option<Arc<dyn ToolSandboxPort>>,
     pub collector: Arc<ToolCallCollector>,
+    pub widget_change_hook: Option<Arc<dyn Fn(&str, Option<&str>) + Send + Sync>>,
     pub rt_handle: tokio::runtime::Handle,
 }
 
@@ -607,7 +609,132 @@ pub(crate) fn handle_kv_delete(deps: &SandboxBridgeDeps, key: &str, scope_raw: &
     }
 }
 
-/// Register native QuickJS bridges for `ctx.conn(name)` and `ctx.kv`.
+pub(crate) fn handle_widget_upsert(
+    deps: &SandboxBridgeDeps,
+    widget_id: &str,
+    spec_json: &str,
+) -> String {
+    let spec: WidgetCardSpec = match serde_json::from_str(spec_json) {
+        Ok(s) => s,
+        Err(e) => return err_json(&format!("widget_invalid_spec: invalid widget card JSON: {e}")),
+    };
+    if let Some(sb) = &deps.sandbox {
+        return match sb.widget_upsert(&deps.workspace_id, widget_id, &spec) {
+            Ok(rec) => match serde_json::to_value(&rec) {
+                Ok(val) => ok_json(val),
+                Err(e) => err_json(&e.to_string()),
+            },
+            Err(e) => err_json(&deps.redactor.redact_str(&e)),
+        };
+    }
+    let Some(store) = &deps.store else {
+        return err_json(
+            "widget_store_unavailable: persistent widget storage requires a workspace store",
+        );
+    };
+    match deps.rt_handle.block_on(store.upsert_widget_card(
+        &deps.workspace_id,
+        widget_id,
+        spec,
+    )) {
+        Ok(rec) => {
+            if let Some(hook) = &deps.widget_change_hook {
+                hook(&deps.workspace_id, Some(&rec.widget_id));
+            }
+            match serde_json::to_value(&rec) {
+                Ok(val) => ok_json(val),
+                Err(e) => err_json(&e.to_string()),
+            }
+        }
+        Err(e) => err_json(&deps.redactor.redact_str(&e)),
+    }
+}
+
+pub(crate) fn handle_widget_get(deps: &SandboxBridgeDeps, widget_id: &str) -> String {
+    if let Some(sb) = &deps.sandbox {
+        return match sb.widget_get(&deps.workspace_id, widget_id) {
+            Ok(Some(rec)) => match serde_json::to_value(&rec) {
+                Ok(val) => ok_json(val),
+                Err(e) => err_json(&e.to_string()),
+            },
+            Ok(None) => ok_json(Value::Null),
+            Err(e) => err_json(&deps.redactor.redact_str(&e)),
+        };
+    }
+    let Some(store) = &deps.store else {
+        return err_json(
+            "widget_store_unavailable: persistent widget storage requires a workspace store",
+        );
+    };
+    match deps
+        .rt_handle
+        .block_on(store.get_widget_card(&deps.workspace_id, widget_id))
+    {
+        Ok(Some(rec)) => match serde_json::to_value(&rec) {
+            Ok(val) => ok_json(val),
+            Err(e) => err_json(&e.to_string()),
+        },
+        Ok(None) => ok_json(Value::Null),
+        Err(e) => err_json(&deps.redactor.redact_str(&e)),
+    }
+}
+
+pub(crate) fn handle_widget_list(deps: &SandboxBridgeDeps) -> String {
+    if let Some(sb) = &deps.sandbox {
+        return match sb.widget_list(&deps.workspace_id) {
+            Ok(list) => match serde_json::to_value(&list) {
+                Ok(val) => ok_json(val),
+                Err(e) => err_json(&e.to_string()),
+            },
+            Err(e) => err_json(&deps.redactor.redact_str(&e)),
+        };
+    }
+    let Some(store) = &deps.store else {
+        return err_json(
+            "widget_store_unavailable: persistent widget storage requires a workspace store",
+        );
+    };
+    match deps
+        .rt_handle
+        .block_on(store.list_widget_cards(Some(&deps.workspace_id)))
+    {
+        Ok(list) => match serde_json::to_value(&list) {
+            Ok(val) => ok_json(val),
+            Err(e) => err_json(&e.to_string()),
+        },
+        Err(e) => err_json(&deps.redactor.redact_str(&e)),
+    }
+}
+
+pub(crate) fn handle_widget_remove(deps: &SandboxBridgeDeps, widget_id: &str) -> String {
+    if let Some(sb) = &deps.sandbox {
+        return match sb.widget_remove(&deps.workspace_id, widget_id) {
+            Ok(deleted) => ok_json(Value::Bool(deleted)),
+            Err(e) => err_json(&deps.redactor.redact_str(&e)),
+        };
+    }
+    let Some(store) = &deps.store else {
+        return err_json(
+            "widget_store_unavailable: persistent widget storage requires a workspace store",
+        );
+    };
+    match deps
+        .rt_handle
+        .block_on(store.delete_widget_card(&deps.workspace_id, widget_id))
+    {
+        Ok(deleted) => {
+            if deleted {
+                if let Some(hook) = &deps.widget_change_hook {
+                    hook(&deps.workspace_id, Some(widget_id));
+                }
+            }
+            ok_json(Value::Bool(deleted))
+        }
+        Err(e) => err_json(&deps.redactor.redact_str(&e)),
+    }
+}
+
+/// Register native QuickJS bridges for `ctx.conn(name)`, `ctx.kv`, and `ctx.widgets`.
 pub fn register_conn_kv_natives<'js>(
     ctx: &Ctx<'js>,
     deps: Arc<SandboxBridgeDeps>,
@@ -649,10 +776,42 @@ pub fn register_conn_kv_natives<'js>(
         )?,
     )?;
 
+    let d5 = deps.clone();
     g.set(
         "__marklet_kv_delete",
         Function::new(ctx.clone(), move |key: String, scope: String| -> String {
-            handle_kv_delete(&deps, &key, &scope)
+            handle_kv_delete(&d5, &key, &scope)
+        })?,
+    )?;
+
+    let d6 = deps.clone();
+    g.set(
+        "__marklet_widget_upsert",
+        Function::new(ctx.clone(), move |id: String, spec_json: String| -> String {
+            handle_widget_upsert(&d6, &id, &spec_json)
+        })?,
+    )?;
+
+    let d7 = deps.clone();
+    g.set(
+        "__marklet_widget_get",
+        Function::new(ctx.clone(), move |id: String| -> String {
+            handle_widget_get(&d7, &id)
+        })?,
+    )?;
+
+    let d8 = deps.clone();
+    g.set(
+        "__marklet_widget_list",
+        Function::new(ctx.clone(), move || -> String {
+            handle_widget_list(&d8)
+        })?,
+    )?;
+
+    g.set(
+        "__marklet_widget_remove",
+        Function::new(ctx.clone(), move |id: String| -> String {
+            handle_widget_remove(&deps, &id)
         })?,
     )?;
 

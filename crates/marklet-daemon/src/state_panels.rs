@@ -149,6 +149,15 @@ impl PanelHostCallbacks for DaemonPanelHost {
             });
         }
     }
+
+    fn on_widget_updated(&self, workspace_id: String, widget_id: Option<String>) {
+        if let Some(state) = self.0.upgrade() {
+            let _ = state.events_tx.send(RunEvent::WidgetUpdated {
+                workspace_id,
+                widget_id,
+            });
+        }
+    }
 }
 
 fn join_error_diagnostics(diags: &[PanelDiagnostic]) -> Option<String> {

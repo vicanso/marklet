@@ -105,6 +105,8 @@ pub trait PanelHostCallbacks: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + '_>>;
 
     fn on_snapshot_updated(&self, workspace_id: String, panel_name: String, revision: u64);
+
+    fn on_widget_updated(&self, _workspace_id: String, _widget_id: Option<String>) {}
 }
 
 #[derive(Clone)]
@@ -541,6 +543,7 @@ fn run_panel_thread(
 
     crate::ensure_tls_provider();
     let declared_conns: HashSet<String> = bundle.meta.connections.iter().cloned().collect();
+    let widget_cb = deps.callbacks.clone();
     let bridge_deps = Arc::new(SandboxBridgeDeps {
         tool_name: format!("panel:{panel_name}"),
         tool_require_approval: false,
@@ -558,6 +561,9 @@ fn run_panel_thread(
         store: Some(deps.store.clone()),
         sandbox: None,
         collector: Arc::new(crate::registry::connections::ToolCallCollector::standalone()),
+        widget_change_hook: Some(Arc::new(move |ws_id, wid| {
+            widget_cb.on_widget_updated(ws_id.to_string(), wid.map(str::to_string));
+        })),
         rt_handle: deps.rt_handle.clone(),
     });
 

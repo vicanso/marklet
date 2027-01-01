@@ -131,6 +131,7 @@ pub(super) async fn create_workspace(
         )
         .await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    state.notify_widget_snapshot_dirty();
     Ok(Json(json!({ "workspace": ws })))
 }
 
@@ -155,6 +156,7 @@ pub(super) async fn update_workspace(
             };
             api_err(code, e)
         })?;
+    state.notify_widget_snapshot_dirty();
     Ok(Json(json!({ "workspace": ws })))
 }
 
@@ -220,6 +222,7 @@ pub(super) async fn delete_workspace(
         })
         .await;
     state.refresh_knowledge_watchers().await;
+    state.notify_widget_snapshot_dirty();
     Ok(Json(json!({ "deleted": id })))
 }
 

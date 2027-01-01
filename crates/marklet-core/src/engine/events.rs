@@ -484,4 +484,9 @@ pub enum RunEvent {
         workspace_id: String,
         service_id: String,
     },
+    WidgetUpdated {
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        widget_id: Option<String>,
+    },
 }

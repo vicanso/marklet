@@ -12,6 +12,7 @@ mod rows;
 mod runs_and_steps;
 pub mod schedules;
 pub mod tool_kv;
+pub mod widgets;
 #[cfg(test)]
 mod tests;
 
@@ -178,6 +179,17 @@ CREATE TABLE IF NOT EXISTS tool_kv (
     PRIMARY KEY (workspace_id, tool_name, key)
 );
 CREATE INDEX IF NOT EXISTS idx_tool_kv_expires ON tool_kv(expires_at);
+
+CREATE TABLE IF NOT EXISTS widget_cards (
+    workspace_id TEXT NOT NULL,
+    widget_id TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    stale_after_ms INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, widget_id)
+);
+CREATE INDEX IF NOT EXISTS idx_widget_cards_updated ON widget_cards(updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS conversation_turns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
